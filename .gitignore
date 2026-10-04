@@ -1,0 +1,8 @@
+target/
+**/target/
+*.db
+*.parquet
+*~
+*MEMO.md
+plugins_src/git_status_plugin_project.tar.bz2
+.agents/
