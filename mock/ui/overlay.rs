@@ -1,0 +1,282 @@
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use relm4::gtk;
+use relm4::gtk::glib;
+use relm4::gtk::prelude::*;
+
+use super::{clear, on_click, Tx};
+use crate::app::Msg;
+
+const EDGE_MARGIN: i32 = 8;
+
+fn backdrop(overlay: &gtk::Overlay, class: &str) -> gtk::Box {
+    let backdrop = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    backdrop.add_css_class(class);
+    backdrop.set_hexpand(true);
+    backdrop.set_vexpand(true);
+    backdrop.set_visible(false);
+    overlay.add_overlay(&backdrop);
+    backdrop
+}
+
+fn clear_focus(widget: &impl IsA<gtk::Widget>) {
+    if let Some(window) = widget.root().and_downcast::<gtk::Window>() {
+        gtk::prelude::GtkWindowExt::set_focus(&window, None::<&gtk::Widget>);
+    }
+}
+
+// Popovers are separate windows that WSLg cannot place, so the panel and the
+// modal dialog are drawn inside the main window.
+#[derive(Clone)]
+pub struct Panel {
+    overlay: gtk::Overlay,
+    backdrop: gtk::Box,
+    card: gtk::Box,
+    anchor: Rc<RefCell<Option<gtk::Widget>>>,
+    dismissed: Rc<RefCell<Option<gtk::Widget>>>,
+    closed: Rc<RefCell<Vec<Rc<dyn Fn()>>>>,
+}
+
+impl Panel {
+    pub fn new(overlay: &gtk::Overlay) -> Self {
+        let backdrop = backdrop(overlay, "panel-backdrop");
+        let card = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        card.add_css_class("floating-panel");
+        card.set_halign(gtk::Align::Start);
+        card.set_valign(gtk::Align::Start);
+        card.set_visible(false);
+        overlay.add_overlay(&card);
+        let panel = Self {
+            overlay: overlay.clone(),
+            backdrop,
+            card,
+            anchor: Rc::default(),
+            dismissed: Rc::default(),
+            closed: Rc::default(),
+        };
+        let press = gtk::GestureClick::new();
+        press.set_button(0);
+        let closing = panel.clone();
+        press.connect_pressed(move |gesture, _, _, _| {
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+            clear_focus(&closing.backdrop);
+            closing.close();
+        });
+        panel.backdrop.add_controller(press);
+        panel
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.card.is_visible()
+    }
+
+    pub fn close(&self) {
+        let was_open = self.is_open();
+        self.anchor.take();
+        self.dismissed.take();
+        clear(&self.card);
+        self.card.set_visible(false);
+        self.backdrop.set_visible(false);
+        if was_open {
+            let listeners = self.closed.borrow().clone();
+            for listener in listeners {
+                listener();
+            }
+        }
+    }
+
+    pub fn on_close(&self, closed: impl Fn() + 'static) {
+        self.closed.borrow_mut().push(Rc::new(closed));
+    }
+
+    pub fn close_inside(&self, container: &impl IsA<gtk::Widget>) {
+        let container = container.as_ref();
+        let inside = self.anchor.borrow().as_ref().is_some_and(|anchor| {
+            anchor == container || anchor.is_ancestor(container)
+        });
+        if inside {
+            self.close();
+        }
+    }
+
+    // The header bar lies outside the backdrop, so a press there closes the
+    // panel and remembers its anchor: pressing the anchor again must not
+    // reopen the panel it has just closed.
+    pub fn dismiss(&self) {
+        let anchor = self.anchor.take();
+        self.close();
+        self.dismissed.replace(anchor);
+    }
+
+    pub fn toggle(
+        &self,
+        anchor: &impl IsA<gtk::Widget>,
+        content: &impl IsA<gtk::Widget>,
+    ) -> bool {
+        let anchor = anchor.as_ref();
+        let closes = self.dismissed.take().as_ref() == Some(anchor)
+            || self.anchor.borrow().as_ref() == Some(anchor);
+        if closes {
+            self.close();
+            return false;
+        }
+        self.open(anchor, 0.0, f64::from(anchor.height()), content);
+        true
+    }
+
+    pub fn open(
+        &self,
+        anchor: &impl IsA<gtk::Widget>,
+        x: f64,
+        y: f64,
+        content: &impl IsA<gtk::Widget>,
+    ) {
+        self.open_at(anchor, x, y, content, true);
+    }
+
+    pub fn open_passive(
+        &self,
+        anchor: &impl IsA<gtk::Widget>,
+        x: f64,
+        y: f64,
+        content: &impl IsA<gtk::Widget>,
+    ) {
+        self.open_at(anchor, x, y, content, false);
+    }
+
+    fn open_at(
+        &self,
+        anchor: &impl IsA<gtk::Widget>,
+        x: f64,
+        y: f64,
+        content: &impl IsA<gtk::Widget>,
+        focus_card: bool,
+    ) {
+        self.close();
+        self.anchor.replace(Some(anchor.as_ref().clone()));
+        self.card.append(content);
+        self.backdrop.set_visible(true);
+        self.card.set_visible(true);
+        let at = gtk::graphene::Point::new(x as f32, y as f32);
+        let point = anchor
+            .compute_point(&self.overlay, &at)
+            .unwrap_or_else(gtk::graphene::Point::zero);
+        self.card.set_margin_start(0);
+        self.card.set_margin_top(0);
+        let (_, width, _, _) =
+            self.card.measure(gtk::Orientation::Horizontal, -1);
+        let (_, height, _, _) =
+            self.card.measure(gtk::Orientation::Vertical, -1);
+        let right = (self.overlay.width() - width - EDGE_MARGIN).max(0);
+        let bottom = (self.overlay.height() - height - EDGE_MARGIN).max(0);
+        self.card
+            .set_margin_start((point.x() as i32).clamp(0, right));
+        self.card
+            .set_margin_top((point.y() as i32).clamp(0, bottom));
+        if focus_card {
+            self.card.child_focus(gtk::DirectionType::TabForward);
+        }
+    }
+
+    pub fn button(&self, label: &str, tx: &Tx, msg: Msg) -> gtk::Button {
+        let button = gtk::Button::with_label(label);
+        let panel = self.clone();
+        button.connect_clicked(move |_| panel.close());
+        on_click(&button, tx, msg);
+        button
+    }
+}
+
+#[derive(Clone)]
+pub struct Modal {
+    backdrop: gtk::Box,
+    card: gtk::Box,
+    header: gtk::Widget,
+    answer: Rc<Cell<Option<Option<usize>>>>,
+}
+
+impl Modal {
+    pub fn new(overlay: &gtk::Overlay, header: &impl IsA<gtk::Widget>) -> Self {
+        let backdrop = backdrop(overlay, "modal-backdrop");
+        let card = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        card.add_css_class("modal-card");
+        card.set_halign(gtk::Align::Center);
+        card.set_valign(gtk::Align::Center);
+        card.set_vexpand(true);
+        card.set_size_request(480, -1);
+        backdrop.append(&card);
+        Self {
+            backdrop,
+            card,
+            header: header.as_ref().clone(),
+            answer: Rc::default(),
+        }
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.backdrop.is_visible()
+    }
+
+    pub fn cancel(&self) {
+        self.answer.set(Some(None));
+    }
+
+    fn answer_button(&self, label: &str, answer: Option<usize>) -> gtk::Button {
+        let button = gtk::Button::with_label(label);
+        let slot = self.answer.clone();
+        button.connect_clicked(move |_| slot.set(Some(answer)));
+        self.card.append(&button);
+        button
+    }
+
+    // ttfm asks its questions in the middle of an edit and waits for the
+    // answer, so the dialog runs the main loop itself until one is given.
+    pub fn ask(
+        &self,
+        title: &str,
+        body: &impl IsA<gtk::Widget>,
+        choices: &[String],
+    ) -> Option<usize> {
+        clear(&self.card);
+        let heading = gtk::Label::new(Some(title));
+        heading.add_css_class("title-2");
+        self.card.append(&heading);
+        self.card.append(body);
+        for (index, choice) in choices.iter().enumerate() {
+            let button = self.answer_button(choice, Some(index));
+            if index == 0 {
+                button.add_css_class("suggested-action");
+            }
+        }
+        self.answer_button("キャンセル", None);
+        self.answer.set(None);
+        self.header.set_can_target(false);
+        self.backdrop.set_visible(true);
+        self.card.child_focus(gtk::DirectionType::TabForward);
+        let context = glib::MainContext::default();
+        let mut answer = None;
+        while answer.is_none() && self.backdrop.is_mapped() {
+            context.iteration(true);
+            answer = self.answer.take();
+        }
+        self.backdrop.set_visible(false);
+        self.header.set_can_target(true);
+        answer.flatten()
+    }
+
+    pub fn ask_text(
+        &self,
+        title: &str,
+        text: &str,
+        choices: &[&str],
+    ) -> Option<usize> {
+        let label = gtk::Label::new(Some(text));
+        label.set_wrap(true);
+        label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        label.set_max_width_chars(50);
+        let choices: Vec<String> =
+            choices.iter().map(|choice| choice.to_string()).collect();
+        self.ask(title, &label, &choices)
+    }
+}

@@ -1,0 +1,684 @@
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use relm4::gtk;
+use relm4::gtk::gdk;
+use relm4::gtk::gio;
+use relm4::gtk::glib;
+use relm4::gtk::prelude::*;
+use ttfm::types::{ItemId, Order, SType};
+use ttfm::{Item, TagType, TypedTag};
+
+use super::dnd::{self, Origin, Payload, Zone};
+use super::{ancestor, button, clear, delete_menu, set_class, Ctx};
+use crate::app::Msg;
+use crate::model::tags::{
+    display_name, icon_name, is_editable, item_path, parentdir,
+};
+
+const HANDLE: &str = "item-drag-handle";
+const COLUMNS: [(&str, &str, i32, fn(&Item) -> String); 4] = [
+    ("name", "名前", -1, display_name),
+    ("size", "サイズ", 90, size_text),
+    ("mtime", "更新日時", 150, mtime_text),
+    ("parentdir", "場所", 240, parentdir),
+];
+
+fn size_text(item: &Item) -> String {
+    let size = item
+        .intrinsic
+        .size
+        .map(|size| glib::format_size(size.0 as u64));
+    size.unwrap_or_default().to_string()
+}
+
+// A time GLib cannot represent has nothing to show, so the cell stays blank.
+fn mtime_text(item: &Item) -> String {
+    item.intrinsic
+        .mtime
+        .and_then(|mtime| glib::DateTime::from_unix_local(mtime.0).ok())
+        .and_then(|time| time.format("%Y-%m-%d %H:%M").ok())
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn fill_card(card: &gtk::Box, item: &Item) {
+    let icon = gtk::Image::from_icon_name(icon_name(item));
+    icon.set_pixel_size(40);
+    card.append(&icon);
+    let title = gtk::Label::new(Some(&display_name(item)));
+    title.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+    title.set_max_width_chars(22);
+    card.append(&title);
+    let user_tags = item
+        .tags
+        .entries
+        .iter()
+        .filter(|entry| entry.origin == ttfm::Origin::User);
+    for entry in user_tags.take(2) {
+        let text = entry.typed_tag.to_string();
+        let chip = gtk::Label::new(Some(&text));
+        chip.add_css_class("tag-chip");
+        chip.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        let tag = Payload::Tag(entry.typed_tag.clone(), Origin::Library);
+        dnd::chip_source(&chip, tag, &text);
+        card.append(&chip);
+    }
+}
+
+fn fill_name(row: &gtk::Box, item: &Item) {
+    row.append(&gtk::Image::from_icon_name(icon_name(item)));
+    row.append(&gtk::Label::new(Some(&display_name(item))));
+}
+
+struct Shared {
+    ctx: Ctx,
+    store: gio::ListStore,
+    selection: gtk::MultiSelection,
+}
+
+impl Shared {
+    fn item_at(&self, position: u32) -> Option<glib::BoxedAnyObject> {
+        self.store
+            .item(position)
+            .and_downcast::<glib::BoxedAnyObject>()
+    }
+
+    fn items(&self) -> impl Iterator<Item = Item> + '_ {
+        let objects = (0..self.store.n_items())
+            .filter_map(|position| self.item_at(position));
+        objects.map(|boxed| boxed.borrow::<Item>().clone())
+    }
+
+    fn selected(&self) -> Vec<ItemId> {
+        let chosen = self.selection.selection();
+        if chosen.is_empty() {
+            return Vec::new();
+        }
+        (0..self.store.n_items())
+            .filter(|position| chosen.contains(*position))
+            .filter_map(|position| {
+                self.item_at(position)
+                    .map(|boxed| boxed.borrow::<Item>().id)
+            })
+            .collect()
+    }
+
+    fn drag_targets(&self, item: ItemId) -> Vec<ItemId> {
+        let selected = self.selected();
+        if selected.contains(&item) {
+            selected
+        } else {
+            vec![item]
+        }
+    }
+
+    fn drag(&self, item: &Item) -> (String, gdk::ContentProvider) {
+        let ids = self.drag_targets(item.id);
+        let label = match ids.len() {
+            1 => display_name(item),
+            count => format!("{count} 件のアイテム"),
+        };
+        let dragged = self.items().filter(|item| ids.contains(&item.id));
+        let paths: Vec<_> = dragged.filter_map(|i| item_path(&i)).collect();
+        (label, dnd::provider(Payload::Items(ids), &paths))
+    }
+}
+
+fn current(list_item: &gtk::ListItem) -> Option<Item> {
+    let boxed = list_item.item().and_downcast::<glib::BoxedAnyObject>()?;
+    let item = boxed.borrow::<Item>().clone();
+    Some(item)
+}
+
+fn setup_cell(
+    list_item: &gtk::ListItem,
+    shared: &Rc<Shared>,
+    class: &str,
+    handle: bool,
+) {
+    list_item.set_selectable(false);
+    list_item.set_activatable(false);
+    let cell = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    let content = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    content.add_css_class(class);
+    cell.append(&content);
+    list_item.set_child(Some(&cell));
+    let (of, tx) = (list_item.clone(), &shared.ctx.tx);
+    dnd::drop_target(&cell, tx, move || match current(&of) {
+        Some(item) => Zone::Item(item.id),
+        None => Zone::Center,
+    });
+    let (of, targets) = (list_item.clone(), shared.clone());
+    delete_menu(&cell, &shared.ctx, move || {
+        let ids = targets.drag_targets(current(&of)?.id);
+        Some(Payload::Items(ids))
+    });
+    if !handle {
+        return;
+    }
+    content.add_css_class(HANDLE);
+    content.set_cursor_from_name(Some("grab"));
+    let (of, source) = (list_item.clone(), shared.clone());
+    dnd::drag_source(&content, move |drag| {
+        let ctrl = gdk::ModifierType::CONTROL_MASK;
+        if drag.current_event_state().contains(ctrl) {
+            return None;
+        }
+        Some(source.drag(&current(&of)?))
+    });
+}
+
+fn factory(
+    shared: &Rc<Shared>,
+    class: &'static str,
+    handle: bool,
+    fill: impl Fn(&gtk::Box, &Item) + 'static,
+) -> gtk::SignalListItemFactory {
+    let factory = gtk::SignalListItemFactory::new();
+    let shared = shared.clone();
+    factory.connect_setup(move |_, object| {
+        if let Some(list_item) = object.downcast_ref::<gtk::ListItem>() {
+            setup_cell(list_item, &shared, class, handle);
+        }
+    });
+    factory.connect_bind(move |_, object| {
+        let list_item = object.downcast_ref::<gtk::ListItem>();
+        let cell = list_item.and_then(|l| l.child());
+        let content = cell.and_then(|c| c.first_child());
+        let content = content.and_downcast::<gtk::Box>();
+        let item = list_item.and_then(current);
+        if let (Some(content), Some(item)) = (content, item) {
+            content.set_widget_name(&item.id.to_string());
+            clear(&content);
+            fill(&content, &item);
+        }
+    });
+    factory
+}
+
+fn add_columns(column: &gtk::ColumnView, shared: &Rc<Shared>, tx: &super::Tx) {
+    for (id, title, width, text_of) in COLUMNS {
+        let is_name = id == "name";
+        let cells = factory(shared, "item-row", is_name, move |cell, item| {
+            if is_name {
+                return fill_name(cell, item);
+            }
+            let label = gtk::Label::new(Some(&text_of(item)));
+            label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            cell.append(&label);
+        });
+        let view = gtk::ColumnViewColumn::new(Some(title), Some(cells));
+        view.set_id(Some(id));
+        view.set_resizable(true);
+        view.set_expand(is_name);
+        view.set_fixed_width(width);
+        let unsorted = gtk::CustomSorter::new(|_, _| gtk::Ordering::Equal);
+        view.set_sorter(Some(&unsorted));
+        column.append_column(&view);
+    }
+    let rows = gtk::SignalListItemFactory::new();
+    rows.connect_setup(|_, object| {
+        if let Some(row) = object.downcast_ref::<gtk::ColumnViewRow>() {
+            row.set_selectable(false);
+            row.set_activatable(false);
+        }
+    });
+    column.set_row_factory(Some(&rows));
+    let Some(sorter) = column.sorter() else {
+        return;
+    };
+    let tx = tx.clone();
+    sorter.connect_changed(move |_, _| tx.emit(Msg::Reload));
+}
+
+fn should_page_near_end(
+    can_page: bool,
+    value: f64,
+    page: f64,
+    upper: f64,
+) -> bool {
+    let remaining = upper - value - page;
+    can_page && page > 0.0 && remaining <= page
+}
+
+fn page_near_end(
+    scroller: &gtk::ScrolledWindow,
+    tx: &super::Tx,
+    can_page: &Rc<Cell<bool>>,
+) {
+    let (tx, can_page) = (tx.clone(), can_page.clone());
+    let check = move |adjustment: &gtk::Adjustment| {
+        let should_page = should_page_near_end(
+            can_page.get(),
+            adjustment.value(),
+            adjustment.page_size(),
+            adjustment.upper(),
+        );
+        if should_page {
+            can_page.set(false);
+            tx.emit(Msg::NextPage);
+        }
+    };
+    scroller.vadjustment().connect_value_changed(check.clone());
+    scroller.vadjustment().connect_changed(check);
+}
+
+fn list_page(
+    view: &impl IsA<gtk::Widget>,
+    tx: &super::Tx,
+    can_page: &Rc<Cell<bool>>,
+) -> gtk::Widget {
+    let scroller = gtk::ScrolledWindow::new();
+    scroller.set_hexpand(true);
+    scroller.set_vexpand(true);
+    scroller.set_child(Some(view));
+    page_near_end(&scroller, tx, can_page);
+    scroller.upcast()
+}
+
+pub struct Items {
+    pub root: gtk::Box,
+    shared: Rc<Shared>,
+    grid: gtk::GridView,
+    column: gtk::ColumnView,
+    stack: gtk::Stack,
+    create: gtk::Button,
+    missing: Rc<RefCell<Option<TypedTag>>>,
+    pill: gtk::Box,
+    dimmer: gtk::Box,
+    card: gtk::Box,
+    focused: RefCell<Vec<Item>>,
+    can_page: Rc<Cell<bool>>,
+}
+
+// A press decides between dragging and rubberband selection by its position:
+// on a drag handle without Ctrl the item is dragged, anywhere else the
+// rubberband runs. GTK would otherwise start both from the same press.
+fn route_presses(stack: &gtk::Stack, items: &Items) {
+    let click = gtk::GestureClick::new();
+    click.set_button(gdk::BUTTON_PRIMARY);
+    click.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let handle_at = |gesture: &gtk::GestureClick, x: f64, y: f64| {
+        let picked = gesture.widget()?.pick(x, y, gtk::PickFlags::DEFAULT)?;
+        let is_chrome = |widget: &gtk::Widget| {
+            ["header", "scrollbar"].contains(&widget.css_name().as_str())
+        };
+        if ancestor(&picked, is_chrome).is_some() {
+            return None;
+        }
+        Some(ancestor(&picked, |widget| widget.has_css_class(HANDLE)))
+    };
+    let (grid, column) = (items.grid.clone(), items.column.clone());
+    let pressed_at = Rc::new(Cell::new((0, 0)));
+    let pressed = pressed_at.clone();
+    click.connect_pressed(move |gesture, _, x, y| {
+        pressed.set((x as i32, y as i32));
+        let ctrl = gdk::ModifierType::CONTROL_MASK;
+        let on_handle = matches!(handle_at(gesture, x, y), Some(Some(_)));
+        let drags = on_handle && !gesture.current_event_state().contains(ctrl);
+        grid.set_enable_rubberband(!drags);
+        column.set_enable_rubberband(!drags);
+    });
+    let shared = items.shared.clone();
+    click.connect_released(move |gesture, _, x, y| {
+        let (from_x, from_y) = pressed_at.get();
+        let stack = gesture.widget();
+        let moved = stack.is_some_and(|stack| {
+            stack.drag_check_threshold(from_x, from_y, x as i32, y as i32)
+        });
+        let Some(handle) = handle_at(gesture, x, y).filter(|_| !moved) else {
+            return;
+        };
+        let name = handle.map(|handle| handle.widget_name());
+        let clicked = shared.items().find(|item| {
+            name.as_ref()
+                .is_some_and(|name| item.id.to_string() == *name)
+        });
+        gesture.set_state(gtk::EventSequenceState::Claimed);
+        shared.ctx.tx.emit(match clicked {
+            Some(item) => Msg::ClickItem(item.id),
+            None => Msg::ClickBackground,
+        });
+    });
+    stack.add_controller(click);
+}
+
+fn focus_layer(overlay: &gtk::Overlay, tx: &super::Tx) -> (gtk::Box, gtk::Box) {
+    let dimmer = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    dimmer.add_css_class("focus-dimmer");
+    dimmer.set_visible(false);
+    let card = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    card.add_css_class("focus-card");
+    card.set_halign(gtk::Align::Center);
+    card.set_valign(gtk::Align::Center);
+    card.set_vexpand(true);
+    card.set_size_request(400, -1);
+    dimmer.append(&card);
+    let click = gtk::GestureClick::new();
+    let tx = tx.clone();
+    click.connect_pressed(move |gesture, _, x, y| {
+        let picked = gesture
+            .widget()
+            .and_then(|dimmer| dimmer.pick(x, y, gtk::PickFlags::DEFAULT));
+        let on_card = |w: &gtk::Widget| w.has_css_class("focus-card");
+        if picked.is_some_and(|picked| ancestor(&picked, on_card).is_none()) {
+            tx.emit(Msg::ClickBackground);
+        }
+    });
+    dimmer.add_controller(click);
+    overlay.add_overlay(&dimmer);
+    (dimmer, card)
+}
+
+fn focus_chip(tag: &TypedTag) -> gtk::Label {
+    let text = tag.to_string();
+    let chip = gtk::Label::new(Some(&text));
+    chip.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+    chip.set_max_width_chars(24);
+    if !is_editable(&tag.tag_type()) {
+        chip.add_css_class("tag-chip-forbidden");
+        return chip;
+    }
+    chip.add_css_class("tag-chip");
+    let payload = Payload::Tag(tag.clone(), Origin::Inspector);
+    dnd::chip_source(&chip, payload, &text);
+    chip
+}
+
+fn focus_details(item: &Item) -> gtk::Box {
+    let details = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    let place = item_path(item)
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| display_name(item));
+    let info = format!(
+        "場所: {place}\nサイズ: {}  |  更新日: {}  |  Rank: {}",
+        size_text(item),
+        mtime_text(item),
+        item.rank
+    );
+    let label = gtk::Label::new(Some(&info));
+    label.set_wrap(true);
+    details.append(&label);
+    let chips = gtk::FlowBox::new();
+    chips.set_max_children_per_line(3);
+    chips.set_selection_mode(gtk::SelectionMode::None);
+    for entry in &item.tags.entries {
+        chips.append(&focus_chip(&entry.typed_tag));
+    }
+    details.append(&chips);
+    details
+}
+
+impl Items {
+    pub fn new(ctx: &Ctx) -> Self {
+        let tx = &ctx.tx;
+        let store = gio::ListStore::new::<glib::BoxedAnyObject>();
+        let selection = gtk::MultiSelection::new(Some(store.clone()));
+        let changed = tx.clone();
+        selection.connect_selection_changed(move |_, _, _| {
+            changed.emit(Msg::SelectionChanged);
+        });
+        let shared = Rc::new(Shared {
+            ctx: ctx.clone(),
+            store,
+            selection: selection.clone(),
+        });
+        let cards = factory(&shared, "item-card", true, |card, item| {
+            card.set_orientation(gtk::Orientation::Vertical);
+            card.set_hexpand(true);
+            fill_card(card, item);
+        });
+        let grid = gtk::GridView::new(Some(selection.clone()), Some(cards));
+        grid.set_max_columns(12);
+        let column = gtk::ColumnView::new(Some(selection));
+        add_columns(&column, &shared, tx);
+
+        let can_page = Rc::new(Cell::new(false));
+        let stack = gtk::Stack::new();
+        stack.add_child(&list_page(&grid, tx, &can_page));
+        stack.add_child(&list_page(&column, tx, &can_page));
+        dnd::drop_target(&stack, tx, || Zone::Center);
+        dnd::file_target(&stack, tx);
+
+        let overlay = gtk::Overlay::new();
+        overlay.set_vexpand(true);
+        overlay.set_child(Some(&stack));
+        let pill = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        pill.add_css_class("floating-action-pill");
+        pill.set_halign(gtk::Align::Center);
+        pill.set_valign(gtk::Align::End);
+        pill.set_margin_bottom(16);
+        overlay.add_overlay(&pill);
+        let (dimmer, card) = focus_layer(&overlay, tx);
+
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        root.set_hexpand(true);
+        root.set_margin_top(6);
+        let create = gtk::Button::new();
+        let missing = Rc::new(RefCell::new(None::<TypedTag>));
+        let (creating, wanted) = (tx.clone(), missing.clone());
+        create.connect_clicked(move |_| {
+            if let Some(tag) = wanted.borrow().clone() {
+                creating.emit(Msg::CreateTag(tag));
+            }
+        });
+        root.append(&create);
+        root.append(&overlay);
+        let items = Self {
+            root,
+            shared,
+            grid,
+            column,
+            stack,
+            create,
+            missing,
+            pill,
+            dimmer,
+            card,
+            focused: RefCell::default(),
+            can_page,
+        };
+        route_presses(&items.stack, &items);
+        items
+    }
+}
+
+fn same_prefix_in_store(store: &gio::ListStore, items: &[Item]) -> usize {
+    let limit = (store.n_items() as usize).min(items.len());
+    (0..limit)
+        .take_while(|&index| {
+            store
+                .item(index as u32)
+                .and_downcast::<glib::BoxedAnyObject>()
+                .is_some_and(|boxed| *boxed.borrow::<Item>() == items[index])
+        })
+        .count()
+}
+
+impl Items {
+    pub fn set_items(&self, items: &[Item], has_more: bool) {
+        self.can_page.set(false);
+        let store = &self.shared.store;
+        let shown_len = store.n_items() as usize;
+        let same = same_prefix_in_store(store, items);
+        let tail: Vec<glib::BoxedAnyObject> = items[same..]
+            .iter()
+            .cloned()
+            .map(glib::BoxedAnyObject::new)
+            .collect();
+        store.splice(same as u32, (shown_len - same) as u32, &tail);
+        self.can_page.set(has_more);
+    }
+
+    pub fn selected(&self) -> Vec<ItemId> {
+        self.shared.selected()
+    }
+
+    pub fn toggle_selected(&self, position: u32) {
+        let selection = &self.shared.selection;
+        if selection.is_selected(position) {
+            selection.unselect_item(position);
+        } else {
+            selection.select_item(position, false);
+        }
+    }
+
+    pub fn clear_selection(&self) {
+        self.shared.selection.unselect_all();
+    }
+
+    pub fn order(&self) -> Vec<Order> {
+        let sorter = self.column.sorter();
+        let sorter = sorter.and_downcast::<gtk::ColumnViewSorter>();
+        let sorted = sorter.as_ref().and_then(|s| s.primary_sort_column());
+        let Some(id) = sorted.and_then(|column| column.id()) else {
+            return vec![Order::desc(SType::Rank)];
+        };
+        let tag_type = TagType::from(id.as_str());
+        let descending = sorter.is_some_and(|sorter| {
+            sorter.primary_sort_order() == gtk::SortType::Descending
+        });
+        if descending {
+            vec![Order::desc(tag_type)]
+        } else {
+            vec![Order::asc(tag_type)]
+        }
+    }
+
+    fn show_pill(&self, trash_mode: bool, focused: bool) {
+        let tx = &self.shared.ctx.tx;
+        let count = self.selected().len();
+        let visible = !focused && (trash_mode || count > 0);
+        clear(&self.pill);
+        self.pill.set_visible(visible);
+        if !visible {
+            return;
+        }
+        let prefix = if trash_mode {
+            "削除対象"
+        } else {
+            "選択中"
+        };
+        let label = gtk::Label::new(Some(&format!("{prefix}: {count} 件")));
+        self.pill.append(&label);
+        let act = if trash_mode {
+            let delete = button("削除", tx, Msg::DeleteSelected);
+            delete.add_css_class("destructive-action");
+            delete
+        } else {
+            button("フォーカス表示 (Enter)", tx, Msg::FocusSelection)
+        };
+        self.pill.append(&act);
+        self.pill.append(&button("選択解除 (Esc)", tx, Msg::Escape));
+    }
+
+    fn show_focus(&self, focused: &[Item]) {
+        if *self.focused.borrow() == focused {
+            return;
+        }
+        self.focused.replace(focused.to_vec());
+        let tx = &self.shared.ctx.tx;
+        set_class(&self.stack, "dimmed-bg", !focused.is_empty());
+        self.dimmer.set_visible(!focused.is_empty());
+        clear(&self.card);
+        let Some(first) = focused.first() else {
+            return;
+        };
+        let title = match focused {
+            [one] => display_name(one),
+            many => format!("複数アイテムをフォーカス中 ({} 件)", many.len()),
+        };
+        let header = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        let icon = gtk::Image::from_icon_name(icon_name(first));
+        icon.set_pixel_size(48);
+        header.append(&icon);
+        let label = gtk::Label::new(Some(&title));
+        label.add_css_class("title-2");
+        header.append(&label);
+        let paths: Vec<_> = focused.iter().filter_map(item_path).collect();
+        dnd::drag_source(&header, move |_| {
+            (!paths.is_empty()).then(|| (title.clone(), dnd::files(&paths)))
+        });
+        self.card.append(&header);
+        let list = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        for item in focused {
+            list.append(&focus_details(item));
+        }
+        let scroller = super::scrolled(&list, false);
+        scroller.set_max_content_height(280);
+        scroller.set_propagate_natural_height(true);
+        self.card.append(&scroller);
+        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        actions.set_halign(gtk::Align::Center);
+        let open = button("開く (Enter)", tx, Msg::OpenFocused);
+        open.add_css_class("suggested-action");
+        let delete = button("削除", tx, Msg::DeleteFocused);
+        delete.add_css_class("destructive-action");
+        actions.append(&open);
+        actions.append(&delete);
+        actions.append(&button("閉じる (Esc)", tx, Msg::ClickBackground));
+        self.card.append(&actions);
+    }
+
+    pub fn show(
+        &self,
+        list_view: bool,
+        trash_mode: bool,
+        focused: &[Item],
+        missing: Option<TypedTag>,
+    ) {
+        let page = if list_view {
+            self.column.parent()
+        } else {
+            self.grid.parent()
+        };
+        if let Some(page) = page {
+            self.stack.set_visible_child(&page);
+        }
+        self.show_pill(trash_mode, !focused.is_empty());
+        self.show_focus(focused);
+        self.create.set_visible(missing.is_some());
+        if let Some(tag) = &missing {
+            self.create
+                .set_label(&format!("＋ タグ '{tag}' を作成する"));
+        }
+        self.missing.replace(missing);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use relm4::gtk::gio;
+    use relm4::gtk::glib;
+    use ttfm::types::ItemId;
+    use ttfm::{Item, ItemKind};
+
+    use super::{same_prefix_in_store, should_page_near_end};
+
+    fn sample_item(id: i64) -> Item {
+        Item::new_empty(ItemId::Stored(id), ItemKind::File)
+    }
+
+    #[test]
+    fn near_end_pages_only_when_enabled_and_within_one_page() {
+        assert!(!should_page_near_end(false, 900.0, 100.0, 1000.0));
+        assert!(!should_page_near_end(true, 500.0, 0.0, 1000.0));
+        assert!(!should_page_near_end(true, 799.0, 100.0, 1000.0));
+        assert!(should_page_near_end(true, 800.0, 100.0, 1000.0));
+        assert!(should_page_near_end(true, 900.0, 100.0, 1000.0));
+    }
+
+    #[test]
+    fn same_prefix_in_store_counts_matching_leading_items() {
+        let store = gio::ListStore::new::<glib::BoxedAnyObject>();
+        let items = [sample_item(1), sample_item(2), sample_item(3)];
+        for item in &items[..2] {
+            store.append(&glib::BoxedAnyObject::new(item.clone()));
+        }
+        assert_eq!(same_prefix_in_store(&store, &items), 2);
+
+        let replaced = [sample_item(1), sample_item(9), sample_item(3)];
+        assert_eq!(same_prefix_in_store(&store, &replaced), 1);
+    }
+}

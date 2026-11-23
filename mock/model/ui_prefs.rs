@@ -1,0 +1,132 @@
+use std::fs;
+use std::io::{self, ErrorKind};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use super::pane_layout::PaneSplit;
+
+pub const UI_PREFS_FILE: &str = "ui.toml";
+const SAVING_FILE: &str = "ui.toml.saving";
+
+fn default_show_headers() -> bool {
+    true
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiPrefsData {
+    #[serde(default = "default_show_headers")]
+    pub show_headers: bool,
+    #[serde(default)]
+    pub active_pin_set: usize,
+    #[serde(flatten, default)]
+    pub split: PaneSplit,
+}
+
+impl Default for UiPrefsData {
+    fn default() -> Self {
+        Self {
+            show_headers: true,
+            active_pin_set: 0,
+            split: PaneSplit::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UiPrefsStore {
+    dir: Option<PathBuf>,
+    pub data: UiPrefsData,
+}
+
+fn unreadable(error: io::Error) -> String {
+    format!("画面設定を読めません: {error}")
+}
+
+fn malformed(error: toml::de::Error) -> String {
+    format!("画面設定の形式が不正です: {error}")
+}
+
+fn unwritable(error: toml::ser::Error) -> String {
+    format!("画面設定を書き出せません: {error}")
+}
+
+fn unsaved(error: io::Error) -> String {
+    format!("画面設定を保存できません: {error}")
+}
+
+fn read_data(path: &Path) -> Result<UiPrefsData, String> {
+    let text = match fs::read_to_string(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return Ok(UiPrefsData::default());
+        }
+        read => read.map_err(unreadable)?,
+    };
+    toml::from_str(&text).map_err(malformed)
+}
+
+impl UiPrefsStore {
+    pub fn load(dir: PathBuf) -> Result<Self, String> {
+        let data = read_data(&dir.join(UI_PREFS_FILE))?;
+        Ok(Self {
+            dir: Some(dir),
+            data,
+        })
+    }
+
+    pub fn detached() -> Self {
+        Self::default()
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        match &self.dir {
+            Some(dir) => self.write_into(dir),
+            None => Ok(()),
+        }
+    }
+
+    fn write_into(&self, dir: &Path) -> Result<(), String> {
+        let text = toml::to_string(&self.data).map_err(unwritable)?;
+        fs::create_dir_all(dir).map_err(unsaved)?;
+        let saving = dir.join(SAVING_FILE);
+        fs::write(&saving, text).map_err(unsaved)?;
+        if let Err(error) = fs::rename(&saving, dir.join(UI_PREFS_FILE)) {
+            // Best-effort cleanup of temp file; atomic rename error propagates.
+            let _ = fs::remove_file(&saving);
+            return Err(unsaved(error));
+        }
+        Ok(())
+    }
+
+    fn try_save(&mut self, next: UiPrefsData) -> Result<(), String> {
+        let prev = self.data;
+        self.data = next;
+        if let Err(error) = self.save() {
+            self.data = prev;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub fn set_show_headers(&mut self, show: bool) -> Result<(), String> {
+        let mut next = self.data;
+        next.show_headers = show;
+        self.try_save(next)
+    }
+
+    pub fn set_active_pin_set(&mut self, index: usize) -> Result<(), String> {
+        let mut next = self.data;
+        next.active_pin_set = index;
+        self.try_save(next)
+    }
+
+    pub fn set_split(&mut self, split: PaneSplit) -> Result<(), String> {
+        let mut next = self.data;
+        next.split = split;
+        self.try_save(next)
+    }
+
+    pub fn reset_split(&mut self) -> Result<(), String> {
+        self.set_split(PaneSplit::default())
+    }
+}
