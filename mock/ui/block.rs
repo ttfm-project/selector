@@ -4,8 +4,12 @@ use relm4::gtk::prelude::*;
 use ttfm::TagType;
 
 use super::dnd::{self, Origin, Payload, Zone};
+use super::identicon::label_identicon_widget;
 use super::{clear, scrolled, Ctx};
 use crate::app::Msg;
+use crate::model::identicon::{
+    is_always_icon_type, unquote_label, CompactSlot,
+};
 use crate::model::query::{
     block_has_parts, is_operator, is_paren, operators, part_candidate_query,
     part_text, replace_block_part, validate, BlockPart,
@@ -124,20 +128,58 @@ fn select_on_press(root: &gtk::Box, index: usize, ctx: &Ctx) {
     root.add_controller(click);
 }
 
-fn delete_on_secondary_press(root: &gtk::Box, index: usize, ctx: &Ctx) {
+fn block_context_menu(root: &gtk::Box, index: usize, token: &str, ctx: &Ctx) {
     let click = gtk::GestureClick::new();
     click.set_button(gdk::BUTTON_SECONDARY);
     let Ctx { panel, tx, .. } = ctx.clone();
     let anchor = root.clone();
+    let copy = parse_tag(token).map(|tag| tag.to_string());
     click.connect_pressed(move |gesture, _, x, y| {
         gesture.set_state(gtk::EventSequenceState::Claimed);
-        let delete = panel.button("削除", &tx, Msg::DeleteBlock(index));
-        panel.open(&anchor, x, y, &delete);
+        let menu = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        if let Some(text) = &copy {
+            menu.append(&panel.button(
+                "コピー",
+                &tx,
+                Msg::CopyText(text.clone()),
+            ));
+        }
+        menu.append(&panel.button("削除", &tx, Msg::DeleteBlock(index)));
+        panel.open(&anchor, x, y, &menu);
     });
     root.add_controller(click);
 }
 
-pub fn block(ctx: &Ctx, index: usize, token: &str) -> gtk::Box {
+/// Query-bar token widget with switchable text/identicon label view.
+pub struct BlockView {
+    pub root: gtk::Box,
+    label_widget: Option<gtk::Widget>,
+    icon_widget: Option<gtk::Widget>,
+    slot: CompactSlot,
+}
+
+impl BlockView {
+    /// Width and label-length metrics for compaction planning.
+    pub fn slot(&self) -> CompactSlot {
+        self.slot
+    }
+
+    /// Show either the full label text or the deterministic identicon.
+    pub fn set_compacted(&self, compact: bool) {
+        if let Some(label) = &self.label_widget {
+            if label.is_visible() != !compact {
+                label.set_visible(!compact);
+            }
+        }
+        if let Some(icon) = &self.icon_widget {
+            if icon.is_visible() != compact {
+                icon.set_visible(compact);
+            }
+        }
+    }
+}
+
+pub fn block(ctx: &Ctx, index: usize, token: &str) -> BlockView {
     let root = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     root.add_css_class("query-block");
     root.add_css_class(if is_paren(token) {
@@ -147,10 +189,31 @@ pub fn block(ctx: &Ctx, index: usize, token: &str) -> gtk::Box {
     } else {
         "tag-chip"
     });
-    root.set_tooltip_text(Some("Shift+クリックで範囲選択"));
+    root.set_tooltip_text(Some(&format!("{token}\nShift+クリックで範囲選択")));
+    let mut label_widget: Option<gtk::Widget> = None;
+    let mut icon_widget: Option<gtk::Widget> = None;
+    let mut label_chars = 0usize;
+    let mut always_compact = false;
     for (part, text) in parts(token) {
-        let button = gtk::Button::with_label(&text);
+        let button = gtk::Button::new();
         button.add_css_class("flat");
+        if part == BlockPart::Label {
+            let clean = unquote_label(&text);
+            label_chars = clean.chars().count();
+            always_compact = !clean.is_empty()
+                && is_always_icon_type(part_text(token, BlockPart::Type));
+            let content = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            let lbl = gtk::Label::new(Some(&text));
+            let icon = label_identicon_widget(clean);
+            icon.set_visible(false);
+            content.append(&lbl);
+            content.append(&icon);
+            button.set_child(Some(&content));
+            label_widget = Some(lbl.upcast());
+            icon_widget = Some(icon.upcast());
+        } else {
+            button.set_child(Some(&gtk::Label::new(Some(&text))));
+        }
         let (ctx, token) = (ctx.clone(), token.to_string());
         button.connect_clicked(move |button| {
             let content = panel_content(&ctx, index, &token, part);
@@ -160,10 +223,44 @@ pub fn block(ctx: &Ctx, index: usize, token: &str) -> gtk::Box {
     }
     select_on_press(&root, index, ctx);
     if !is_operator(token) && !is_paren(token) {
-        delete_on_secondary_press(&root, index, ctx);
+        block_context_menu(&root, index, token, ctx);
     }
     if let Some(payload) = payload(token, index) {
         dnd::chip_source(&root, payload, token);
     }
-    root
+    let slot = if let (Some(lbl), Some(icon)) = (&label_widget, &icon_widget) {
+        lbl.set_visible(true);
+        icon.set_visible(false);
+        let (_, full_width, _, _) =
+            root.measure(gtk::Orientation::Horizontal, -1);
+        lbl.set_visible(false);
+        icon.set_visible(true);
+        let (_, compact_width, _, _) =
+            root.measure(gtk::Orientation::Horizontal, -1);
+        lbl.set_visible(!always_compact);
+        icon.set_visible(always_compact);
+        CompactSlot {
+            full_width,
+            compact_width,
+            label_chars,
+            compactable: true,
+            always_compact,
+        }
+    } else {
+        let (_, full_width, _, _) =
+            root.measure(gtk::Orientation::Horizontal, -1);
+        CompactSlot {
+            full_width,
+            compact_width: full_width,
+            label_chars: 0,
+            compactable: false,
+            always_compact: false,
+        }
+    };
+    BlockView {
+        root,
+        label_widget,
+        icon_widget,
+        slot,
+    }
 }

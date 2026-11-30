@@ -1,8 +1,10 @@
 use ttfm::autocomplete::{
     fetch_operator_candidates, parse_ttql_context, tokenize_query, TtqlRole,
 };
-use ttfm::query::parse_nowarn;
-use ttfm::QueryNode;
+use ttfm::query::{
+    parse_nowarn, BasicOp, ComparisonNode, ComparisonOp, Operand,
+};
+use ttfm::{QueryNode, TagType, TypedTag};
 
 use super::history::HistoryStore;
 
@@ -130,6 +132,43 @@ impl QueryBar {
         Ok(true)
     }
 
+    /// Step to the next older history entry and keep it in view.
+    pub fn undo_history(&mut self) -> Result<bool, String> {
+        let Some(next) = self.selected_age.checked_add(1) else {
+            return Ok(false);
+        };
+        if !self.select_history(next)? {
+            return Ok(false);
+        }
+        self.keep_selected_in_scroll();
+        Ok(true)
+    }
+
+    /// Step to the next newer history entry and keep it in view.
+    pub fn redo_history(&mut self) -> Result<bool, String> {
+        let Some(prev) = self.selected_age.checked_sub(1) else {
+            return Ok(false);
+        };
+        if !self.select_history(prev)? {
+            return Ok(false);
+        }
+        self.keep_selected_in_scroll();
+        Ok(true)
+    }
+
+    fn keep_selected_in_scroll(&mut self) {
+        if self.selected_age < self.scroll_age {
+            self.scroll_age = self.selected_age;
+        } else if self.selected_age >= self.scroll_age + HISTORY_MAX_ROWS {
+            self.scroll_age = self.selected_age + 1 - HISTORY_MAX_ROWS;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn selected_age(&self) -> usize {
+        self.selected_age
+    }
+
     pub fn scroll_history(
         &mut self,
         delta: isize,
@@ -205,6 +244,10 @@ impl QueryBar {
 
     pub fn appended(&self, operands: &[String]) -> String {
         join_and(self.base(), operands)
+    }
+
+    pub fn appended_all(&self, operands: &[String]) -> String {
+        join_all_and(self.base(), operands)
     }
 
     pub fn is_blank(&self) -> bool {
@@ -412,7 +455,7 @@ pub fn join_and(query: &str, chain: &[String]) -> String {
     } else {
         trimmed.to_string()
     };
-    if chain.len() > 1 {
+    if chain.len() > 1 || has_top_level_or_difference(&right) {
         return format!("{left} & ({right})");
     }
     format!("{left} & {right}")
@@ -424,6 +467,13 @@ pub fn join_with(query: &str, operator: &str, operand: &str) -> String {
         return join_and(query, &[operand.to_string()]);
     }
     format!("{left} {operator} {operand}")
+}
+
+pub fn join_all_and(query: &str, operands: &[String]) -> String {
+    let trimmed = normalized(query);
+    operands.iter().fold(trimmed.to_string(), |acc, operand| {
+        join_and(&acc, std::slice::from_ref(operand))
+    })
 }
 
 fn partner_of(tokens: &[String], index: usize) -> Option<usize> {
@@ -576,4 +626,235 @@ pub fn delete_block(tokens: &mut Vec<String>, index: usize) {
         delete_operand(tokens, index);
     }
     normalize_blocks(tokens);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChipQueryRole {
+    Or,
+    And,
+    Not,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct QueryChipStates {
+    pub or_tags: Vec<TypedTag>,
+    pub and_tags: Vec<TypedTag>,
+    pub not_tags: Vec<TypedTag>,
+    pub or_types: Vec<TagType>,
+    pub and_types: Vec<TagType>,
+    pub not_types: Vec<TagType>,
+}
+
+impl QueryChipStates {
+    pub fn tag_role(&self, tag: &TypedTag) -> Option<ChipQueryRole> {
+        if self.or_tags.contains(tag) {
+            Some(ChipQueryRole::Or)
+        } else if self.and_tags.contains(tag) {
+            Some(ChipQueryRole::And)
+        } else if self.not_tags.contains(tag) {
+            Some(ChipQueryRole::Not)
+        } else {
+            None
+        }
+    }
+
+    pub fn type_role(&self, tag_type: &TagType) -> Option<ChipQueryRole> {
+        if self.or_types.contains(tag_type) {
+            Some(ChipQueryRole::Or)
+        } else if self.and_types.contains(tag_type) {
+            Some(ChipQueryRole::And)
+        } else if self.not_types.contains(tag_type) {
+            Some(ChipQueryRole::Not)
+        } else {
+            None
+        }
+    }
+
+    fn push_tag(&mut self, tag: TypedTag, role: ChipQueryRole) {
+        let target = match role {
+            ChipQueryRole::Or => &mut self.or_tags,
+            ChipQueryRole::And => &mut self.and_tags,
+            ChipQueryRole::Not => &mut self.not_tags,
+        };
+        push_unique(target, tag);
+    }
+
+    fn push_type(&mut self, tag_type: TagType, role: ChipQueryRole) {
+        let target = match role {
+            ChipQueryRole::Or => &mut self.or_types,
+            ChipQueryRole::And => &mut self.and_types,
+            ChipQueryRole::Not => &mut self.not_types,
+        };
+        push_unique(target, tag_type);
+    }
+}
+
+fn push_unique<T: PartialEq>(list: &mut Vec<T>, item: T) {
+    if !list.contains(&item) {
+        list.push(item);
+    }
+}
+
+pub fn analyze_query_chips(text: &str) -> QueryChipStates {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed == STAR_QUERY {
+        return QueryChipStates::default();
+    }
+    let Ok(node) = parse_nowarn(trimmed) else {
+        return QueryChipStates::default();
+    };
+    let mut states = QueryChipStates::default();
+    collect_query_chips(&node, ChipQueryRole::Or, &mut states);
+    states
+}
+
+fn collect_query_chips(
+    node: &QueryNode,
+    role: ChipQueryRole,
+    out: &mut QueryChipStates,
+) {
+    match node {
+        QueryNode::Or(children) => {
+            for child in children {
+                collect_query_chips(child, role, out);
+            }
+        }
+        QueryNode::And(children) => {
+            let child_role = match role {
+                ChipQueryRole::Not => ChipQueryRole::Not,
+                ChipQueryRole::Or | ChipQueryRole::And => ChipQueryRole::And,
+            };
+            for child in children {
+                collect_query_chips(child, child_role, out);
+            }
+        }
+        QueryNode::Difference(left, right) => {
+            collect_query_chips(left, role, out);
+            collect_query_chips(right, ChipQueryRole::Not, out);
+        }
+        QueryNode::TypedTag(tag) => {
+            if tag.tag_type().as_str() == "*" {
+                return;
+            }
+            if tag.label.as_str() == "*" {
+                out.push_type(tag.tag_type(), role);
+            } else {
+                out.push_tag(tag.clone(), role);
+            }
+        }
+        QueryNode::ColumnMatch { tag, label } => {
+            if label.as_str() == "*" {
+                out.push_type(TagType::from(*tag), role);
+            } else {
+                out.push_tag(TypedTag::retag(*tag, label), role);
+            }
+        }
+        QueryNode::Nest(nest) if nest.left.is_none() => {
+            if let Operand::TypeRef(tag_type) = &nest.right {
+                if tag_type.as_str() != "*" {
+                    out.push_type(tag_type.clone(), role);
+                }
+            }
+        }
+        QueryNode::Comparison(comparison) => {
+            collect_ne_comparison(comparison, out);
+        }
+        _ => {}
+    }
+}
+
+fn collect_ne_comparison(
+    comparison: &ComparisonNode,
+    out: &mut QueryChipStates,
+) {
+    let Operand::TypeRef(tag_type) = &comparison.first else {
+        return;
+    };
+    if tag_type.as_str() == "*" {
+        return;
+    }
+    let [(op, Operand::Literal(label))] = comparison.rest.as_slice() else {
+        return;
+    };
+    let (ComparisonOp::Scalar(basic) | ComparisonOp::Label(basic)) = op;
+    if *basic != BasicOp::Ne {
+        return;
+    }
+    if label.as_str() == "*" {
+        out.push_type(tag_type.clone(), ChipQueryRole::Not);
+    } else {
+        let tag = TypedTag::new(tag_type.clone(), label.as_str().as_str());
+        out.push_tag(tag, ChipQueryRole::Not);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{analyze_query_chips, ChipQueryRole, STAR_QUERY};
+    use crate::model::tags::parse_tag;
+    use ttfm::TagType;
+
+    #[test]
+    fn analyze_query_chips_classifies_or_and_not_tags_and_types() {
+        let a = parse_tag("project:selector").unwrap();
+        let b = parse_tag("status:todo").unwrap();
+        let c = parse_tag("status:done").unwrap();
+        let t_proj = TagType::from("project");
+        let t_status = TagType::from("status");
+
+        assert_eq!(analyze_query_chips(STAR_QUERY), Default::default());
+        assert_eq!(analyze_query_chips(""), Default::default());
+        assert_eq!(analyze_query_chips("project: |"), Default::default());
+
+        let single = analyze_query_chips("project:selector");
+        assert_eq!(single.or_tags, vec![a.clone()]);
+        assert_eq!(single.tag_role(&a), Some(ChipQueryRole::Or));
+        assert_eq!(single.tag_role(&b), None);
+
+        let or_q = analyze_query_chips("project:selector | status:todo");
+        assert_eq!(or_q.or_tags, vec![a.clone(), b.clone()]);
+        assert!(or_q.and_tags.is_empty());
+
+        let and_q = analyze_query_chips("project:selector & status:todo");
+        assert!(and_q.or_tags.is_empty());
+        assert_eq!(and_q.and_tags, vec![a.clone(), b.clone()]);
+
+        let diff_q = analyze_query_chips(
+            "(project:selector | status:todo) - status:done",
+        );
+        assert_eq!(diff_q.or_tags, vec![a.clone(), b.clone()]);
+        assert_eq!(diff_q.not_tags, vec![c.clone()]);
+
+        let ne_q = analyze_query_chips("status: :^= todo");
+        assert_eq!(ne_q.not_tags, vec![b.clone()]);
+        assert_eq!(ne_q.tag_role(&b), Some(ChipQueryRole::Not));
+
+        let proj_colon = analyze_query_chips("project:");
+        assert_eq!(proj_colon.or_types, vec![t_proj.clone()]);
+        let proj_star = analyze_query_chips("project:*");
+        assert_eq!(proj_star.or_types, vec![t_proj.clone()]);
+
+        let type_or = analyze_query_chips("project: | status:");
+        assert_eq!(type_or.or_types, vec![t_proj.clone(), t_status.clone()]);
+
+        let mixed = analyze_query_chips("project: & status:todo");
+        assert_eq!(mixed.and_types, vec![t_proj.clone()]);
+        assert_eq!(mixed.and_tags, vec![b.clone()]);
+
+        let type_diff = analyze_query_chips("project:* - status:*");
+        assert_eq!(type_diff.or_types, vec![t_proj.clone()]);
+        assert_eq!(type_diff.not_types, vec![t_status]);
+
+        let and_diff = analyze_query_chips(
+            "(project:selector & status:todo) - status:done",
+        );
+        assert!(and_diff.or_tags.is_empty());
+        assert_eq!(and_diff.and_tags, vec![a.clone(), b]);
+        assert_eq!(and_diff.not_tags, vec![c]);
+
+        let priority = analyze_query_chips(
+            "(project:selector | status:todo) - project:selector",
+        );
+        assert_eq!(priority.tag_role(&a), Some(ChipQueryRole::Or));
+    }
 }

@@ -99,6 +99,7 @@ pub struct Settings {
     pub plugins: Vec<(String, bool)>,
     pub initial_query: String,
     pub show_left_pane_headers: bool,
+    pub keep_zero_rank_stage: bool,
 }
 
 impl Default for Settings {
@@ -109,6 +110,7 @@ impl Default for Settings {
             plugins: plugins.map(|(name, on)| (name.to_string(), on)).into(),
             initial_query: "*:*".to_string(),
             show_left_pane_headers: true,
+            keep_zero_rank_stage: false,
         }
     }
 }
@@ -191,6 +193,12 @@ pub fn edit_settings(
     headers.set_widget_name("settings-left-pane-headers");
     headers.set_active(settings.show_left_pane_headers);
     form.append(&headers);
+    section(&form, "下ペイン");
+    let keep_zero =
+        gtk::CheckButton::with_label("ランク 0 になっても履歴を残す");
+    keep_zero.set_widget_name("settings-keep-zero-rank-stage");
+    keep_zero.set_active(settings.keep_zero_rank_stage);
+    form.append(&keep_zero);
     section(&form, "起動時の初期クエリ");
     let query = gtk::Entry::new();
     query.set_text(&settings.initial_query);
@@ -213,6 +221,7 @@ pub fn edit_settings(
     settings.index_dirs = dir_texts(&dirs);
     settings.initial_query = query.text().to_string();
     settings.show_left_pane_headers = headers.is_active();
+    settings.keep_zero_rank_stage = keep_zero.is_active();
     for (plugin, check) in settings.plugins.iter_mut().zip(plugins) {
         plugin.1 = check.is_active();
     }

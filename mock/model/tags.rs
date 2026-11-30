@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use ttfm::edit::EditStrategy;
 use ttfm::query::parse_nowarn;
 use ttfm::tag::TagRegistry;
-use ttfm::types::SType;
-use ttfm::{Item, ItemKind, QueryNode, TagType, TypedTag};
+use ttfm::types::{ItemId, SType};
+use ttfm::{Item, ItemKind, Origin, QueryNode, TagType, TypedTag};
 
 thread_local! {
     static REGISTRY: TagRegistry = TagRegistry::with_standard();
@@ -61,6 +61,18 @@ pub fn tag_text(tag: &TypedTag) -> String {
     format!("{}:{label}", tag.tag_type())
 }
 
+/// Format a tag's label using TTFM's `TagRegistry::format_display`.
+pub fn format_tag_label(tag: &TypedTag) -> String {
+    let kind = tag.tag_type().to_string();
+    let raw = tag.as_str();
+    REGISTRY.with(|registry| registry.format_display(&kind, &raw))
+}
+
+/// Format a tag for display (`type:formatted_label`).
+pub fn format_tag_display(tag: &TypedTag) -> String {
+    format!("{}:{}", tag.tag_type(), format_tag_label(tag))
+}
+
 pub fn definable_type(text: &str) -> Result<TagType, &'static str> {
     let name = text.trim().to_ascii_lowercase();
     let starts_with_letter =
@@ -109,11 +121,26 @@ pub fn tag_value(item: &Item, tag_type: SType) -> Option<String> {
         .map(|entry| entry.typed_tag.label.as_str())
 }
 
+fn non_empty_tag(item: &Item, tag_type: SType) -> Option<String> {
+    tag_value(item, tag_type).filter(|v| !v.is_empty())
+}
+
 pub fn item_title(item: &Item) -> String {
-    let first = item.representative.tags.first();
-    tag_value(item, SType::Name)
-        .or_else(|| tag_value(item, SType::Content))
-        .or_else(|| first.map(|tag| tag.label.as_str()))
+    let first = item
+        .representative
+        .tags
+        .first()
+        .map(|tag| tag.label.as_str())
+        .filter(|v| !v.is_empty());
+    if matches!(item.item_kind, ItemKind::Tag | ItemKind::Type) {
+        return non_empty_tag(item, SType::Content)
+            .or(first)
+            .or_else(|| non_empty_tag(item, SType::Name))
+            .unwrap_or_else(|| item.id.to_string());
+    }
+    non_empty_tag(item, SType::Name)
+        .or_else(|| non_empty_tag(item, SType::Content))
+        .or(first)
         .unwrap_or_else(|| item.id.to_string())
 }
 
@@ -131,16 +158,15 @@ pub fn item_path(item: &Item) -> Option<PathBuf> {
         .then(|| PathBuf::from(parentdir(item)).join(item_title(item)))
 }
 
-pub fn open_query(item: &Item) -> Option<String> {
-    match item.item_kind {
-        ItemKind::File if is_dir(item) => {
-            let path = item_path(item)?;
-            Some(format!("parentdir:\"{}\"", path.display()))
-        }
-        ItemKind::Tag => Some(item_title(item)),
-        ItemKind::Type => Some(format!("{}:*", item_title(item))),
-        ItemKind::File | ItemKind::Note | ItemKind::Volatile => None,
+pub fn parse_tag_title(raw: &str) -> Option<TypedTag> {
+    if let Some(tag) = parse_tag(raw) {
+        return Some(tag);
     }
+    let (kind, label) = raw.split_once(':')?;
+    if label.is_empty() {
+        return None;
+    }
+    Some(TypedTag::new(TagType::from(kind), label))
 }
 
 pub fn icon_name(item: &Item) -> &'static str {
@@ -171,4 +197,410 @@ pub fn id_query(ids: &[ttfm::types::ItemId]) -> String {
         .map(|id| format!("item_id:{}", id.as_i64()))
         .collect::<Vec<_>>()
         .join(" | ")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FocusAction {
+    QueryReplace(String),
+    QueryAppend(String),
+    ShowAsItem(String),
+    OpenExternal,
+    Delete,
+}
+
+/// Format a tag as a query selecting the Tag definition item itself.
+pub fn tag_definition_query(tag: &TypedTag) -> String {
+    crate::model::db::tag_exact_query(tag)
+}
+
+/// Format multiple tags as an OR query selecting their Tag definition items.
+pub fn tags_definition_query(tags: &[TypedTag]) -> Option<String> {
+    let parts: Vec<String> = tags.iter().map(tag_definition_query).collect();
+    (!parts.is_empty()).then(|| parts.join(" | "))
+}
+
+/// Format a Type as a query selecting the Type definition item itself.
+pub fn type_definition_query(tag_type: &TagType) -> String {
+    let name = tag_type.to_string();
+    let needs_quotes = name
+        .chars()
+        .any(|c| c.is_whitespace() || "&|()\"".contains(c));
+    if needs_quotes {
+        let escaped = crate::model::db::escape_ttql_quoted(&name, false);
+        format!("type:\"{escaped}\"")
+    } else {
+        format!("type:{name}")
+    }
+}
+
+/// Format multiple Types as an OR query selecting their Type definition items.
+pub fn types_definition_query(types: &[TagType]) -> Option<String> {
+    let parts: Vec<String> = types.iter().map(type_definition_query).collect();
+    (!parts.is_empty()).then(|| parts.join(" | "))
+}
+
+fn definition_query_for_item(item: &Item) -> Option<String> {
+    match item.item_kind {
+        ItemKind::Tag => {
+            parse_tag_title(&item_title(item)).map(|t| tag_definition_query(&t))
+        }
+        ItemKind::Type => {
+            Some(type_definition_query(&TagType::from(item_title(item))))
+        }
+        _ => None,
+    }
+}
+
+pub fn focus_query_operand(item: &Item) -> Option<String> {
+    match item.item_kind {
+        ItemKind::File if is_dir(item) => {
+            let path = item_path(item)?;
+            Some(format!("parentdir:\"{}\"", path.display()))
+        }
+        ItemKind::Tag => parse_tag_title(&item_title(item))
+            .map(|tag| tag_text(&tag))
+            .or_else(|| Some(item_title(item))),
+        ItemKind::Type => Some(format!("{}:*", item_title(item))),
+        ItemKind::File | ItemKind::Note | ItemKind::Volatile => None,
+    }
+}
+
+fn stack_query_actions(
+    items: &[Item],
+    expected: ItemKind,
+) -> Option<Vec<FocusAction>> {
+    if items.len() < 2 || !items.iter().all(|item| item.item_kind == expected) {
+        return None;
+    }
+    let operands: Vec<String> =
+        items.iter().filter_map(focus_query_operand).collect();
+    if operands.is_empty() {
+        return None;
+    }
+    let query = operands.join(" | ");
+    let mut actions = vec![
+        FocusAction::QueryReplace(query.clone()),
+        FocusAction::QueryAppend(query),
+    ];
+    let defs: Vec<String> =
+        items.iter().filter_map(definition_query_for_item).collect();
+    if !defs.is_empty() {
+        actions.push(FocusAction::ShowAsItem(defs.join(" | ")));
+    }
+    Some(actions)
+}
+
+fn item_stack_query(items: &[Item]) -> Option<String> {
+    let ids: Vec<ItemId> = items
+        .iter()
+        .map(|item| item.id)
+        .filter(|id| id.is_stored())
+        .collect();
+    (!ids.is_empty()).then(|| id_query(&ids))
+}
+
+pub fn focus_actions_for(items: &[Item]) -> Vec<FocusAction> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let mut actions = match items {
+        [only] => match focus_query_operand(only) {
+            Some(query) => {
+                let mut list = vec![
+                    FocusAction::QueryReplace(query.clone()),
+                    FocusAction::QueryAppend(query),
+                ];
+                if let Some(def_query) = definition_query_for_item(only) {
+                    list.push(FocusAction::ShowAsItem(def_query));
+                }
+                list
+            }
+            None => vec![FocusAction::OpenExternal],
+        },
+        many => stack_query_actions(many, ItemKind::Tag)
+            .or_else(|| stack_query_actions(many, ItemKind::Type))
+            .unwrap_or_else(|| {
+                let mut list = Vec::new();
+                if let Some(query) = item_stack_query(many) {
+                    list.push(FocusAction::QueryReplace(query));
+                }
+                list.push(FocusAction::OpenExternal);
+                list
+            }),
+    };
+    if items.iter().any(|item| item.id.is_stored()) {
+        actions.push(FocusAction::Delete);
+    }
+    actions
+}
+
+/// Format selected tags as newline-separated `type:label` text for clipboard.
+pub fn format_tags_for_clipboard(tags: &[TypedTag]) -> Option<String> {
+    (!tags.is_empty()).then(|| {
+        tags.iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+    })
+}
+
+/// Resolve clipboard text from selected tags, or focused/selected Tag items.
+pub fn copy_text_for_selection(
+    selected_tags: &[TypedTag],
+    focused: &[Item],
+    selected_items: &[Item],
+) -> Option<String> {
+    if let Some(text) = format_tags_for_clipboard(selected_tags) {
+        return Some(text);
+    }
+    let from_items = |items: &[Item]| -> Vec<TypedTag> {
+        items
+            .iter()
+            .filter(|item| item.item_kind == ItemKind::Tag)
+            .filter_map(|item| parse_tag_title(&item_title(item)))
+            .collect()
+    };
+    let tags = if !focused.is_empty() {
+        from_items(focused)
+    } else {
+        from_items(selected_items)
+    };
+    format_tags_for_clipboard(&tags)
+}
+
+pub fn virtual_tag_item(tag: &TypedTag) -> Item {
+    let mut item = Item::new_empty(ItemId::Volatile(0), ItemKind::Tag);
+    item.tags.push(
+        TypedTag::new(SType::Content, tag.to_string()),
+        Origin::Builtin,
+    );
+    item
+}
+
+pub fn virtual_type_item(tag_type: &TagType) -> Item {
+    let mut item = Item::new_empty(ItemId::Volatile(0), ItemKind::Type);
+    item.tags.push(
+        TypedTag::new(SType::Content, tag_type.to_string()),
+        Origin::Builtin,
+    );
+    item
+}
+
+#[cfg(test)]
+mod tests {
+    use ttfm::types::{ItemId, SType};
+    use ttfm::{Item, ItemKind, Origin, TagType, TypedTag};
+
+    use super::{
+        copy_text_for_selection, focus_actions_for, format_tag_display,
+        format_tag_label, format_tags_for_clipboard, parse_tag,
+        tag_definition_query, tags_definition_query, type_definition_query,
+        types_definition_query, virtual_tag_item, virtual_type_item,
+        FocusAction,
+    };
+
+    #[test]
+    fn focus_actions_resolve_query_actions_only_for_tag_type_and_dir() {
+        let mut stored_tag =
+            virtual_tag_item(&parse_tag("project:selector").unwrap());
+        stored_tag.id = ItemId::Stored(10);
+        assert_eq!(
+            focus_actions_for(&[stored_tag]),
+            vec![
+                FocusAction::QueryReplace("project:selector".into()),
+                FocusAction::QueryAppend("project:selector".into()),
+                FocusAction::ShowAsItem("tag:\"project:selector\"".into()),
+                FocusAction::Delete,
+            ]
+        );
+
+        let spaced_tag = virtual_tag_item(&parse_tag("note:\"a b\"").unwrap());
+        assert_eq!(
+            focus_actions_for(&[spaced_tag]),
+            vec![
+                FocusAction::QueryReplace("note:\"a b\"".into()),
+                FocusAction::QueryAppend("note:\"a b\"".into()),
+                FocusAction::ShowAsItem("tag:\"note:a b\"".into()),
+            ]
+        );
+
+        let type_item = virtual_type_item(&TagType::from("project"));
+        let type_status = virtual_type_item(&TagType::from("status"));
+        assert_eq!(
+            focus_actions_for(std::slice::from_ref(&type_item)),
+            vec![
+                FocusAction::QueryReplace("project:*".into()),
+                FocusAction::QueryAppend("project:*".into()),
+                FocusAction::ShowAsItem("type:project".into()),
+            ]
+        );
+        assert_eq!(
+            focus_actions_for(&[type_item, type_status]),
+            vec![
+                FocusAction::QueryReplace("project:* | status:*".into()),
+                FocusAction::QueryAppend("project:* | status:*".into()),
+                FocusAction::ShowAsItem("type:project | type:status".into()),
+            ]
+        );
+
+        let mut dir = Item::new_empty(ItemId::Stored(2), ItemKind::File);
+        dir.tags
+            .push(TypedTag::new(SType::IsDir, "true"), Origin::Builtin);
+        dir.tags
+            .push(TypedTag::new(SType::Parentdir, "/tmp"), Origin::Builtin);
+        dir.tags
+            .push(TypedTag::new(SType::Name, "docs"), Origin::Builtin);
+        assert_eq!(
+            focus_actions_for(&[dir]),
+            vec![
+                FocusAction::QueryReplace("parentdir:\"/tmp/docs\"".into()),
+                FocusAction::QueryAppend("parentdir:\"/tmp/docs\"".into()),
+                FocusAction::Delete,
+            ]
+        );
+
+        let mut file = Item::new_empty(ItemId::Stored(3), ItemKind::File);
+        file.tags
+            .push(TypedTag::new(SType::Name, "main.rs"), Origin::Builtin);
+        assert_eq!(
+            focus_actions_for(std::slice::from_ref(&file)),
+            vec![FocusAction::OpenExternal, FocusAction::Delete]
+        );
+
+        let other = Item::new_empty(ItemId::Stored(4), ItemKind::File);
+        assert_eq!(
+            focus_actions_for(&[file, other]),
+            vec![
+                FocusAction::QueryReplace("item_id:3 | item_id:4".into()),
+                FocusAction::OpenExternal,
+                FocusAction::Delete,
+            ]
+        );
+
+        let t1 = virtual_tag_item(&parse_tag("project:selector").unwrap());
+        let t2 = virtual_tag_item(&parse_tag("status:todo").unwrap());
+        assert_eq!(
+            focus_actions_for(&[t1, t2]),
+            vec![
+                FocusAction::QueryReplace(
+                    "project:selector | status:todo".into(),
+                ),
+                FocusAction::QueryAppend(
+                    "project:selector | status:todo".into(),
+                ),
+                FocusAction::ShowAsItem(
+                    "tag:\"project:selector\" | tag:\"status:todo\"".into(),
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn definition_query_formats_tags_and_types_with_escaping() {
+        let t1 = parse_tag("project:selector").unwrap();
+        let t2 = parse_tag("note:\"a b\"").unwrap();
+        assert_eq!(tag_definition_query(&t1), "tag:\"project:selector\"");
+        assert_eq!(tags_definition_query(&[]), None);
+        assert_eq!(
+            tags_definition_query(&[t1, t2]),
+            Some("tag:\"project:selector\" | tag:\"note:a b\"".into())
+        );
+
+        let k1 = TagType::from("project");
+        let k2 = TagType::from("two words");
+        assert_eq!(type_definition_query(&k1), "type:project");
+        assert_eq!(type_definition_query(&k2), "type:\"two words\"");
+        assert_eq!(types_definition_query(&[]), None);
+        assert_eq!(
+            types_definition_query(&[k1, TagType::from("status")]),
+            Some("type:project | type:status".into())
+        );
+    }
+
+    #[test]
+    fn item_title_skips_empty_name_and_uses_content() {
+        let mut item = Item::new_empty(ItemId::Stored(9), ItemKind::Tag);
+        item.tags
+            .push(TypedTag::new(SType::Name, ""), Origin::Builtin);
+        item.tags.push(
+            TypedTag::new(SType::Content, "project:beta"),
+            Origin::Builtin,
+        );
+        assert_eq!(super::item_title(&item), "project:beta");
+
+        let mut null_tag = Item::new_empty(ItemId::Stored(10), ItemKind::Tag);
+        null_tag
+            .tags
+            .push(TypedTag::new(SType::Name, "NULL"), Origin::User);
+        null_tag
+            .tags
+            .push(TypedTag::new(SType::Content, "project:beta"), Origin::User);
+        assert_eq!(super::item_title(&null_tag), "project:beta");
+
+        let mut null_type = Item::new_empty(ItemId::Stored(11), ItemKind::Type);
+        null_type
+            .tags
+            .push(TypedTag::new(SType::Name, "NULL"), Origin::User);
+        null_type
+            .tags
+            .push(TypedTag::new(SType::Content, "mood"), Origin::User);
+        assert_eq!(super::item_title(&null_type), "mood");
+    }
+
+    #[test]
+    fn clipboard_copy_formats_selected_tags_as_type_colon_label() {
+        let t1 = parse_tag("status:todo").unwrap();
+        let t2 = parse_tag("note:\"a b\"").unwrap();
+        assert_eq!(format_tags_for_clipboard(&[]), None);
+        assert_eq!(
+            format_tags_for_clipboard(&[t1.clone(), t2.clone()]),
+            Some("status:todo\nnote:a b".to_string())
+        );
+
+        let tag_item = virtual_tag_item(&t1);
+        let file_item = Item::new_empty(ItemId::Stored(5), ItemKind::File);
+        assert_eq!(
+            copy_text_for_selection(
+                &[t2],
+                std::slice::from_ref(&tag_item),
+                std::slice::from_ref(&file_item),
+            ),
+            Some("note:a b".to_string())
+        );
+        assert_eq!(
+            copy_text_for_selection(&[], &[tag_item.clone()], &[]),
+            Some("status:todo".to_string())
+        );
+        assert_eq!(
+            copy_text_for_selection(&[], &[], &[tag_item]),
+            Some("status:todo".into())
+        );
+        assert_eq!(copy_text_for_selection(&[], &[], &[file_item]), None);
+    }
+
+    #[test]
+    fn format_tag_display_uses_registry_format_display() {
+        let kb = TypedTag::new(SType::Size, 1500_i64);
+        assert_eq!(format_tag_label(&kb), "1.50KB");
+        assert_eq!(format_tag_display(&kb), "size:1.50KB");
+
+        let bytes = TypedTag::new(SType::Size, 42_i64);
+        assert_eq!(format_tag_display(&bytes), "size:42B");
+
+        let mtime = TypedTag::new(SType::Mtime, 1_700_000_000_i64);
+        let mtime_lbl = format_tag_label(&mtime);
+        assert_ne!(mtime_lbl, "1700000000");
+        assert_eq!(mtime_lbl.len(), 16);
+        assert!(mtime_lbl.contains('-'));
+        assert!(mtime_lbl.contains(':'));
+        assert_eq!(format_tag_display(&mtime), format!("mtime:{mtime_lbl}"));
+
+        let plain = parse_tag("status:todo").unwrap();
+        assert_eq!(format_tag_label(&plain), "todo");
+        assert_eq!(format_tag_display(&plain), "status:todo");
+
+        let item_id = parse_tag("item_id:2305843009213693952").unwrap();
+        assert_eq!(format_tag_label(&item_id), "File(0)");
+        assert_eq!(format_tag_display(&item_id), "item_id:File(0)");
+    }
 }

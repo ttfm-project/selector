@@ -12,11 +12,12 @@ use ttfm::{TagType, TypedTag};
 
 use super::Tx;
 use crate::app::Msg;
+use crate::model::stage::StageId;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Origin {
     Block(usize),
-    Staged(usize),
+    Staged(StageId),
     Inspector,
     Library,
 }
@@ -24,10 +25,13 @@ pub enum Origin {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Payload {
     Items(Vec<ItemId>),
-    StagedItem(usize, ItemId),
+    StagedItems(StageId, Vec<ItemId>),
     Tag(TypedTag, Origin),
+    Tags(Vec<TypedTag>, Origin),
     Type(TagType, Origin),
+    Types(Vec<TagType>, Origin),
     Query(String),
+    Operand(String),
     Favorite(usize),
 }
 
@@ -39,10 +43,11 @@ pub enum Zone {
     Pinned(Option<usize>),
     Favorites,
     Side,
+    SideSelected,
     Query,
     Center,
     Item(ItemId),
-    Chip(TypedTag),
+    Chip(TypedTag, Origin),
 }
 
 #[derive(Clone, Debug, glib::Boxed)]
@@ -144,6 +149,38 @@ pub fn chip_source(
     drag_source(widget, move |_| {
         Some((label.clone(), provider(payload.clone(), &[])))
     });
+}
+
+fn hooked_drag_source(
+    widget: &impl IsA<gtk::Widget>,
+    payload: Payload,
+    label: &str,
+    on_begin: impl Fn() + 'static,
+    on_end: impl Fn() + 'static,
+) {
+    let source = gtk::DragSource::new();
+    source.set_actions(gdk::DragAction::COPY);
+    source.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let badge_text = label.to_string();
+    source.connect_prepare(move |_, _, _| Some(provider(payload.clone(), &[])));
+    source.connect_drag_begin(move |_, drag| {
+        let badge = gtk::Label::new(Some(&badge_text));
+        badge.add_css_class("drag-badge");
+        gtk::DragIcon::for_drag(drag).set_child(Some(&badge));
+        on_begin();
+    });
+    source.connect_drag_end(move |_, _, _| on_end());
+    widget.add_controller(source);
+}
+
+pub fn stage_drag_source(
+    widget: &impl IsA<gtk::Widget>,
+    payload: Payload,
+    label: &str,
+    on_begin: impl Fn() + 'static,
+    on_end: impl Fn() + 'static,
+) {
+    hooked_drag_source(widget, payload, label, on_begin, on_end);
 }
 
 pub fn drop_target(

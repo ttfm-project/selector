@@ -3,25 +3,60 @@ use std::path::PathBuf;
 use ttfm::types::ItemId;
 use ttfm::TypedTag;
 
-use crate::app::{App, Outcome, Staged};
+use crate::app::{App, Outcome, StageClickOutcome, StageId, Staged};
 use crate::model::drop_plan::{drop_branches, merged};
+use crate::model::stage::tags_query;
 use crate::model::tags::{id_query, item_title, tag_text};
 use crate::ui::dnd::{Origin, Payload, Zone};
 
 const UNKNOWN_FAVORITE: &str = "ドロップされたお気に入りが見つかりません";
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum SideTagAction {
+    Attach(Vec<TypedTag>),
+    Untag(Vec<TypedTag>),
+    Ignore,
+}
+
+/// Resolve right-pane tag drops between the selected frame and tag library.
+pub(crate) fn side_tag_drop_action(
+    payload: &Payload,
+    in_selected: bool,
+) -> Option<SideTagAction> {
+    let (tags, origin) = match payload {
+        Payload::Tag(tag, origin) => (vec![tag.clone()], *origin),
+        Payload::Tags(tags, origin) => (tags.clone(), *origin),
+        _ => return None,
+    };
+    let action = match (in_selected, origin) {
+        (true, Origin::Inspector) => SideTagAction::Ignore,
+        (true, _) => SideTagAction::Attach(tags),
+        (false, Origin::Inspector) => SideTagAction::Untag(tags),
+        (false, _) => SideTagAction::Ignore,
+    };
+    Some(action)
+}
+
 impl App {
-    fn stage(&mut self, entry: Staged) {
-        if !self.staged.contains(&entry) {
-            self.staged.push(entry);
+    pub(crate) fn stage(&mut self, entry: Staged) {
+        self.staged.push_explicit(entry);
+    }
+
+    fn unstage(&mut self, id: StageId) {
+        if let Some(text) = self.staged.remove_by_id(id) {
+            self.note(format!("仮置きから除去しました: {text}"));
         }
     }
 
-    fn unstage(&mut self, index: usize) {
-        if index < self.staged.len() {
-            let entry = self.staged.remove(index);
-            self.note(format!("仮置きから除去しました: {}", entry.text()));
+    pub(crate) fn item_title_by_id(&self, id: ItemId) -> String {
+        if let Some(item) = self.items.iter().find(|item| item.id == id) {
+            return item_title(item);
         }
+        // DB 補完取得に失敗した場合は識別子文字列へフォールバックする。
+        let fetched = self.db.items(&id_query(&[id])).ok();
+        fetched
+            .and_then(|list| list.first().map(item_title))
+            .unwrap_or_else(|| id.to_string())
     }
 
     fn apply_query_to(&mut self, ids: &[ItemId]) -> Outcome {
@@ -73,28 +108,45 @@ impl App {
         self.apply_query_to(&ids)
     }
 
-    pub(crate) fn staged_clicked(&mut self, index: usize) -> Outcome {
-        let Some(entry) = self.staged.get(index).cloned() else {
+    pub(crate) fn staged_clicked(&mut self, id: StageId) -> Outcome {
+        match self.staged.click_stage(id) {
+            StageClickOutcome::Missing
+            | StageClickOutcome::BoostedOnly { .. } => return Ok(()),
+            StageClickOutcome::OpenPinned
+            | StageClickOutcome::BoostedAndOpen { .. } => {}
+        }
+        let Some(entry) = self.staged.get(id).cloned() else {
             return Ok(());
         };
-        let targets = self.targets();
         match entry {
-            Staged::Item(id, _) => self.apply_query_to(&[id]),
-            Staged::Tag(tag) if targets.is_empty() => {
-                self.append_query(tag_text(&tag))
+            Staged::Items(items) => {
+                let ids: Vec<ItemId> =
+                    items.into_iter().map(|(id, _)| id).collect();
+                self.focus_on(ids);
             }
-            Staged::Tag(tag) => self.attach(&targets, tag),
-            Staged::Type(tag_type) => self.append_query(format!("{tag_type}:")),
+            Staged::Tags(tags) => match tags.as_slice() {
+                [tag] => self.focus_tag(tag),
+                many if !many.is_empty() => self.focus_tags(many),
+                _ => {}
+            },
+            Staged::Types(types) => match types.as_slice() {
+                [tag_type] => self.focus_type(tag_type),
+                many if !many.is_empty() => self.focus_types(many),
+                _ => {}
+            },
         }
+        Ok(())
     }
 
     fn drop_on_trash(&mut self, payload: Payload) -> Outcome {
         match payload {
             Payload::Items(ids) => self.delete(&ids),
-            Payload::StagedItem(index, _)
-            | Payload::Tag(_, Origin::Staged(index))
-            | Payload::Type(_, Origin::Staged(index)) => {
-                self.unstage(index);
+            Payload::StagedItems(id, _)
+            | Payload::Tag(_, Origin::Staged(id))
+            | Payload::Tags(_, Origin::Staged(id))
+            | Payload::Type(_, Origin::Staged(id))
+            | Payload::Types(_, Origin::Staged(id)) => {
+                self.unstage(id);
                 Ok(())
             }
             Payload::Tag(_, Origin::Block(index))
@@ -102,9 +154,13 @@ impl App {
                 self.delete_block(index)
             }
             Payload::Tag(tag, Origin::Inspector) => self.remove_tag(tag),
+            Payload::Tags(tags, Origin::Inspector) => self.remove_tags(&tags),
             Payload::Tag(..)
+            | Payload::Tags(..)
             | Payload::Type(..)
+            | Payload::Types(..)
             | Payload::Query(_)
+            | Payload::Operand(_)
             | Payload::Favorite(_) => {
                 Err("一覧やクエリは直接削除できません".into())
             }
@@ -114,24 +170,44 @@ impl App {
     fn drop_on_stage(&mut self, payload: Payload) {
         match payload {
             Payload::Items(ids) => {
-                for id in &ids {
-                    let item = self.items.iter().find(|item| item.id == *id);
-                    let title = item.map(item_title);
-                    let title = title.unwrap_or_else(|| id.to_string());
-                    self.stage(Staged::Item(*id, title));
-                }
+                let count = ids.len();
+                let entries: Vec<(ItemId, String)> = ids
+                    .into_iter()
+                    .map(|id| (id, self.item_title_by_id(id)))
+                    .collect();
+                self.stage(Staged::Items(entries));
                 self.list.clear_selection();
-                self.focus.clear();
-                self.note(format!(
-                    "下ペインへ仮置きしました ({} 件)",
-                    ids.len()
-                ));
+                self.clear_focus();
+                self.note(format!("下ペインへ仮置きしました ({count} 件)"));
             }
-            Payload::Tag(tag, _) => self.stage(Staged::Tag(tag)),
-            Payload::Type(tag_type, _) => self.stage(Staged::Type(tag_type)),
-            Payload::StagedItem(..)
-            | Payload::Query(_)
-            | Payload::Favorite(_) => {}
+            Payload::StagedItems(id, _)
+            | Payload::Tag(_, Origin::Staged(id))
+            | Payload::Tags(_, Origin::Staged(id))
+            | Payload::Type(_, Origin::Staged(id))
+            | Payload::Types(_, Origin::Staged(id)) => {
+                if self.staged.promote_by_id(id) {
+                    self.note("仮置きへ昇格しました");
+                }
+            }
+            Payload::Tag(tag, _) => {
+                self.stage(Staged::single_tag(tag));
+            }
+            Payload::Tags(tags, _) => {
+                let count = tags.len();
+                self.stage(Staged::Tags(tags));
+                self.side.clear_tag_selection();
+                self.note(format!("下ペインへ仮置きしました ({count} 件)"));
+            }
+            Payload::Type(tag_type, _) => {
+                self.stage(Staged::single_type(tag_type));
+            }
+            Payload::Types(types, _) => {
+                let count = types.len();
+                self.stage(Staged::Types(types));
+                self.side.clear_type_selection();
+                self.note(format!("下ペインへ仮置きしました ({count} 件)"));
+            }
+            Payload::Query(_) | Payload::Operand(_) | Payload::Favorite(_) => {}
         }
     }
 
@@ -141,15 +217,7 @@ impl App {
     }
 
     fn payload_query(&self, payload: &Payload) -> Option<String> {
-        let query = match payload {
-            Payload::Query(query) => query.clone(),
-            Payload::Favorite(index) => self.favorite_query(*index)?,
-            Payload::Tag(tag, _) => tag_text(tag),
-            Payload::Type(tag_type, _) => format!("{tag_type}:*"),
-            Payload::Items(ids) => id_query(ids),
-            Payload::StagedItem(_, id) => staged_query(*id),
-        };
-        Some(query)
+        payload_query_with(payload, |i| self.favorite_query(i))
     }
 
     fn recalled(&self, payload: Payload, zone: &Zone) -> Payload {
@@ -192,13 +260,24 @@ impl App {
     fn drop_on_query(&mut self, payload: Payload) -> Outcome {
         let ids = match payload {
             Payload::Tag(tag, _) => return self.append_query(tag_text(&tag)),
+            Payload::Tags(tags, _) => {
+                let operands: Vec<String> = tags.iter().map(tag_text).collect();
+                let next = self.query.appended_all(&operands);
+                return self.set_query(&next);
+            }
             Payload::Type(tag_type, _) => {
                 return self.append_query(format!("{tag_type}:"));
             }
+            Payload::Types(types, _) => {
+                let operands: Vec<String> =
+                    types.iter().map(|t| format!("{t}:")).collect();
+                let next = self.query.appended_all(&operands);
+                return self.set_query(&next);
+            }
             Payload::Query(query) => return self.set_query(&query),
+            Payload::Operand(operand) => return self.append_query(operand),
             Payload::Favorite(_) => return Err(UNKNOWN_FAVORITE.into()),
-            Payload::Items(ids) => ids,
-            Payload::StagedItem(_, id) => vec![id],
+            Payload::Items(ids) | Payload::StagedItems(_, ids) => ids,
         };
         let operands: Vec<String> =
             ids.iter().map(|id| id_query(&[*id])).collect();
@@ -212,28 +291,51 @@ impl App {
         onto: Vec<ItemId>,
     ) -> Outcome {
         match payload {
-            Payload::Items(ids) => self.apply_query_to(&ids),
-            Payload::StagedItem(_, id) => self.apply_query_to(&[id]),
+            Payload::Items(ids) | Payload::StagedItems(_, ids) => {
+                self.apply_query_to(&ids)
+            }
             Payload::Tag(tag, _) => self.attach(&onto, tag),
-            Payload::Type(..) => Err("Type はアイテムに付与できません".into()),
+            Payload::Tags(tags, _) => self.attach_many(&onto, &tags),
+            Payload::Type(..) | Payload::Types(..) => {
+                Err("Type はアイテムに付与できません".into())
+            }
             Payload::Query(query) => self.set_query(&query),
+            Payload::Operand(_) => Ok(()),
             Payload::Favorite(_) => Err(UNKNOWN_FAVORITE.into()),
         }
     }
 
-    fn drop_on_chip(&mut self, payload: Payload, tag: TypedTag) -> Outcome {
+    fn drop_on_chip(
+        &mut self,
+        payload: Payload,
+        tag: TypedTag,
+        origin: Origin,
+    ) -> Outcome {
         match payload {
-            Payload::Items(ids) => self.attach(&ids, tag),
-            Payload::StagedItem(_, id) => self.attach(&[id], tag),
-            other => self.drop_on_side(other),
+            Payload::Items(ids) | Payload::StagedItems(_, ids) => {
+                self.attach(&ids, tag)
+            }
+            other => self.drop_on_side(other, origin == Origin::Inspector),
         }
     }
 
-    fn drop_on_side(&mut self, payload: Payload) -> Outcome {
+    fn drop_on_side(&mut self, payload: Payload, in_selected: bool) -> Outcome {
+        if let Some(action) = side_tag_drop_action(&payload, in_selected) {
+            return match action {
+                SideTagAction::Attach(tags) => {
+                    self.attach_many(&self.inspector_targets(), &tags)
+                }
+                SideTagAction::Untag(tags) => self.remove_tags(&tags),
+                SideTagAction::Ignore => Ok(()),
+            };
+        }
         match payload {
-            Payload::Type(..) | Payload::Query(_) => Ok(()),
-            Payload::Favorite(_) => Ok(()),
-            other => self.drop_on_items(other, self.targets()),
+            Payload::Type(..)
+            | Payload::Types(..)
+            | Payload::Query(_)
+            | Payload::Operand(_)
+            | Payload::Favorite(_) => Ok(()),
+            other => self.drop_on_items(other, self.inspector_targets()),
         }
     }
 
@@ -253,16 +355,163 @@ impl App {
             Zone::Item(id) => {
                 self.drop_on_items(payload, self.drag_targets(id))
             }
-            Zone::Side => self.drop_on_side(payload),
-            Zone::Chip(tag) => self.drop_on_chip(payload, tag),
+            Zone::Side => self.drop_on_side(payload, false),
+            Zone::SideSelected => self.drop_on_side(payload, true),
+            Zone::Chip(tag, origin) => self.drop_on_chip(payload, tag, origin),
         }
     }
+}
+
+fn payload_query_with(
+    payload: &Payload,
+    favorite: impl FnOnce(usize) -> Option<String>,
+) -> Option<String> {
+    let query = match payload {
+        Payload::Query(query) | Payload::Operand(query) => query.clone(),
+        Payload::Favorite(index) => favorite(*index)?,
+        Payload::Tag(tag, _) => tag_text(tag),
+        Payload::Tags(tags, _) => tags_query(tags),
+        Payload::Type(tag_type, _) => format!("{tag_type}:*"),
+        Payload::Types(types, _) => types
+            .iter()
+            .map(|t| format!("{t}:*"))
+            .collect::<Vec<_>>()
+            .join(" & "),
+        Payload::Items(ids) | Payload::StagedItems(_, ids) => id_query(ids),
+    };
+    Some(query)
 }
 
 fn gtk_label(text: &str) -> relm4::gtk::Label {
     relm4::gtk::Label::new(Some(text))
 }
 
-fn staged_query(id: ItemId) -> String {
-    id_query(&[id])
+#[cfg(test)]
+mod tests {
+    use ttfm::types::ItemId;
+
+    use super::{payload_query_with, side_tag_drop_action, SideTagAction};
+    use crate::model::tags::parse_tag;
+    use crate::ui::dnd::{Origin, Payload};
+
+    #[test]
+    fn side_tag_drop_action_distinguishes_attach_untag_and_same_area() {
+        let proj = parse_tag("project:selector").unwrap();
+        let todo = parse_tag("status:todo").unwrap();
+        let many = vec![proj.clone(), todo.clone()];
+
+        let lib_single = Payload::Tag(proj.clone(), Origin::Library);
+        let ins_single = Payload::Tag(todo.clone(), Origin::Inspector);
+        let staged_single = Payload::Tag(proj.clone(), Origin::Staged(1));
+        let block_single = Payload::Tag(proj.clone(), Origin::Block(0));
+        assert_eq!(
+            side_tag_drop_action(&lib_single, true),
+            Some(SideTagAction::Attach(vec![proj.clone()]))
+        );
+        assert_eq!(
+            side_tag_drop_action(&lib_single, false),
+            Some(SideTagAction::Ignore)
+        );
+        assert_eq!(
+            side_tag_drop_action(&ins_single, false),
+            Some(SideTagAction::Untag(vec![todo.clone()]))
+        );
+        assert_eq!(
+            side_tag_drop_action(&ins_single, true),
+            Some(SideTagAction::Ignore)
+        );
+        assert_eq!(
+            side_tag_drop_action(&staged_single, true),
+            Some(SideTagAction::Attach(vec![proj.clone()]))
+        );
+        assert_eq!(
+            side_tag_drop_action(&staged_single, false),
+            Some(SideTagAction::Ignore)
+        );
+        assert_eq!(
+            side_tag_drop_action(&block_single, true),
+            Some(SideTagAction::Attach(vec![proj]))
+        );
+        assert_eq!(
+            side_tag_drop_action(&block_single, false),
+            Some(SideTagAction::Ignore)
+        );
+
+        let lib_many = Payload::Tags(many.clone(), Origin::Library);
+        let ins_many = Payload::Tags(many.clone(), Origin::Inspector);
+        assert_eq!(
+            side_tag_drop_action(&lib_many, true),
+            Some(SideTagAction::Attach(many.clone()))
+        );
+        assert_eq!(
+            side_tag_drop_action(&lib_many, false),
+            Some(SideTagAction::Ignore)
+        );
+        assert_eq!(
+            side_tag_drop_action(&ins_many, false),
+            Some(SideTagAction::Untag(many))
+        );
+        assert_eq!(
+            side_tag_drop_action(&ins_many, true),
+            Some(SideTagAction::Ignore)
+        );
+
+        assert_eq!(
+            side_tag_drop_action(
+                &Payload::Items(vec![ItemId::Stored(1)]),
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            side_tag_drop_action(
+                &Payload::Type(ttfm::TagType::from("status"), Origin::Library),
+                true,
+            ),
+            None
+        );
+        assert_eq!(
+            side_tag_drop_action(&Payload::Query("status:todo".into()), true),
+            None
+        );
+    }
+
+    #[test]
+    fn payload_query_with_formats_staged_stacks_and_tags() {
+        let items =
+            Payload::StagedItems(0, vec![ItemId::Stored(3), ItemId::Stored(7)]);
+        assert_eq!(
+            payload_query_with(&items, |_| None).as_deref(),
+            Some("item_id:3 | item_id:7")
+        );
+
+        let tags = Payload::Tags(
+            vec![
+                parse_tag("project:selector").unwrap(),
+                parse_tag("status:todo").unwrap(),
+            ],
+            Origin::Library,
+        );
+        assert_eq!(
+            payload_query_with(&tags, |_| None).as_deref(),
+            Some("project:selector & status:todo")
+        );
+
+        let types = Payload::Types(
+            vec![
+                ttfm::TagType::from("project"),
+                ttfm::TagType::from("status"),
+            ],
+            Origin::Library,
+        );
+        assert_eq!(
+            payload_query_with(&types, |_| None).as_deref(),
+            Some("project:* & status:*")
+        );
+        assert_eq!(
+            payload_query_with(&Payload::Operand("tag:*".into()), |_| None)
+                .as_deref(),
+            Some("tag:*")
+        );
+    }
 }

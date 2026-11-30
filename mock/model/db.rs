@@ -1,7 +1,11 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(test)]
+use std::sync::OnceLock;
 
 use anyhow::Result;
 use ttfm::autocomplete::{resolve_ttql_candidates, TtqlRole};
@@ -148,7 +152,7 @@ fn admit_tag_row(
     (kind_ok && filter.admits(&tag)).then_some(tag)
 }
 
-pub(super) fn escape_ttql_quoted(raw: &str, glob_meta: bool) -> String {
+pub(crate) fn escape_ttql_quoted(raw: &str, glob_meta: bool) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
         match ch {
@@ -168,7 +172,7 @@ pub(super) fn escape_ttql_quoted(raw: &str, glob_meta: bool) -> String {
     out
 }
 
-pub(super) fn tag_exact_query(tag: &TypedTag) -> String {
+pub(crate) fn tag_exact_query(tag: &TypedTag) -> String {
     let escaped = escape_ttql_quoted(&tag.to_string(), false);
     format!("tag:\"{escaped}\"")
 }
@@ -212,7 +216,7 @@ impl CachedSearch {
 pub struct Db {
     store: Store,
     registry: TagRegistry,
-    root: PathBuf,
+    owned_root: Option<PathBuf>,
     page_cache: RefCell<Option<CachedSearch>>,
     type_names: RefCell<Option<Vec<String>>>,
     tag_partitions: RefCell<Option<BTreeMap<String, usize>>>,
@@ -231,32 +235,116 @@ fn write_samples(files: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let dst_path = dst.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir_all(&entry.path(), &dst_path)?;
+        } else {
+            std::fs::copy(entry.path(), dst_path)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn sample_template_root() -> &'static Path {
+    static TEMPLATE: OnceLock<PathBuf> = OnceLock::new();
+    TEMPLATE
+        .get_or_init(|| {
+            let name = format!("selector-mock-tpl-{}", std::process::id());
+            let root = std::env::temp_dir().join(name);
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root)
+                .expect("sample template dir must be creatable");
+            let root = root
+                .canonicalize()
+                .expect("sample template must canonicalize");
+            let _db = Db::build_sample_root(&root, None)
+                .expect("sample template db must build");
+            root
+        })
+        .as_path()
+}
+
+fn create_temp_root() -> Result<PathBuf> {
+    let serial = NEXT_ROOT.fetch_add(1, Ordering::Relaxed);
+    let name = format!("selector-mock-{}-{serial}", std::process::id());
+    let root = std::env::temp_dir().join(name);
+    std::fs::create_dir_all(&root)?;
+    Ok(root.canonicalize()?)
+}
+
 impl Db {
-    pub fn with_samples() -> Result<Self> {
-        let serial = NEXT_ROOT.fetch_add(1, Ordering::Relaxed);
-        let name = format!("selector-mock-{}-{serial}", std::process::id());
-        let root = std::env::temp_dir().join(name);
-        std::fs::create_dir_all(&root)?;
-        let root = root.canonicalize()?;
-        let files = root.join("files");
-        write_samples(&files)?;
-        let store = Store::open(root.join("db"))?;
+    fn open_db_dir(
+        db_dir: PathBuf,
+        owned_root: Option<PathBuf>,
+    ) -> Result<Self> {
+        let store = Store::open(db_dir)?;
         let registry = TagRegistry::with_standard();
         let indexer = Indexer::new(&store, &registry);
         indexer.initialize_tables()?;
-        indexer.run(&[&files], None, false)?;
-        let db = Self {
+        Ok(Self {
             store,
             registry,
-            root,
+            owned_root,
             page_cache: RefCell::new(None),
             type_names: RefCell::new(None),
             tag_partitions: RefCell::new(None),
-        };
+        })
+    }
+
+    fn build_sample_root(
+        root: &Path,
+        owned_root: Option<PathBuf>,
+    ) -> Result<Self> {
+        let files = root.join("files");
+        write_samples(&files)?;
+        let db = Self::open_db_dir(root.join("db"), owned_root)?;
+        let indexer = Indexer::new(&db.store, &db.registry);
+        indexer.run(&[&files], None, false)?;
         for (search, tag) in SAMPLE_TAGS {
             db.seed(search, tag)?;
         }
         Ok(db)
+    }
+
+    #[cfg(not(test))]
+    pub fn with_samples() -> Result<Self> {
+        let root = create_temp_root()?;
+        Self::build_sample_root(&root, Some(root.clone()))
+    }
+
+    #[cfg(test)]
+    pub fn with_samples() -> Result<Self> {
+        let root = create_temp_root()?;
+        copy_dir_all(&sample_template_root().join("db"), &root.join("db"))?;
+        Self::open_db_dir(root.join("db"), Some(root))
+    }
+
+    #[cfg(test)]
+    pub fn shared_samples() -> Rc<Self> {
+        thread_local! {
+            static SHARED: RefCell<Option<Rc<Db>>> = const {
+                RefCell::new(None)
+            };
+        }
+        SHARED.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if let Some(db) = slot.as_ref() {
+                return Rc::clone(db);
+            }
+            let db_dir = sample_template_root().join("db");
+            let db = Rc::new(
+                Self::open_db_dir(db_dir, None)
+                    .expect("shared sample db must open"),
+            );
+            *slot = Some(Rc::clone(&db));
+            db
+        })
     }
 
     fn invalidate_cache(&self) {
@@ -556,6 +644,33 @@ impl Db {
         self.lookup_tag_kind(tag).is_some()
     }
 
+    pub fn find_tag_item(&self, tag: &TypedTag) -> Option<Item> {
+        let exact_text = tag.to_string();
+        let kind = tag.tag_type().to_string();
+        let origins = self.partition_origins(&kind);
+        if origins == 0 {
+            return None;
+        }
+        let has_glob = exact_text.contains(['*', '?', '[']);
+        let query = if origins == 1 && !has_glob {
+            tag_exact_query(tag)
+        } else {
+            tag_glob_query(&kind, &tag.label.as_str())
+        };
+        let found = self.items(&query).ok()?;
+        found.into_iter().find(|item| {
+            item.item_kind == ItemKind::Tag && item_title(item) == exact_text
+        })
+    }
+
+    pub fn find_type_item(&self, tag_type: &TagType) -> Option<Item> {
+        let name = tag_type.to_string();
+        let found = self.items("type:*").ok()?;
+        found.into_iter().find(|item| {
+            item.item_kind == ItemKind::Type && item_title(item) == name
+        })
+    }
+
     pub(super) fn tag_page(
         &self,
         custom: bool,
@@ -650,8 +765,67 @@ impl Db {
 
 impl Drop for Db {
     fn drop(&mut self) {
-        if let Err(error) = std::fs::remove_dir_all(&self.root) {
-            eprintln!("sample data left at {}: {error}", self.root.display());
+        let Some(root) = self.owned_root.as_ref() else {
+            return;
+        };
+        if let Err(error) = std::fs::remove_dir_all(root) {
+            eprintln!("sample data left at {}: {error}", root.display());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+
+    use ttfm::{ItemKind, TagType};
+
+    use super::Db;
+    use crate::model::tags::parse_tag;
+
+    #[test]
+    fn with_samples_isolates_copies_and_shared_samples_reuses_instance() {
+        let a = Db::with_samples().unwrap();
+        let b = Db::with_samples().unwrap();
+        let seeded = parse_tag("project:selector").unwrap();
+        assert!(a.knows_tag(&seeded));
+        assert!(b.knows_tag(&seeded));
+
+        let iso_mood = TagType::from("iso_mood");
+        let iso_tag = parse_tag("project:iso_only").unwrap();
+        assert!(a.create_type(&iso_mood).unwrap());
+        assert!(a.create_tag(&iso_tag).unwrap());
+        assert!(a.knows_type(&iso_mood));
+        assert!(a.knows_tag(&iso_tag));
+        assert!(!b.knows_type(&iso_mood));
+        assert!(!b.knows_tag(&iso_tag));
+
+        let s1 = Db::shared_samples();
+        let s2 = Db::shared_samples();
+        assert!(Rc::ptr_eq(&s1, &s2));
+        assert!(s1.knows_tag(&seeded));
+    }
+
+    #[test]
+    fn find_tag_item_and_find_type_item_return_full_items() {
+        let db = Db::with_samples().unwrap();
+        let proj = parse_tag("project:selector").unwrap();
+        assert!(db.find_tag_item(&proj).is_none());
+
+        let beta = parse_tag("project:beta").unwrap();
+        assert!(db.create_tag(&beta).unwrap());
+        let found = db.find_tag_item(&beta).unwrap();
+        assert_eq!(found.item_kind, ItemKind::Tag);
+        assert!(found.id.is_stored());
+
+        let missing = parse_tag("project:does_not_exist").unwrap();
+        assert!(db.find_tag_item(&missing).is_none());
+
+        let mood = TagType::from("mood");
+        assert!(db.find_type_item(&mood).is_none());
+        assert!(db.create_type(&mood).unwrap());
+        let found_type = db.find_type_item(&mood).unwrap();
+        assert_eq!(found_type.item_kind, ItemKind::Type);
+        assert!(found_type.id.is_stored());
     }
 }

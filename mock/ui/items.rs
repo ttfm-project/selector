@@ -7,13 +7,18 @@ use relm4::gtk::gio;
 use relm4::gtk::glib;
 use relm4::gtk::prelude::*;
 use ttfm::types::{ItemId, Order, SType};
-use ttfm::{Item, TagType, TypedTag};
+use ttfm::{Item, ItemKind, TagType, TypedTag};
 
 use super::dnd::{self, Origin, Payload, Zone};
-use super::{ancestor, button, clear, delete_menu, set_class, Ctx};
+use super::identicon::CompactTagChip;
+use super::{
+    ancestor, build_tag_menu, build_type_menu, button, clear, context_menu,
+    set_class, tag_menu, Ctx,
+};
 use crate::app::Msg;
 use crate::model::tags::{
-    display_name, icon_name, is_editable, item_path, parentdir,
+    display_name, focus_actions_for, format_tag_display, format_tag_label,
+    icon_name, item_path, item_title, parentdir, parse_tag_title, FocusAction,
 };
 
 const HANDLE: &str = "item-drag-handle";
@@ -42,7 +47,23 @@ fn mtime_text(item: &Item) -> String {
         .to_string()
 }
 
-fn fill_card(card: &gtk::Box, item: &Item) {
+fn wire_tag_chip(
+    chip: &impl IsA<gtk::Widget>,
+    ctx: &Ctx,
+    tag: &TypedTag,
+    origin: Origin,
+) {
+    let click = gtk::GestureClick::new();
+    click.set_button(gdk::BUTTON_PRIMARY);
+    let (tx, staged) = (ctx.tx.clone(), tag.clone());
+    click.connect_pressed(move |_, _, _, _| {
+        tx.emit(Msg::StageTempTags(vec![staged.clone()]));
+    });
+    chip.add_controller(click);
+    tag_menu(chip, ctx, tag.clone(), origin, false);
+}
+
+fn fill_card(ctx: &Ctx, card: &gtk::Box, item: &Item) {
     let icon = gtk::Image::from_icon_name(icon_name(item));
     icon.set_pixel_size(40);
     card.append(&icon);
@@ -56,13 +77,24 @@ fn fill_card(card: &gtk::Box, item: &Item) {
         .iter()
         .filter(|entry| entry.origin == ttfm::Origin::User);
     for entry in user_tags.take(2) {
-        let text = entry.typed_tag.to_string();
-        let chip = gtk::Label::new(Some(&text));
-        chip.add_css_class("tag-chip");
-        chip.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        let tag = Payload::Tag(entry.typed_tag.clone(), Origin::Library);
-        dnd::chip_source(&chip, tag, &text);
-        card.append(&chip);
+        let tag = &entry.typed_tag;
+        let label_text = format_tag_label(tag);
+        let text = format_tag_display(tag);
+        let prefix = format!("{}:", tag.tag_type());
+        let chip = CompactTagChip::new(
+            Some(&prefix),
+            &label_text,
+            None,
+            &text,
+            &text,
+            "tag-chip",
+        );
+        chip.root.set_halign(gtk::Align::Center);
+        chip.apply_max_width(120);
+        let payload = Payload::Tag(tag.clone(), Origin::Library);
+        dnd::chip_source(&chip.root, payload, &text);
+        wire_tag_chip(&chip.root, ctx, tag, Origin::Library);
+        card.append(&chip.root);
     }
 }
 
@@ -150,9 +182,28 @@ fn setup_cell(
         None => Zone::Center,
     });
     let (of, targets) = (list_item.clone(), shared.clone());
-    delete_menu(&cell, &shared.ctx, move || {
-        let ids = targets.drag_targets(current(&of)?.id);
-        Some(Payload::Items(ids))
+    context_menu(&cell, &shared.ctx, move |panel, tx| {
+        let item = current(&of)?;
+        let ids = targets.drag_targets(item.id);
+        if ids.len() == 1 && item.item_kind == ItemKind::Tag {
+            if let Some(tag) = parse_tag_title(&item_title(&item)) {
+                return Some(build_tag_menu(
+                    panel,
+                    tx,
+                    tag,
+                    Origin::Library,
+                    false,
+                ));
+            }
+        }
+        if ids.len() == 1 && item.item_kind == ItemKind::Type {
+            let tag_type = TagType::from(item_title(&item));
+            return Some(build_type_menu(panel, tx, tag_type));
+        }
+        let menu = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let delete = Msg::Dropped(Payload::Items(ids), Zone::Trash);
+        menu.append(&panel.button("削除", tx, delete));
+        Some(menu)
     });
     if !handle {
         return;
@@ -176,10 +227,10 @@ fn factory(
     fill: impl Fn(&gtk::Box, &Item) + 'static,
 ) -> gtk::SignalListItemFactory {
     let factory = gtk::SignalListItemFactory::new();
-    let shared = shared.clone();
+    let setup_shared = shared.clone();
     factory.connect_setup(move |_, object| {
         if let Some(list_item) = object.downcast_ref::<gtk::ListItem>() {
-            setup_cell(list_item, &shared, class, handle);
+            setup_cell(list_item, &setup_shared, class, handle);
         }
     });
     factory.connect_bind(move |_, object| {
@@ -288,8 +339,16 @@ pub struct Items {
     pill: gtk::Box,
     dimmer: gtk::Box,
     card: gtk::Box,
-    focused: RefCell<Vec<Item>>,
+    focused: RefCell<(Vec<Item>, Option<bool>)>,
     can_page: Rc<Cell<bool>>,
+}
+
+fn item_at_handle(
+    shared: &Shared,
+    handle: Option<gtk::Widget>,
+) -> Option<Item> {
+    let name = handle?.widget_name();
+    shared.items().find(|item| item.id.to_string() == *name)
 }
 
 // A press decides between dragging and rubberband selection by its position:
@@ -304,21 +363,34 @@ fn route_presses(stack: &gtk::Stack, items: &Items) {
         let is_chrome = |widget: &gtk::Widget| {
             ["header", "scrollbar"].contains(&widget.css_name().as_str())
         };
-        if ancestor(&picked, is_chrome).is_some() {
+        let is_tag = |widget: &gtk::Widget| {
+            widget.has_css_class("tag-chip")
+                || widget.has_css_class("tag-chip-forbidden")
+        };
+        if ancestor(&picked, is_chrome).is_some()
+            || ancestor(&picked, is_tag).is_some()
+        {
             return None;
         }
         Some(ancestor(&picked, |widget| widget.has_css_class(HANDLE)))
     };
     let (grid, column) = (items.grid.clone(), items.column.clone());
     let pressed_at = Rc::new(Cell::new((0, 0)));
-    let pressed = pressed_at.clone();
+    let (pressed, shared_press) = (pressed_at.clone(), items.shared.clone());
     click.connect_pressed(move |gesture, _, x, y| {
         pressed.set((x as i32, y as i32));
         let ctrl = gdk::ModifierType::CONTROL_MASK;
-        let on_handle = matches!(handle_at(gesture, x, y), Some(Some(_)));
+        let handle = handle_at(gesture, x, y);
+        let on_handle = matches!(handle, Some(Some(_)));
         let drags = on_handle && !gesture.current_event_state().contains(ctrl);
         grid.set_enable_rubberband(!drags);
         column.set_enable_rubberband(!drags);
+        if let Some(item) =
+            handle.and_then(|found| item_at_handle(&shared_press, found))
+        {
+            let ids = shared_press.drag_targets(item.id);
+            shared_press.ctx.tx.emit(Msg::StageTempItems(ids));
+        }
     });
     let shared = items.shared.clone();
     click.connect_released(move |gesture, _, x, y| {
@@ -330,11 +402,7 @@ fn route_presses(stack: &gtk::Stack, items: &Items) {
         let Some(handle) = handle_at(gesture, x, y).filter(|_| !moved) else {
             return;
         };
-        let name = handle.map(|handle| handle.widget_name());
-        let clicked = shared.items().find(|item| {
-            name.as_ref()
-                .is_some_and(|name| item.id.to_string() == *name)
-        });
+        let clicked = item_at_handle(&shared, handle);
         gesture.set_state(gtk::EventSequenceState::Claimed);
         shared.ctx.tx.emit(match clicked {
             Some(item) => Msg::ClickItem(item.id),
@@ -342,6 +410,14 @@ fn route_presses(stack: &gtk::Stack, items: &Items) {
         });
     });
     stack.add_controller(click);
+}
+
+fn is_on_focus_backdrop(gesture: &gtk::GestureClick, x: f64, y: f64) -> bool {
+    let picked = gesture
+        .widget()
+        .and_then(|dimmer| dimmer.pick(x, y, gtk::PickFlags::DEFAULT));
+    let on_card = |w: &gtk::Widget| w.has_css_class("focus-card");
+    picked.is_some_and(|picked| ancestor(&picked, on_card).is_none())
 }
 
 fn focus_layer(overlay: &gtk::Overlay, tx: &super::Tx) -> (gtk::Box, gtk::Box) {
@@ -355,14 +431,22 @@ fn focus_layer(overlay: &gtk::Overlay, tx: &super::Tx) -> (gtk::Box, gtk::Box) {
     card.set_vexpand(true);
     card.set_size_request(400, -1);
     dimmer.append(&card);
+    dnd::drop_target(&dimmer, tx, || Zone::Center);
+    let pressed_backdrop = Rc::new(Cell::new(false));
     let click = gtk::GestureClick::new();
-    let tx = tx.clone();
+    let pressed_on_press = pressed_backdrop.clone();
     click.connect_pressed(move |gesture, _, x, y| {
-        let picked = gesture
-            .widget()
-            .and_then(|dimmer| dimmer.pick(x, y, gtk::PickFlags::DEFAULT));
-        let on_card = |w: &gtk::Widget| w.has_css_class("focus-card");
-        if picked.is_some_and(|picked| ancestor(&picked, on_card).is_none()) {
+        let on_backdrop = is_on_focus_backdrop(gesture, x, y);
+        pressed_on_press.set(on_backdrop);
+        if on_backdrop {
+            // Defer closing until release so `dimmer` is never hidden mid-press
+            // while pointer/D&D capture or active state tracking is in flight.
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+        }
+    });
+    let tx = tx.clone();
+    click.connect_released(move |gesture, _, x, y| {
+        if pressed_backdrop.take() && is_on_focus_backdrop(gesture, x, y) {
             tx.emit(Msg::ClickBackground);
         }
     });
@@ -371,43 +455,14 @@ fn focus_layer(overlay: &gtk::Overlay, tx: &super::Tx) -> (gtk::Box, gtk::Box) {
     (dimmer, card)
 }
 
-fn focus_chip(tag: &TypedTag) -> gtk::Label {
-    let text = tag.to_string();
-    let chip = gtk::Label::new(Some(&text));
-    chip.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-    chip.set_max_width_chars(24);
-    if !is_editable(&tag.tag_type()) {
-        chip.add_css_class("tag-chip-forbidden");
-        return chip;
+fn member_focus_msg(item: &Item) -> Option<Msg> {
+    if item.item_kind == ItemKind::Tag {
+        return parse_tag_title(&item_title(item)).map(Msg::FocusTag);
     }
-    chip.add_css_class("tag-chip");
-    let payload = Payload::Tag(tag.clone(), Origin::Inspector);
-    dnd::chip_source(&chip, payload, &text);
-    chip
-}
-
-fn focus_details(item: &Item) -> gtk::Box {
-    let details = gtk::Box::new(gtk::Orientation::Vertical, 4);
-    let place = item_path(item)
-        .map(|path| path.display().to_string())
-        .unwrap_or_else(|| display_name(item));
-    let info = format!(
-        "場所: {place}\nサイズ: {}  |  更新日: {}  |  Rank: {}",
-        size_text(item),
-        mtime_text(item),
-        item.rank
-    );
-    let label = gtk::Label::new(Some(&info));
-    label.set_wrap(true);
-    details.append(&label);
-    let chips = gtk::FlowBox::new();
-    chips.set_max_children_per_line(3);
-    chips.set_selection_mode(gtk::SelectionMode::None);
-    for entry in &item.tags.entries {
-        chips.append(&focus_chip(&entry.typed_tag));
+    if item.item_kind == ItemKind::Type {
+        return Some(Msg::FocusType(TagType::from(item_title(item))));
     }
-    details.append(&chips);
-    details
+    item.id.is_stored().then(|| Msg::FocusItems(vec![item.id]))
 }
 
 impl Items {
@@ -424,10 +479,11 @@ impl Items {
             store,
             selection: selection.clone(),
         });
-        let cards = factory(&shared, "item-card", true, |card, item| {
+        let ctx_cards = ctx.clone();
+        let cards = factory(&shared, "item-card", true, move |card, item| {
             card.set_orientation(gtk::Orientation::Vertical);
             card.set_hexpand(true);
-            fill_card(card, item);
+            fill_card(&ctx_cards, card, item);
         });
         let grid = gtk::GridView::new(Some(selection.clone()), Some(cards));
         grid.set_max_columns(12);
@@ -573,26 +629,43 @@ impl Items {
         self.pill.append(&button("選択解除 (Esc)", tx, Msg::Escape));
     }
 
-    fn show_focus(&self, focused: &[Item]) {
-        if *self.focused.borrow() == focused {
+    fn show_focus(&self, focused: &[Item], stage_pin: Option<bool>) {
+        let state = (focused.to_vec(), stage_pin);
+        if *self.focused.borrow() == state {
             return;
         }
-        self.focused.replace(focused.to_vec());
+        self.focused.replace(state);
         let tx = &self.shared.ctx.tx;
-        set_class(&self.stack, "dimmed-bg", !focused.is_empty());
-        self.dimmer.set_visible(!focused.is_empty());
+        let has_focus = !focused.is_empty();
+        set_class(&self.stack, "dimmed-bg", has_focus);
+        self.stack.set_can_target(!has_focus);
+        self.dimmer.set_visible(has_focus);
         clear(&self.card);
         let Some(first) = focused.first() else {
             return;
         };
         let title = match focused {
             [one] => display_name(one),
-            many => format!("複数アイテムをフォーカス中 ({} 件)", many.len()),
+            many if many.iter().all(|i| i.item_kind == ItemKind::Tag) => {
+                format!("タグスタック ({} 件)", many.len())
+            }
+            many if many.iter().all(|i| i.item_kind == ItemKind::Type) => {
+                format!("Type スタック ({} 件)", many.len())
+            }
+            many => format!("アイテムスタック ({} 件)", many.len()),
         };
+        let is_stack = focused.len() > 1;
         let header = gtk::Box::new(gtk::Orientation::Vertical, 6);
-        let icon = gtk::Image::from_icon_name(icon_name(first));
-        icon.set_pixel_size(48);
-        header.append(&icon);
+        if is_stack {
+            let icon = super::stack_icon_widget(48);
+            icon.set_halign(gtk::Align::Center);
+            icon.set_widget_name("focus-stack-icon");
+            header.append(&icon);
+        } else {
+            let icon = gtk::Image::from_icon_name(icon_name(first));
+            icon.set_pixel_size(48);
+            header.append(&icon);
+        }
         let label = gtk::Label::new(Some(&title));
         label.add_css_class("title-2");
         header.append(&label);
@@ -601,22 +674,66 @@ impl Items {
             (!paths.is_empty()).then(|| (title.clone(), dnd::files(&paths)))
         });
         self.card.append(&header);
-        let list = gtk::Box::new(gtk::Orientation::Vertical, 8);
-        for item in focused {
-            list.append(&focus_details(item));
+        if is_stack {
+            let list = gtk::Box::new(gtk::Orientation::Vertical, 8);
+            for item in focused {
+                if let Some(msg) = member_focus_msg(item) {
+                    let member = button(&display_name(item), tx, msg);
+                    member.add_css_class("flat");
+                    member.set_halign(gtk::Align::Start);
+                    list.append(&member);
+                }
+            }
+            let scroller = super::scrolled(&list, false);
+            scroller.set_max_content_height(280);
+            scroller.set_propagate_natural_height(true);
+            self.card.append(&scroller);
         }
-        let scroller = super::scrolled(&list, false);
-        scroller.set_max_content_height(280);
-        scroller.set_propagate_natural_height(true);
-        self.card.append(&scroller);
-        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         actions.set_halign(gtk::Align::Center);
-        let open = button("開く (Enter)", tx, Msg::OpenFocused);
-        open.add_css_class("suggested-action");
-        let delete = button("削除", tx, Msg::DeleteFocused);
-        delete.add_css_class("destructive-action");
-        actions.append(&open);
-        actions.append(&delete);
+        for action in focus_actions_for(focused) {
+            let btn = match action {
+                FocusAction::QueryReplace(q) => {
+                    let b = button("↑ 検索", tx, Msg::SetQuery(q));
+                    b.add_css_class("suggested-action");
+                    b.set_tooltip_text(Some("この条件でクエリを上書き"));
+                    b
+                }
+                FocusAction::QueryAppend(q) => {
+                    let b =
+                        button("& 追加", tx, Msg::AppendQuery("&".into(), q));
+                    b.set_tooltip_text(Some("この条件を & でクエリへ追加"));
+                    b
+                }
+                FocusAction::ShowAsItem(q) => {
+                    let b = button("アイテムとして表示", tx, Msg::SetQuery(q));
+                    b.set_tooltip_text(Some("定義アイテム自身を一覧へ表示"));
+                    b
+                }
+                FocusAction::OpenExternal => {
+                    let b = button("開く (Enter)", tx, Msg::OpenFocused);
+                    b.add_css_class("suggested-action");
+                    b
+                }
+                FocusAction::Delete => {
+                    let b = button("削除", tx, Msg::DeleteFocused);
+                    b.add_css_class("destructive-action");
+                    b
+                }
+            };
+            actions.append(&btn);
+        }
+        if let Some(pinned) = stage_pin {
+            let (label, tip) = if pinned {
+                ("仮置き解除", "一時配置へ戻す")
+            } else {
+                ("仮置きへ固定", "下ペインの仮置きへ固定")
+            };
+            let pin = button(label, tx, Msg::ToggleFocusedStagePin);
+            pin.set_widget_name("focus-stage-pin");
+            pin.set_tooltip_text(Some(tip));
+            actions.append(&pin);
+        }
         actions.append(&button("閉じる (Esc)", tx, Msg::ClickBackground));
         self.card.append(&actions);
     }
@@ -626,6 +743,7 @@ impl Items {
         list_view: bool,
         trash_mode: bool,
         focused: &[Item],
+        stage_pin: Option<bool>,
         missing: Option<TypedTag>,
     ) {
         let page = if list_view {
@@ -637,7 +755,7 @@ impl Items {
             self.stack.set_visible_child(&page);
         }
         self.show_pill(trash_mode, !focused.is_empty());
-        self.show_focus(focused);
+        self.show_focus(focused, stage_pin);
         self.create.set_visible(missing.is_some());
         if let Some(tag) = &missing {
             self.create
@@ -680,5 +798,45 @@ mod tests {
 
         let replaced = [sample_item(1), sample_item(9), sample_item(3)];
         assert_eq!(same_prefix_in_store(&store, &replaced), 1);
+    }
+
+    #[test]
+    fn show_focus_disables_stack_target_and_dimmer_accepts_drops() {
+        crate::on_gtk_thread(|| {
+            use relm4::gtk;
+            use relm4::gtk::prelude::*;
+
+            use super::Items;
+            use crate::app::Msg;
+            use crate::model::db::Db;
+            use crate::ui::overlay::Panel;
+            use crate::ui::Ctx;
+
+            let db = Db::shared_samples();
+            let (tx, _rx) = relm4::channel::<Msg>();
+            let overlay = gtk::Overlay::new();
+            let ctx = Ctx {
+                tx,
+                db,
+                panel: Panel::new(&overlay),
+            };
+            let items = Items::new(&ctx);
+
+            assert!(items.stack.can_target());
+            let controllers = items.dimmer.observe_controllers();
+            let has_drop_target = (0..controllers.n_items())
+                .filter_map(|i| controllers.item(i))
+                .any(|obj| obj.is::<gtk::DropTarget>());
+            assert!(has_drop_target);
+
+            let item = sample_item(1);
+            items.show(false, false, &[item], Some(false), None);
+            assert!(!items.stack.can_target());
+            assert!(items.dimmer.is_visible());
+
+            items.show(false, false, &[], None, None);
+            assert!(items.stack.can_target());
+            assert!(!items.dimmer.is_visible());
+        });
     }
 }

@@ -7,7 +7,7 @@ use relm4::gtk::glib;
 use relm4::gtk::prelude::*;
 
 use super::adder::{Adder, Mode};
-use super::block::block;
+use super::block::{block, BlockView};
 use super::dnd::{self, Zone};
 use super::overlay::Panel;
 use super::window::{
@@ -19,6 +19,7 @@ use super::{
 };
 use crate::app::Msg;
 use crate::model::db::Db;
+use crate::model::identicon::{plan_label_compaction, CompactSlot};
 use crate::model::query::{invalid_blocks, QueryBar, STAR_QUERY};
 
 pub struct Bar {
@@ -34,6 +35,8 @@ pub struct Bar {
     error: gtk::Button,
     view: gtk::Button,
     tokens: RefCell<Vec<String>>,
+    block_views: Rc<RefCell<Vec<BlockView>>>,
+    last_blocks_budget: Rc<Cell<i32>>,
     syncing: Rc<Cell<bool>>,
     pending_drafts: Rc<RefCell<VecDeque<String>>>,
     shown_draft: RefCell<String>,
@@ -162,6 +165,62 @@ fn external_draft_change(
     true
 }
 
+fn sync_block_compaction(
+    blocks_page: &gtk::ScrolledWindow,
+    adder_root: &gtk::Box,
+    views: &[BlockView],
+    last_budget: &Cell<i32>,
+    force: bool,
+) {
+    let avail = blocks_page.width();
+    if avail <= 0 {
+        return;
+    }
+    let adder_w = if adder_root.is_visible() {
+        adder_root.measure(gtk::Orientation::Horizontal, -1).1 + 4
+    } else {
+        0
+    };
+    let budget = (avail - adder_w).max(1);
+    if !force && budget == last_budget.get() {
+        return;
+    }
+    last_budget.set(budget);
+    let slots: Vec<CompactSlot> = views.iter().map(BlockView::slot).collect();
+    for (view, compact) in
+        views.iter().zip(plan_label_compaction(&slots, 4, budget))
+    {
+        view.set_compacted(compact);
+    }
+}
+
+fn for_resize(
+    hadj: &gtk::Adjustment,
+    blocks_page: &gtk::ScrolledWindow,
+    adder: &gtk::Box,
+    views: &Rc<RefCell<Vec<BlockView>>>,
+    budget: &Rc<Cell<i32>>,
+) {
+    let (p1, a1, v1, b1) = (
+        blocks_page.clone(),
+        adder.clone(),
+        views.clone(),
+        budget.clone(),
+    );
+    hadj.connect_changed(move |_| {
+        sync_block_compaction(&p1, &a1, &v1.borrow(), &b1, false);
+    });
+    let (p2, a2, v2, b2) = (
+        blocks_page.clone(),
+        adder.clone(),
+        views.clone(),
+        budget.clone(),
+    );
+    hadj.connect_notify_local(Some("page-size"), move |_, _| {
+        sync_block_compaction(&p2, &a2, &v2.borrow(), &b2, false);
+    });
+}
+
 fn dismiss_panel_on_press(header: &gtk::HeaderBar, ctx: &Ctx) {
     let press = gtk::GestureClick::new();
     press.set_button(0);
@@ -219,7 +278,18 @@ impl Bar {
         let state = blank.clone();
         click.connect_released(move |_, _, _, _| state.begin());
         frame.add_controller(click);
+        let adder_ref = blank.adder.root.clone();
+        let block_views: Rc<RefCell<Vec<BlockView>>> = Rc::default();
+        let last_blocks_budget = Rc::new(Cell::new(0));
         let blocks_page = scrolled(&row, true);
+        let hadj = blocks_page.hadjustment();
+        for_resize(
+            &hadj,
+            &blocks_page,
+            &adder_ref,
+            &block_views,
+            &last_blocks_budget,
+        );
         frame.append(&blocks_page);
 
         let syncing = Rc::new(Cell::new(false));
@@ -268,6 +338,8 @@ impl Bar {
             error,
             view,
             tokens: RefCell::default(),
+            block_views,
+            last_blocks_budget,
             syncing,
             pending_drafts,
             shown_draft: RefCell::default(),
@@ -280,12 +352,17 @@ impl Bar {
         self.blank.sync();
         self.blocks.set_visible(!blank);
         let tokens = query.blocks();
-        if *self.tokens.borrow() != tokens {
+        let rebuilt = *self.tokens.borrow() != tokens;
+        if rebuilt {
             self.ctx.panel.close_inside(&self.frame);
             clear(&self.blocks);
+            let mut views = Vec::with_capacity(tokens.len());
             for (index, token) in tokens.iter().enumerate() {
-                self.blocks.append(&block(&self.ctx, index, token));
+                let view = block(&self.ctx, index, token);
+                self.blocks.append(&view.root);
+                views.push(view);
             }
+            self.block_views.replace(views);
         }
         let invalid = match query.error {
             Some(_) => invalid_blocks(&tokens),
@@ -304,6 +381,46 @@ impl Bar {
             child = block.next_sibling();
         }
         self.tokens.replace(tokens);
+        if rebuilt {
+            let views = self.block_views.borrow();
+            sync_block_compaction(
+                &self.blocks_page,
+                &self.blank.adder.root,
+                &views,
+                &self.last_blocks_budget,
+                true,
+            );
+            let (page, adder, views_ref, budget_ref) = (
+                self.blocks_page.clone(),
+                self.blank.adder.root.clone(),
+                self.block_views.clone(),
+                self.last_blocks_budget.clone(),
+            );
+            glib::idle_add_local_once(move || {
+                sync_block_compaction(
+                    &page,
+                    &adder,
+                    &views_ref.borrow(),
+                    &budget_ref,
+                    true,
+                );
+            });
+        }
+    }
+
+    pub fn set_locked(&self, locked: bool) {
+        if locked {
+            if focused_within(&self.frame) {
+                if let Some(window) =
+                    self.frame.root().and_downcast::<gtk::Window>()
+                {
+                    GtkWindowExt::set_focus(&window, None::<&gtk::Widget>);
+                }
+            }
+            self.ctx.panel.close_inside(&self.frame);
+        }
+        self.frame.set_sensitive(!locked);
+        self.mode.set_sensitive(!locked);
     }
 
     pub fn show(&self, query: &QueryBar, list_view: bool) {
@@ -357,7 +474,7 @@ mod tests {
     use crate::ui::Ctx;
 
     fn test_ctx_with_rx() -> (Ctx, relm4::Receiver<Msg>) {
-        let db = Rc::new(Db::with_samples().unwrap());
+        let db = Db::shared_samples();
         let (tx, rx) = relm4::channel::<Msg>();
         let overlay = gtk::Overlay::new();
         let ctx = Ctx {
@@ -471,11 +588,9 @@ mod tests {
         bar.show(&query, false);
         assert_eq!(bar.raw.text(), "project:sel");
 
-        let window = gtk::Window::new();
-        window.set_child(Some(&bar.header));
         bar.raw.set_visible(true);
         bar.raw.set_can_focus(true);
-        window.present();
+        let _win = crate::test_window(600, 120, &bar.header);
         bar.raw.grab_focus();
         bar.raw.set_text("status:todo");
         query.set_draft("status:todo");
@@ -485,7 +600,6 @@ mod tests {
         assert!(query.submit("extension:rs").unwrap());
         bar.show(&query, false);
         assert_eq!(bar.raw.text(), "extension:rs");
-        window.close();
     }
 
     #[test]
@@ -551,17 +665,13 @@ mod tests {
         let mut query = QueryBar::new("abcd");
         bar.show(&query, false);
 
-        let window = gtk::Window::new();
-        window.set_child(Some(&bar.header));
         bar.raw.set_visible(true);
         bar.raw.set_can_focus(true);
-        window.present();
-        let main = glib::MainContext::default();
-        for _ in 0..10 {
-            while main.iteration(false) {}
-            std::thread::sleep(std::time::Duration::from_millis(3));
-        }
+        let _win = crate::test_window(600, 120, &bar.header);
         bar.raw.grab_focus();
+        crate::pump_until(std::time::Duration::from_millis(100), || {
+            crate::ui::focused_within(&bar.raw)
+        });
         bar.raw.select_region(0, 0);
         bar.raw.set_position(1);
         assert!(crate::ui::focused_within(&bar.raw));
@@ -581,7 +691,6 @@ mod tests {
         }
         assert_eq!(bar.raw.text(), "aXd");
         assert_eq!(bar.raw.position(), 2);
-        window.close();
     }
 
     #[test]
@@ -590,7 +699,7 @@ mod tests {
     }
 
     fn run_blocks_change_keeps_outside_panel_open() {
-        let db = Rc::new(Db::with_samples().unwrap());
+        let db = Db::shared_samples();
         let (tx, _rx) = relm4::channel::<Msg>();
         let overlay = gtk::Overlay::new();
         let ctx = Ctx {
@@ -605,20 +714,68 @@ mod tests {
         root.append(&outside);
         overlay.set_child(Some(&root));
 
-        let window = gtk::Window::new();
-        window.set_child(Some(&overlay));
-        window.present();
+        let _win = crate::test_window(600, 120, &overlay);
 
         ctx.panel
             .open(&outside, 0.0, 0.0, &gtk::Label::new(Some("Menu")));
         assert!(ctx.panel.is_open());
         bar.show(&QueryBar::new(STAR_QUERY), false);
         assert!(ctx.panel.is_open());
-        window.close();
     }
 
     #[test]
     fn blocks_change_keeps_panel_anchored_outside_frame_open() {
         crate::on_gtk_thread(run_blocks_change_keeps_outside_panel_open);
+    }
+
+    fn run_set_locked_clears_focus_and_closes_bar_panel() {
+        let ctx = test_ctx_with_rx().0;
+        let overlay = gtk::Overlay::new();
+        let ctx = Ctx {
+            tx: ctx.tx,
+            db: ctx.db,
+            panel: Panel::new(&overlay),
+        };
+        let bar = Bar::new(&ctx);
+        let outside = gtk::Button::with_label("Row");
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        root.append(&bar.header);
+        root.append(&outside);
+        overlay.set_child(Some(&root));
+        let _win = crate::test_window(600, 120, &overlay);
+
+        let mut query = QueryBar::new(STAR_QUERY);
+        query.raw_mode = true;
+        bar.show(&query, false);
+        bar.raw.grab_focus();
+        crate::pump_until(std::time::Duration::from_millis(100), || {
+            crate::ui::focused_within(&bar.frame)
+        });
+        assert!(crate::ui::focused_within(&bar.frame));
+
+        ctx.panel
+            .open(&bar.frame, 10.0, 10.0, &gtk::Label::new(Some("Cand")));
+        assert!(ctx.panel.is_open());
+
+        bar.set_locked(true);
+        assert!(!bar.frame.is_sensitive());
+        assert!(!bar.mode.is_sensitive());
+        assert!(bar.view.is_sensitive());
+        assert!(!crate::ui::focused_within(&bar.frame));
+        assert!(!ctx.panel.is_open());
+
+        ctx.panel
+            .open(&outside, 0.0, 0.0, &gtk::Label::new(Some("Outside")));
+        bar.set_locked(true);
+        assert!(ctx.panel.is_open());
+
+        bar.set_locked(false);
+        assert!(bar.frame.is_sensitive());
+        assert!(bar.mode.is_sensitive());
+    }
+
+    #[test]
+    fn set_locked_disables_frame_and_mode_clears_focus_and_closes_bar_panel() {
+        crate::on_gtk_thread(run_set_locked_clears_focus_and_closes_bar_panel);
     }
 }

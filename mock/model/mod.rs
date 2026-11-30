@@ -5,6 +5,7 @@ pub mod history;
 pub mod identicon;
 pub mod pane_layout;
 pub mod query;
+pub mod stage;
 pub mod tags;
 #[cfg(test)]
 mod tests;

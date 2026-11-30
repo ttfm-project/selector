@@ -17,8 +17,13 @@ pub const MOCK_CSS: &str = "
     background-color: rgba(224, 27, 36, 0.08);
     border-radius: 8px;
 }
+paned.horizontal > separator:dir(ltr) {
+    margin: 0 -4px;
+    padding: 0 4px;
+    background-position: center;
+}
 .tag-chip {
-    padding: 2px 8px;
+    padding: 3px 9px;
     border-radius: 999px;
     background-color: rgba(53, 132, 228, 0.16);
     border: 1px solid rgba(53, 132, 228, 0.35);
@@ -27,13 +32,44 @@ pub const MOCK_CSS: &str = "
 .tag-chip:hover {
     background-color: rgba(53, 132, 228, 0.26);
 }
-.tag-chip-forbidden {
+.tag-chip-selected {
     padding: 2px 8px;
+    border-radius: 5px;
+    border: 2px solid #3584e4;
+    background-color: rgba(53, 132, 228, 0.22);
+    font-size: 13px;
+}
+.stack-chip {
+    padding: 3px 9px;
+    border-radius: 8px;
+    background-color: rgba(53, 132, 228, 0.18);
+    border: 1px solid rgba(53, 132, 228, 0.55);
+    font-size: 13px;
+}
+.stack-chip:hover {
+    background-color: rgba(53, 132, 228, 0.30);
+}
+.tag-chip-forbidden {
+    padding: 3px 9px;
     border-radius: 999px;
     opacity: 0.55;
     background-color: rgba(120, 120, 120, 0.20);
     border: 1px solid rgba(120, 120, 120, 0.35);
     font-size: 13px;
+}
+.tag-chip-query-and {
+    border: 1px dashed rgba(104, 158, 132, 0.55);
+    background-color: rgba(104, 158, 132, 0.08);
+}
+.tag-chip-query-and:hover {
+    background-color: rgba(104, 158, 132, 0.15);
+}
+.tag-chip-query-not {
+    border: 1px dotted rgba(176, 104, 108, 0.55);
+    background-color: rgba(176, 104, 108, 0.07);
+}
+.tag-chip-query-not:hover {
+    background-color: rgba(176, 104, 108, 0.14);
 }
 .tag-chip-error {
     border: 2px solid #e01b24;
@@ -99,6 +135,11 @@ pub const MOCK_CSS: &str = "
 }
 .finder-entry {
     min-height: 30px;
+}
+.selected-tags-frame {
+    border: 2px dashed rgba(53, 132, 228, 0.85);
+    border-radius: 8px;
+    padding: 6px;
 }
 .adder-faint {
     opacity: 0.55;
@@ -190,11 +231,108 @@ box.focus-card {
     padding: 24px;
 }
 .floating-action-pill {
-    background-color: @window_bg_color;
-    border: 1px solid rgba(53, 132, 228, 0.6);
+    background-image: none;
+    background-color: #2b2b2b;
+    color: #f6f5f4;
+    border: 1px solid rgba(53, 132, 228, 0.65);
     border-radius: 999px;
-    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.25);
-    padding: 4px 14px;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
+    padding: 4px 10px;
+}
+.rubberband-box {
+    border: 1px solid #3584e4;
+    background-color: rgba(53, 132, 228, 0.18);
+    border-radius: 3px;
+}
+.compact-pill-btn {
+    min-width: 0;
+    min-height: 0;
+    padding: 3px 7px;
+}
+.stage-temp {
+    border-style: dashed;
+    transition: border-color 350ms ease-out, box-shadow 350ms ease-out,
+        opacity 350ms ease-out;
+}
+.stage-temp-rank-7 {
+    opacity: 0.10;
+}
+.stage-temp-rank-8 {
+    opacity: 0.21;
+}
+.stage-temp-rank-9 {
+    opacity: 0.33;
+}
+.stage-temp-rank-10 {
+    opacity: 0.44;
+}
+.stage-temp-rank-11 {
+    opacity: 0.55;
+}
+.stage-temp-rank-12 {
+    opacity: 0.66;
+}
+.stage-temp-rank-13 {
+    opacity: 0.78;
+}
+.stage-temp-rank-14 {
+    opacity: 0.89;
+}
+.stage-temp-rank-15 {
+    opacity: 1.00;
+}
+.stage-pane:not(.stage-hover-muted) .stage-temp:hover {
+    opacity: 1.0;
+}
+.stage-rank-boost {
+    border-color: #3584e4;
+    box-shadow: 0 0 6px rgba(53, 132, 228, 0.75);
+    opacity: 1.0;
+}
+.stage-pin-icon {
+    opacity: 0.85;
+}
+.stage-pinned {
+    font-weight: bold;
+    border: 2px solid #3584e4;
+    background-color: rgba(53, 132, 228, 0.24);
+    padding: 2px 8px;
+}
+.stage-pinned:hover {
+    background-color: rgba(53, 132, 228, 0.34);
+}
+.stage-pane.stage-hover-muted .tag-chip:hover {
+    background-color: rgba(53, 132, 228, 0.16);
+}
+.stage-pane.stage-hover-muted .stack-chip:hover {
+    background-color: rgba(53, 132, 228, 0.18);
+}
+.stage-pane.stage-hover-muted .stage-pinned:hover {
+    background-color: rgba(53, 132, 228, 0.24);
+}
+.stage-section-label {
+    font-size: 11px;
+    opacity: 0.72;
+    font-weight: bold;
+}
+.stage-search-box {
+    background-color: @view_bg_color;
+    border: 1px solid alpha(currentColor, 0.28);
+    border-radius: 6px;
+    padding: 0 6px;
+    min-height: 28px;
+}
+.stage-resize-handle {
+    background-color: transparent;
+}
+.stage-resize-handle:hover .stage-resize-grip {
+    background-color: #3584e4;
+}
+.stage-resize-grip {
+    min-width: 36px;
+    min-height: 2px;
+    border-radius: 999px;
+    background-color: alpha(currentColor, 0.30);
 }
 .trash-active {
     border: 2px solid #e01b24;
@@ -402,6 +540,106 @@ mod tests {
         assert!(arrow_hover.contains("opacity: 1"));
         assert!(MOCK_CSS.contains(".left-pane-header-entry"));
         assert!(!MOCK_CSS.contains(".left-pane-sep-near"));
+        assert!(MOCK_CSS.contains(".tag-chip-selected"));
+        let query_and = rule_body(MOCK_CSS, ".tag-chip-query-and");
+        assert!(
+            query_and.contains("1px dashed rgba(104, 158, 132, 0.55)"),
+            "{query_and}"
+        );
+        assert!(
+            query_and.contains("rgba(104, 158, 132, 0.08)"),
+            "{query_and}"
+        );
+        assert!(!query_and.contains("46, 194, 126"), "{query_and}");
+        let query_not = rule_body(MOCK_CSS, ".tag-chip-query-not");
+        assert!(
+            query_not.contains("1px dotted rgba(176, 104, 108, 0.55)"),
+            "{query_not}"
+        );
+        assert!(
+            query_not.contains("rgba(176, 104, 108, 0.07)"),
+            "{query_not}"
+        );
+        assert!(!query_not.contains("224, 27, 36"), "{query_not}");
+        assert!(MOCK_CSS.contains(".stack-chip"));
+        assert!(MOCK_CSS.contains(".rubberband-box"));
+        assert!(MOCK_CSS.contains(".compact-pill-btn"));
+        let temp_base = rule_body(MOCK_CSS, ".stage-temp");
+        assert!(temp_base.contains("transition:"), "{temp_base}");
+        assert!(!MOCK_CSS.contains(".stage-temp-rank-6"));
+        for (rank, opacity) in [
+            ("7", "0.10"),
+            ("8", "0.21"),
+            ("9", "0.33"),
+            ("10", "0.44"),
+            ("11", "0.55"),
+            ("12", "0.66"),
+            ("13", "0.78"),
+            ("14", "0.89"),
+            ("15", "1.00"),
+        ] {
+            let class_name = format!(".stage-temp-rank-{rank}");
+            let body = rule_body(MOCK_CSS, &class_name);
+            assert!(body.contains(&format!("opacity: {opacity}")), "{body}");
+        }
+        let hover = rule_body(
+            MOCK_CSS,
+            ".stage-pane:not(.stage-hover-muted) .stage-temp:hover",
+        );
+        assert!(hover.contains("opacity: 1.0"), "{hover}");
+        let boost = rule_body(MOCK_CSS, ".stage-rank-boost");
+        assert!(boost.contains("opacity: 1.0"), "{boost}");
+        assert!(MOCK_CSS.contains(".stage-pin-icon"));
+        let pinned = rule_body(MOCK_CSS, ".stage-pinned");
+        assert!(pinned.contains("font-weight: bold"), "{pinned}");
+        assert!(pinned.contains("border: 2px solid #3584e4"), "{pinned}");
+        assert!(MOCK_CSS.contains(".stage-pinned:hover"));
+        let muted_tag = rule_body(
+            MOCK_CSS,
+            ".stage-pane.stage-hover-muted .tag-chip:hover",
+        );
+        assert!(
+            muted_tag.contains("background-color: rgba(53, 132, 228, 0.16)"),
+            "{muted_tag}"
+        );
+        let muted_stack = rule_body(
+            MOCK_CSS,
+            ".stage-pane.stage-hover-muted .stack-chip:hover",
+        );
+        assert!(
+            muted_stack.contains("background-color: rgba(53, 132, 228, 0.18)"),
+            "{muted_stack}"
+        );
+        let muted_pin = rule_body(
+            MOCK_CSS,
+            ".stage-pane.stage-hover-muted .stage-pinned:hover",
+        );
+        assert!(
+            muted_pin.contains("background-color: rgba(53, 132, 228, 0.24)"),
+            "{muted_pin}"
+        );
+        assert!(MOCK_CSS.contains(".stage-section-label"));
+        assert!(MOCK_CSS.contains(".stage-search-box"));
+        assert!(MOCK_CSS.contains(".stage-resize-handle"));
+        assert!(MOCK_CSS.contains(".stage-resize-handle:hover"));
+        assert!(MOCK_CSS.contains(".stage-resize-grip"));
+        assert!(!MOCK_CSS.contains("item-highlight"));
+        let pill = rule_body(MOCK_CSS, ".floating-action-pill");
+        assert!(pill.contains("background-color: #2b2b2b"));
+        let selected_frame = rule_body(MOCK_CSS, ".selected-tags-frame");
+        assert!(selected_frame.contains("2px dashed"), "{selected_frame}");
+        assert!(
+            !selected_frame.contains("background-color:"),
+            "{selected_frame}"
+        );
+        let paned_sep =
+            rule_body(MOCK_CSS, "paned.horizontal > separator:dir(ltr)");
+        assert!(paned_sep.contains("margin: 0 -4px"), "{paned_sep}");
+        assert!(paned_sep.contains("padding: 0 4px"), "{paned_sep}");
+        assert!(
+            paned_sep.contains("background-position: center"),
+            "{paned_sep}"
+        );
         crate::on_gtk_thread(assert_css_parses);
     }
 }

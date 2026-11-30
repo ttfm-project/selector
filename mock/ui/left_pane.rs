@@ -45,7 +45,10 @@ const DROP_STRIP: i32 = 16;
 const COLLAPSED_WIDTH: i32 = 48;
 const EXPANDED_WIDTH: i32 = 240;
 const FALLBACK_ROWS: usize = 24;
+#[cfg(not(test))]
 const FLASH: Duration = Duration::from_millis(1000);
+#[cfg(test)]
+pub(crate) const FLASH: Duration = Duration::from_millis(150);
 const EDGE_REPEAT: Duration = Duration::from_millis(300);
 const HOME_ICON: &str = "user-home-symbolic";
 const FAV_HEADER_ICON: &str = "starred-symbolic";
@@ -2911,7 +2914,6 @@ impl LeftPane {
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
-    use std::rc::Rc;
 
     use relm4::gtk;
     use relm4::gtk::prelude::{ButtonExt, Cast, WidgetExt};
@@ -3168,7 +3170,7 @@ mod tests {
     }
 
     fn run_area_menu_cases() {
-        let db = Rc::new(Db::with_samples().unwrap());
+        let db = Db::shared_samples();
         let (tx, _rx) = relm4::channel::<Msg>();
         let overlay = gtk::Overlay::new();
         let ctx = Ctx {
@@ -3406,7 +3408,7 @@ mod tests {
     }
 
     fn run_pin_set_menu_cases() {
-        let db = Rc::new(Db::with_samples().unwrap());
+        let db = Db::shared_samples();
         let (tx, _rx) = relm4::channel::<Msg>();
         let overlay = gtk::Overlay::new();
         let ctx = Ctx {

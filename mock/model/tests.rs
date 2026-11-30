@@ -244,6 +244,8 @@ mod query_tests {
     fn join_with_and_matches_join_and() {
         assert_eq!(join_with("x:1 | y:2", "&", "b:1"), "(x:1 | y:2) & b:1");
         assert_eq!(join_with("*:*", "&", "b:1"), "b:1");
+        assert_eq!(join_with("a:1", "&", "b:1 | c:2"), "a:1 & (b:1 | c:2)");
+        assert_eq!(join_with("*:*", "&", "b:1 | c:2"), "b:1 | c:2");
     }
 
     #[test]
@@ -342,6 +344,69 @@ mod query_tests {
         let bar = QueryBar::new("a:1 & b:2");
         assert_eq!(bar.edited(|tokens| tokens[1] = "|".into()), "a:1 | b:2");
         assert_eq!(bar.edited(|tokens| delete_block(tokens, 0)), "b:2");
+    }
+
+    #[test]
+    fn join_all_and_joins_multiple_operands_with_ampersand() {
+        assert_eq!(join_all_and("*:*", &[]), "*:*");
+        assert_eq!(join_all_and("*:*", &strings(&["a:1", "b:2"])), "a:1 & b:2");
+        assert_eq!(
+            join_all_and("c:3", &strings(&["a:1", "b:2"])),
+            "c:3 & a:1 & b:2"
+        );
+        assert_eq!(
+            join_all_and("c:3 | d:4", &strings(&["a:1", "b:2"])),
+            "(c:3 | d:4) & a:1 & b:2"
+        );
+        let bar = QueryBar::new("c:3");
+        assert_eq!(
+            bar.appended_all(&strings(&["a:1", "b:2"])),
+            "c:3 & a:1 & b:2"
+        );
+    }
+
+    #[test]
+    fn undo_and_redo_step_history_and_keep_scroll_in_view() {
+        let mut bar = QueryBar::new(STAR_QUERY);
+        for n in 1..=22 {
+            assert!(bar.submit(&format!("tag:{n}")).unwrap());
+        }
+        assert_eq!(bar.committed, "tag:22");
+        assert_eq!(bar.selected_age(), 0);
+
+        // Undo through the whole history slice and past its visible window.
+        for expected_age in 1..=22 {
+            assert!(bar.undo_history().unwrap());
+            assert_eq!(bar.selected_age(), expected_age);
+            let slice = bar.history_slice();
+            assert!(
+                slice.entries.iter().any(|e| e.current),
+                "selected row must stay visible at age {expected_age}"
+            );
+            assert!(
+                expected_age >= slice.scroll_age
+                    && expected_age < slice.scroll_age + HISTORY_MAX_ROWS
+            );
+        }
+        assert!(!bar.undo_history().unwrap());
+        assert_eq!(bar.selected_age(), 22);
+
+        // Redo back down to newest and bring scroll_age back with it.
+        for expected_age in (0..22).rev() {
+            assert!(bar.redo_history().unwrap());
+            assert_eq!(bar.selected_age(), expected_age);
+            let slice = bar.history_slice();
+            assert!(
+                slice.entries.iter().any(|e| e.current),
+                "selected row must stay visible at age {expected_age}"
+            );
+            assert!(
+                expected_age >= slice.scroll_age
+                    && expected_age < slice.scroll_age + HISTORY_MAX_ROWS
+            );
+        }
+        assert!(!bar.redo_history().unwrap());
+        assert_eq!(bar.committed, "tag:22");
     }
 }
 
@@ -2214,6 +2279,7 @@ mod ui_prefs_tests {
         let mut store = UiPrefsStore::load(dir.to_path_buf()).unwrap();
         assert!(store.data.show_headers);
         assert_eq!(store.data.active_pin_set, 0);
+        assert!(!store.data.keep_zero_rank_stage);
         assert!(!store.data.split.is_custom());
         assert!(!dir.join(UI_PREFS_FILE).exists());
 
@@ -2224,11 +2290,13 @@ mod ui_prefs_tests {
         store.set_split(split).unwrap();
         store.set_show_headers(false).unwrap();
         store.set_active_pin_set(2).unwrap();
+        store.set_keep_zero_rank_stage(true).unwrap();
         assert!(dir.join(UI_PREFS_FILE).exists());
 
         let reloaded = UiPrefsStore::load(dir.to_path_buf()).unwrap();
         assert!(!reloaded.data.show_headers);
         assert_eq!(reloaded.data.active_pin_set, 2);
+        assert!(reloaded.data.keep_zero_rank_stage);
         assert_eq!(reloaded.data.split, split);
 
         store.reset_split().unwrap();
@@ -2259,7 +2327,11 @@ mod ui_prefs_tests {
 }
 
 mod identicon_tests {
-    use crate::model::identicon::{Identicon, GRID};
+    use crate::model::identicon::{
+        is_always_icon_type, plan_label_compaction, should_compact_single,
+        unquote_label, CompactSlot, Identicon, LabelIdenticon, GRID,
+        LABEL_ICON_COLS, LABEL_ICON_ROWS,
+    };
     use crate::model::query::STAR_QUERY;
 
     #[test]
@@ -2287,5 +2359,108 @@ mod identicon_tests {
                 assert_eq!(icon.cells[row][1], icon.cells[row][3]);
             }
         }
+    }
+
+    #[test]
+    fn identicon_for_text_and_unquote_match_plain_and_quoted_labels() {
+        assert_eq!(unquote_label("alpha"), "alpha");
+        assert_eq!(unquote_label("\"/a b/c\""), "/a b/c");
+        assert_eq!(unquote_label("\"unclosed"), "\"unclosed");
+        let a = LabelIdenticon::for_text("/a b/c");
+        let b = LabelIdenticon::for_text(unquote_label("\"/a b/c\""));
+        assert_eq!(a, b);
+        assert_ne!(
+            LabelIdenticon::for_text("todo"),
+            LabelIdenticon::for_text("done")
+        );
+        assert_eq!(a.cells.len(), LABEL_ICON_ROWS);
+        assert_eq!(a.cells[0].len(), LABEL_ICON_COLS);
+
+        let samples =
+            ["alpha", "beta", "gamma", "/a b/c", "2305843009213693952"];
+        let mut has_asymmetry = false;
+        for text in samples {
+            let icon = LabelIdenticon::for_text(text);
+            assert!(icon.cells.iter().flatten().any(|c| *c));
+            if icon.cells.iter().any(|r| r[0] != r[4] || r[1] != r[3]) {
+                has_asymmetry = true;
+            }
+        }
+        assert!(has_asymmetry);
+    }
+
+    fn slot(full: i32, compact: i32, chars: usize) -> CompactSlot {
+        CompactSlot {
+            full_width: full,
+            compact_width: compact,
+            label_chars: chars,
+            compactable: true,
+            always_compact: false,
+        }
+    }
+
+    #[test]
+    fn plan_label_compaction_groups_equal_lengths_and_skips_non_saving() {
+        assert_eq!(plan_label_compaction(&[], 6, 200), Vec::<bool>::new());
+        assert_eq!(
+            plan_label_compaction(&[slot(180, 60, 20)], 6, 200),
+            vec![false]
+        );
+        assert_eq!(
+            plan_label_compaction(&[slot(220, 60, 20)], 6, 200),
+            vec![true]
+        );
+
+        // Operator + two equal 6-char items + short 4-char tag:
+        // Total = 20 + 120 + 120 + 90 + 3*4 = 362 > 280.
+        // Compacting len=6 drops both together -> 20 + 60 + 60 + 90 + 12 = 242.
+        let op = CompactSlot {
+            full_width: 20,
+            compact_width: 20,
+            label_chars: 1,
+            compactable: false,
+            always_compact: false,
+        };
+        let slots = [op, slot(120, 60, 6), slot(120, 60, 6), slot(90, 50, 4)];
+        assert_eq!(
+            plan_label_compaction(&slots, 4, 280),
+            vec![false, true, true, false]
+        );
+
+        // Compacting tiny labels that do not shrink width must be skipped.
+        let tiny = [slot(40, 45, 2), slot(150, 50, 8)];
+        assert_eq!(plan_label_compaction(&tiny, 4, 100), vec![false, true]);
+        assert_eq!(plan_label_compaction(&tiny, 4, 80), vec![false, true]);
+    }
+
+    #[test]
+    fn should_compact_single_and_always_icon_type_behave_as_expected() {
+        assert!(!should_compact_single(slot(100, 50, 8), 100));
+        assert!(should_compact_single(slot(101, 50, 8), 100));
+        assert!(!should_compact_single(slot(40, 50, 1), 30));
+        assert!(!should_compact_single(slot(120, 50, 8), 0));
+
+        assert!(is_always_icon_type("item_id"));
+        assert!(is_always_icon_type("file_id:"));
+        assert!(is_always_icon_type("FILE_ID:"));
+        assert!(!is_always_icon_type("project"));
+
+        let id_slot = CompactSlot {
+            full_width: 220,
+            compact_width: 70,
+            label_chars: 19,
+            compactable: true,
+            always_compact: true,
+        };
+        assert!(should_compact_single(id_slot, 999));
+        assert!(should_compact_single(id_slot, 0));
+        assert_eq!(plan_label_compaction(&[id_slot], 4, 0), vec![true]);
+        // `id_slot` contributes its `compact_width` (70), keeping `sibling`
+        // in full text.
+        let sibling = slot(180, 60, 14);
+        assert_eq!(
+            plan_label_compaction(&[id_slot, sibling], 4, 260),
+            vec![true, false]
+        );
     }
 }

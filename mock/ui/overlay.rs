@@ -36,6 +36,7 @@ pub struct Panel {
     anchor: Rc<RefCell<Option<gtk::Widget>>>,
     dismissed: Rc<RefCell<Option<gtk::Widget>>>,
     closed: Rc<RefCell<Vec<Rc<dyn Fn()>>>>,
+    suspended: Rc<Cell<bool>>,
 }
 
 impl Panel {
@@ -54,6 +55,7 @@ impl Panel {
             anchor: Rc::default(),
             dismissed: Rc::default(),
             closed: Rc::default(),
+            suspended: Rc::default(),
         };
         let press = gtk::GestureClick::new();
         press.set_button(0);
@@ -71,11 +73,30 @@ impl Panel {
         self.card.is_visible()
     }
 
+    #[cfg(test)]
+    pub fn suspend_for_drag(&self) {
+        self.suspended.set(true);
+        self.backdrop.set_visible(false);
+        self.card.set_opacity(0.0);
+        self.card.set_can_target(false);
+    }
+
+    #[cfg(test)]
+    pub fn finish_drag(&self) {
+        self.suspended.set(false);
+        self.card.set_opacity(1.0);
+        self.card.set_can_target(true);
+        self.close();
+    }
+
     pub fn close(&self) {
         let was_open = self.is_open();
+        self.suspended.set(false);
         self.anchor.take();
         self.dismissed.take();
         clear(&self.card);
+        self.card.set_opacity(1.0);
+        self.card.set_can_target(true);
         self.card.set_visible(false);
         self.backdrop.set_visible(false);
         if was_open {
@@ -91,6 +112,9 @@ impl Panel {
     }
 
     pub fn close_inside(&self, container: &impl IsA<gtk::Widget>) {
+        if self.suspended.get() {
+            return;
+        }
         let container = container.as_ref();
         let inside = self.anchor.borrow().as_ref().is_some_and(|anchor| {
             anchor == container || anchor.is_ancestor(container)
@@ -109,10 +133,11 @@ impl Panel {
         self.dismissed.replace(anchor);
     }
 
-    pub fn toggle(
+    fn toggle_with(
         &self,
         anchor: &impl IsA<gtk::Widget>,
         content: &impl IsA<gtk::Widget>,
+        open_fn: impl FnOnce(&Self, &gtk::Widget, &gtk::Widget),
     ) -> bool {
         let anchor = anchor.as_ref();
         let closes = self.dismissed.take().as_ref() == Some(anchor)
@@ -121,8 +146,39 @@ impl Panel {
             self.close();
             return false;
         }
-        self.open(anchor, 0.0, f64::from(anchor.height()), content);
+        open_fn(self, anchor, content.as_ref());
         true
+    }
+
+    pub fn toggle(
+        &self,
+        anchor: &impl IsA<gtk::Widget>,
+        content: &impl IsA<gtk::Widget>,
+    ) -> bool {
+        let y = f64::from(anchor.height());
+        self.toggle_with(anchor, content, |this, widget, body| {
+            this.open(widget, 0.0, y, body);
+        })
+    }
+
+    #[cfg(test)]
+    pub fn toggle_above(
+        &self,
+        anchor: &impl IsA<gtk::Widget>,
+        content: &impl IsA<gtk::Widget>,
+    ) -> bool {
+        self.toggle_with(anchor, content, |this, widget, body| {
+            this.open_above(widget, body);
+        })
+    }
+
+    #[cfg(test)]
+    pub fn open_above(
+        &self,
+        anchor: &impl IsA<gtk::Widget>,
+        content: &impl IsA<gtk::Widget>,
+    ) {
+        self.open_at(anchor, 0.0, 0.0, content, true, true);
     }
 
     pub fn open(
@@ -132,7 +188,7 @@ impl Panel {
         y: f64,
         content: &impl IsA<gtk::Widget>,
     ) {
-        self.open_at(anchor, x, y, content, true);
+        self.open_at(anchor, x, y, content, true, false);
     }
 
     pub fn open_passive(
@@ -142,7 +198,7 @@ impl Panel {
         y: f64,
         content: &impl IsA<gtk::Widget>,
     ) {
-        self.open_at(anchor, x, y, content, false);
+        self.open_at(anchor, x, y, content, false, false);
     }
 
     fn open_at(
@@ -152,6 +208,7 @@ impl Panel {
         y: f64,
         content: &impl IsA<gtk::Widget>,
         focus_card: bool,
+        above: bool,
     ) {
         self.close();
         self.anchor.replace(Some(anchor.as_ref().clone()));
@@ -170,10 +227,14 @@ impl Panel {
             self.card.measure(gtk::Orientation::Vertical, -1);
         let right = (self.overlay.width() - width - EDGE_MARGIN).max(0);
         let bottom = (self.overlay.height() - height - EDGE_MARGIN).max(0);
+        let top = if above {
+            point.y() as i32 - height - 6
+        } else {
+            point.y() as i32
+        };
         self.card
             .set_margin_start((point.x() as i32).clamp(0, right));
-        self.card
-            .set_margin_top((point.y() as i32).clamp(0, bottom));
+        self.card.set_margin_top(top.clamp(0, bottom));
         if focus_card {
             self.card.child_focus(gtk::DirectionType::TabForward);
         }
@@ -278,5 +339,47 @@ impl Modal {
         let choices: Vec<String> =
             choices.iter().map(|choice| choice.to_string()).collect();
         self.ask(title, &label, &choices)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use relm4::gtk;
+    use relm4::gtk::prelude::*;
+
+    use super::Panel;
+
+    fn run_suspend_and_open_above() {
+        let overlay = gtk::Overlay::new();
+        let panel = Panel::new(&overlay);
+        let base = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let anchor = gtk::Button::with_label("Stack");
+        anchor.set_valign(gtk::Align::End);
+        anchor.set_vexpand(true);
+        base.append(&anchor);
+        overlay.set_child(Some(&base));
+
+        let _win = crate::test_window(600, 400, &overlay);
+
+        assert!(panel.toggle_above(&anchor, &gtk::Label::new(Some("Balloon"))));
+        assert!(panel.is_open());
+
+        panel.suspend_for_drag();
+        assert!(!panel.backdrop.is_visible());
+        assert_eq!(panel.card.opacity(), 0.0);
+        assert!(!panel.card.can_target());
+
+        panel.close_inside(&base);
+        assert!(panel.is_open(), "suspended drag panel must stay alive");
+
+        panel.finish_drag();
+        assert!(!panel.is_open());
+        assert_eq!(panel.card.opacity(), 1.0);
+        assert!(panel.card.can_target());
+    }
+
+    #[test]
+    fn suspend_preserves_drag_source_and_toggle_above_opens_balloon() {
+        crate::on_gtk_thread(run_suspend_and_open_above);
     }
 }

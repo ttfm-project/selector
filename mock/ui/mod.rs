@@ -19,10 +19,13 @@ use relm4::gtk;
 use relm4::gtk::gdk;
 use relm4::gtk::prelude::*;
 
-use self::dnd::{Payload, Zone};
+use ttfm::{TagType, TypedTag};
+
+use self::dnd::{Origin, Payload, Zone};
 use self::overlay::Panel;
 use crate::app::Msg;
 use crate::model::db::Db;
+use crate::model::tags::{tag_definition_query, type_definition_query};
 
 pub type Tx = relm4::Sender<Msg>;
 
@@ -49,17 +52,6 @@ pub fn icon_button(icon: &str, tip: &str, tx: &Tx, msg: Msg) -> gtk::Button {
     button.set_tooltip_text(Some(tip));
     on_click(&button, tx, msg);
     button
-}
-
-pub fn chip(text: &str, class: &str) -> gtk::Button {
-    let label = gtk::Label::new(Some(text));
-    label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-    label.set_max_width_chars(26);
-    let chip = gtk::Button::new();
-    chip.set_child(Some(&label));
-    chip.set_tooltip_text(Some(text));
-    chip.add_css_class(class);
-    chip
 }
 
 pub fn set_class(widget: &impl IsA<gtk::Widget>, class: &str, on: bool) {
@@ -112,22 +104,150 @@ pub fn ancestor(
     None
 }
 
-pub fn delete_menu(
+/// Attach the shared right-click context menu for tag chips/cards.
+pub fn tag_menu(
     widget: &impl IsA<gtk::Widget>,
     ctx: &Ctx,
-    payload: impl Fn() -> Option<Payload> + 'static,
+    tag: TypedTag,
+    origin: Origin,
+    removable: bool,
+) {
+    context_menu(widget, ctx, move |panel, tx| {
+        Some(build_tag_menu(panel, tx, tag.clone(), origin, removable))
+    });
+}
+
+/// Build the vertical menu box for tag actions (`Replace`, `Append`, `Stage`,
+/// `Focus`, `ShowAsItem`, `Copy`, and optional `Untag`).
+pub fn build_tag_menu(
+    panel: &Panel,
+    tx: &Tx,
+    tag: TypedTag,
+    origin: Origin,
+    removable: bool,
+) -> gtk::Box {
+    let menu = four_action_menu(
+        panel,
+        tx,
+        Msg::ReplaceQueryTags(vec![tag.clone()]),
+        Msg::AppendQueryTags(vec![tag.clone()]),
+        Msg::Dropped(Payload::Tag(tag.clone(), origin), Zone::Stage),
+        Msg::FocusTag(tag.clone()),
+    );
+    menu.append(&panel.button(
+        "アイテムとして表示",
+        tx,
+        Msg::SetQuery(tag_definition_query(&tag)),
+    ));
+    menu.append(&panel.button("コピー", tx, Msg::CopyText(tag.to_string())));
+    if removable {
+        let remove = Msg::Dropped(Payload::Tag(tag, origin), Zone::Trash);
+        menu.append(&panel.button("タグを外す", tx, remove));
+    }
+    menu
+}
+
+/// Build the vertical menu box for Type actions (`Replace`, `Append`, `Stage`,
+/// `Focus`, and `ShowAsItem`).
+pub fn build_type_menu(panel: &Panel, tx: &Tx, tag_type: TagType) -> gtk::Box {
+    let query = format!("{tag_type}:");
+    let payload = Payload::Type(tag_type.clone(), Origin::Library);
+    let menu = four_action_menu(
+        panel,
+        tx,
+        Msg::SetQuery(query.clone()),
+        Msg::AppendQuery("&".into(), query),
+        Msg::Dropped(payload, Zone::Stage),
+        Msg::FocusType(tag_type.clone()),
+    );
+    menu.append(&panel.button(
+        "アイテムとして表示",
+        tx,
+        Msg::SetQuery(type_definition_query(&tag_type)),
+    ));
+    menu
+}
+
+/// Attach the shared right-click context menu for type chips.
+pub fn type_menu(widget: &impl IsA<gtk::Widget>, ctx: &Ctx, tag_type: TagType) {
+    context_menu(widget, ctx, move |panel, tx| {
+        Some(build_type_menu(panel, tx, tag_type.clone()))
+    });
+}
+
+/// Attach a secondary-click floating menu builder to `widget`.
+pub fn context_menu(
+    widget: &impl IsA<gtk::Widget>,
+    ctx: &Ctx,
+    build: impl Fn(&Panel, &Tx) -> Option<gtk::Box> + 'static,
 ) {
     let click = gtk::GestureClick::new();
     click.set_button(gdk::BUTTON_SECONDARY);
     let Ctx { panel, tx, .. } = ctx.clone();
     click.connect_pressed(move |gesture, _, x, y| {
         gesture.set_state(gtk::EventSequenceState::Claimed);
-        let (Some(payload), Some(anchor)) = (payload(), gesture.widget())
+        let (Some(menu), Some(anchor)) = (build(&panel, &tx), gesture.widget())
         else {
             return;
         };
-        let delete = Msg::Dropped(payload, Zone::Trash);
-        panel.open(&anchor, x, y, &panel.button("削除", &tx, delete));
+        panel.open(&anchor, x, y, &menu);
     });
     widget.add_controller(click);
+}
+
+fn four_action_menu(
+    panel: &Panel,
+    tx: &Tx,
+    replace: Msg,
+    append: Msg,
+    stage: Msg,
+    focus: Msg,
+) -> gtk::Box {
+    let menu = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    menu.append(&panel.button("クエリ入れ替え (↑)", tx, replace));
+    menu.append(&panel.button("クエリへ & 追加", tx, append));
+    menu.append(&panel.button("下ペインへ仮置き", tx, stage));
+    menu.append(&panel.button("詳細を表示", tx, focus));
+    menu
+}
+
+fn draw_stack_icon(
+    cr: &gtk::cairo::Context,
+    fg: gdk::RGBA,
+    width: i32,
+    height: i32,
+) {
+    let side = f64::from(width.min(height));
+    let box_sz = side * 0.54;
+    let step = side * 0.16;
+    let base_x = (f64::from(width) - box_sz - step * 2.0) * 0.5;
+    let base_y = (f64::from(height) - box_sz - step * 2.0) * 0.5;
+    cr.set_line_width((side * 0.065).max(1.3));
+    for layer in [2.0, 1.0, 0.0] {
+        let x = base_x + layer * step;
+        let y = base_y + (2.0 - layer) * step;
+        cr.rectangle(x, y, box_sz, box_sz);
+        cr.set_source_rgba(0.18, 0.24, 0.34, 0.92);
+        // DrawingArea の draw_func は () を返すため描画エラーは伝播できない。
+        let _ = cr.fill_preserve();
+        cr.set_source_rgba(
+            f64::from(fg.red()),
+            f64::from(fg.green()),
+            f64::from(fg.blue()),
+            0.9,
+        );
+        // DrawingArea の draw_func は () を返すため描画エラーは伝播できない。
+        let _ = cr.stroke();
+    }
+}
+
+/// Build a DrawingArea painting the 3-layered square stack icon at `size` px.
+pub fn stack_icon_widget(size: i32) -> gtk::DrawingArea {
+    let area = gtk::DrawingArea::new();
+    area.set_content_width(size);
+    area.set_content_height(size);
+    area.set_draw_func(|area, cr, w, h| {
+        draw_stack_icon(cr, area.color(), w, h)
+    });
+    area
 }

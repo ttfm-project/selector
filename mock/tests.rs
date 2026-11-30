@@ -55,6 +55,159 @@ fn on_gtk_thread(run: impl FnOnce() + Send + 'static) {
 }
 
 #[cfg(test)]
+pub(crate) fn pump_until(
+    timeout: std::time::Duration,
+    mut ready: impl FnMut() -> bool,
+) -> bool {
+    use relm4::gtk::glib;
+    let ctx = glib::MainContext::default();
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        while ctx.iteration(false) {}
+        if ready() {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct TestWindowGuard(relm4::gtk::Window, relm4::gtk::Paned);
+
+#[cfg(test)]
+impl Drop for TestWindowGuard {
+    fn drop(&mut self) {
+        use relm4::gtk::{glib, prelude::*, Widget};
+        GtkWindowExt::set_focus(&self.0, None::<&Widget>);
+        self.1.set_start_child(None::<&Widget>);
+        let ctx = glib::MainContext::default();
+        while ctx.iteration(false) {}
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+struct TestStage {
+    window: relm4::gtk::Window,
+    h_paned: relm4::gtk::Paned,
+    v_paned: relm4::gtk::Paned,
+}
+
+#[cfg(test)]
+pub(crate) fn test_window(
+    width: i32,
+    height: i32,
+    child: &impl relm4::gtk::prelude::IsA<relm4::gtk::Widget>,
+) -> TestWindowGuard {
+    use relm4::gtk::{self, prelude::*, Orientation, Widget};
+    use std::cell::RefCell;
+    use std::time::Duration;
+
+    thread_local! {
+        static SHARED_STAGE: RefCell<Option<TestStage>> = const {
+            RefCell::new(None)
+        };
+    }
+
+    let stage = SHARED_STAGE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if let Some(stage) = slot.as_ref() {
+            return stage.clone();
+        }
+        let win = gtk::Window::new();
+        win.set_default_size(1240, 800);
+        let h_paned = gtk::Paned::new(Orientation::Horizontal);
+        let v_paned = gtk::Paned::new(Orientation::Vertical);
+        let spacer_right = gtk::Box::new(Orientation::Vertical, 0);
+        let spacer_bottom = gtk::Box::new(Orientation::Horizontal, 0);
+        h_paned.set_start_child(Some(&v_paned));
+        h_paned.set_end_child(Some(&spacer_right));
+        h_paned.set_resize_start_child(false);
+        h_paned.set_shrink_start_child(true);
+        h_paned.set_resize_end_child(true);
+        h_paned.set_shrink_end_child(true);
+        v_paned.set_end_child(Some(&spacer_bottom));
+        v_paned.set_resize_start_child(false);
+        v_paned.set_shrink_start_child(true);
+        v_paned.set_resize_end_child(true);
+        v_paned.set_shrink_end_child(true);
+        win.set_child(Some(&h_paned));
+        let stage = TestStage {
+            window: win,
+            h_paned,
+            v_paned,
+        };
+        *slot = Some(stage.clone());
+        stage
+    });
+
+    GtkWindowExt::set_focus(&stage.window, None::<&Widget>);
+    stage.v_paned.set_start_child(None::<&Widget>);
+    stage.v_paned.set_start_child(Some(child));
+    stage.h_paned.set_position(width);
+    stage.v_paned.set_position(height);
+    if !stage.window.is_visible() || !stage.window.is_mapped() {
+        stage.window.present();
+    } else {
+        stage.v_paned.queue_resize();
+        stage.h_paned.queue_resize();
+    }
+
+    let (min_w, _, _, _) = child.measure(Orientation::Horizontal, -1);
+    let want_w = width.max(min_w);
+    let (min_h, _, _, _) = child.measure(Orientation::Vertical, want_w);
+    let want_h = height.max(min_h);
+    pump_until(Duration::from_millis(250), || {
+        stage.window.is_mapped()
+            && child.width() > 0
+            && child.height() > 0
+            && (child.width() - want_w).abs() <= 2
+            && (child.height() - want_h).abs() <= 2
+    });
+    TestWindowGuard(stage.window, stage.v_paned)
+}
+
+#[cfg(test)]
+mod test_harness_tests {
+    use std::time::{Duration, Instant};
+
+    use relm4::gtk;
+    use relm4::gtk::prelude::*;
+
+    #[test]
+    fn pump_until_exits_early_when_condition_is_already_met() {
+        crate::on_gtk_thread(|| {
+            let start = Instant::now();
+            assert!(crate::pump_until(Duration::from_secs(2), || true));
+            assert!(start.elapsed() < Duration::from_millis(200));
+        });
+    }
+
+    #[test]
+    fn test_window_reuses_window_resizes_and_clears_child_on_drop() {
+        crate::on_gtk_thread(|| {
+            let a = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            let guard_a = crate::test_window(900, 500, &a);
+            let root_a = a.root().unwrap();
+            assert!((a.width() - 900).abs() <= 2, "w={}", a.width());
+            assert!((a.height() - 500).abs() <= 2, "h={}", a.height());
+            drop(guard_a);
+            assert!(a.parent().is_none());
+
+            let b = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            let _guard_b = crate::test_window(300, 260, &b);
+            let root_b = b.root().unwrap();
+            assert_eq!(root_a, root_b);
+            assert!((b.width() - 300).abs() <= 2, "w={}", b.width());
+            assert!((b.height() - 260).abs() <= 2, "h={}", b.height());
+        });
+    }
+}
+
+#[cfg(test)]
 mod star_scroll_repro {
     use std::cell::Cell;
     use std::rc::Rc;
@@ -115,11 +268,9 @@ mod star_scroll_repro {
     }
 
     fn run_scrolling_star_query() {
-        let db = Rc::new(Db::with_samples().unwrap());
+        let db = Db::shared_samples();
         let (tx, rx) = relm4::channel::<Msg>();
         let overlay = gtk::Overlay::new();
-        let window = gtk::Window::new();
-        window.set_default_size(1200, 780);
         let ctx = Ctx {
             tx,
             db: db.clone(),
@@ -127,8 +278,7 @@ mod star_scroll_repro {
         };
         let items_ui = Rc::new(Items::new(&ctx));
         overlay.set_child(Some(&items_ui.root));
-        window.set_child(Some(&overlay));
-        window.present();
+        let _win = crate::test_window(1200, 780, &overlay);
 
         let first = db
             .search(
@@ -144,8 +294,7 @@ mod star_scroll_repro {
         let loaded = Rc::new(std::cell::RefCell::new(first.results));
         let has_more = Rc::new(Cell::new(first.has_more));
         items_ui.set_items(&loaded.borrow(), has_more.get());
-        items_ui.show(false, false, &[], None);
-        pump(Duration::from_millis(150));
+        items_ui.show(false, false, &[], None, None);
 
         let scroller = items_ui
             .root
@@ -160,6 +309,10 @@ mod star_scroll_repro {
             .unwrap();
 
         let vadj = scroller.vadjustment();
+        crate::pump_until(Duration::from_millis(300), || {
+            vadj.upper() > vadj.page_size()
+        });
+        pump(Duration::from_millis(20));
         let next_page_msgs = Rc::new(Cell::new(0usize));
         {
             let (loaded, has_more, db, items_ui, count_ref) = (
@@ -190,7 +343,7 @@ mod star_scroll_repro {
                             has_more.set(res.has_more);
                             items_ui
                                 .set_items(&loaded.borrow(), has_more.get());
-                            items_ui.show(false, false, &[], None);
+                            items_ui.show(false, false, &[], None, None);
                         }
                     }
                 }
@@ -205,7 +358,7 @@ mod star_scroll_repro {
             pump(Duration::from_millis(25));
         }
         let elapsed = t0.elapsed();
-        window.close();
+        drop(_win);
         assert!(!has_more.get(), "should reach the end of *:*");
         assert!(
             next_page_msgs.get() <= 20,
@@ -333,8 +486,8 @@ mod side_pane_dictionary_search {
 }
 
 #[cfg(test)]
-mod selected_tab_availability {
-    use std::cell::Cell;
+mod right_pane_unified_tabs {
+    use std::cell::RefCell;
     use std::rc::Rc;
 
     use relm4::gtk;
@@ -345,41 +498,109 @@ mod selected_tab_availability {
     use crate::model::db::Db;
     use crate::model::tags::parse_tag;
     use crate::ui::overlay::Panel;
-    use crate::ui::side::{Side, SideTab};
+    use crate::ui::side::{Side, SideAddKind, SideTab, TagList};
     use crate::ui::Ctx;
 
-    fn assert_disabled(button: &gtk::ToggleButton, disabled: bool) {
-        assert_eq!(!button.is_sensitive(), disabled);
-        let insensitive =
-            button.state_flags().contains(gtk::StateFlags::INSENSITIVE);
-        assert_eq!(insensitive, disabled);
+    fn descendants(root: &gtk::Widget) -> Vec<gtk::Widget> {
+        let mut found = vec![root.clone()];
+        let mut index = 0;
+        while index < found.len() {
+            let mut child = found[index].first_child();
+            while let Some(widget) = child {
+                child = widget.next_sibling();
+                found.push(widget);
+            }
+            index += 1;
+        }
+        found
     }
 
-    async fn count_refreshes(rx: relm4::Receiver<Msg>, count: Rc<Cell<usize>>) {
+    fn named(root: &impl IsA<gtk::Widget>, name: &str) -> gtk::Widget {
+        descendants(root.upcast_ref())
+            .into_iter()
+            .find(|w| w.widget_name() == name)
+            .unwrap_or_else(|| panic!("widget {name} must exist"))
+    }
+
+    fn tab_buttons(inspector: &gtk::Box) -> Vec<gtk::ToggleButton> {
+        let switcher = descendants(inspector.upcast_ref())
+            .into_iter()
+            .find(|w| w.is::<gtk::StackSwitcher>())
+            .expect("StackSwitcher must exist");
+        descendants(&switcher)
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::ToggleButton>().ok())
+            .collect()
+    }
+
+    fn tab_label(button: &gtk::ToggleButton) -> String {
+        descendants(button.upcast_ref())
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::Label>().ok())
+            .map(|l| l.label().to_string())
+            .next()
+            .unwrap_or_default()
+    }
+
+    fn finder_entries(inspector: &gtk::Box) -> (gtk::Entry, gtk::Entry) {
+        let entries: Vec<gtk::Entry> = descendants(inspector.upcast_ref())
+            .into_iter()
+            .filter(|w| w.has_css_class("finder-entry"))
+            .filter_map(|w| w.downcast::<gtk::Entry>().ok())
+            .collect();
+        assert_eq!(entries.len(), 2);
+        (entries[0].clone(), entries[1].clone())
+    }
+
+    fn tag_chips_matching(root: &gtk::Widget, text: &str) -> Vec<gtk::Widget> {
+        descendants(root)
+            .into_iter()
+            .filter(|w| {
+                (w.has_css_class("tag-chip")
+                    || w.has_css_class("tag-chip-forbidden"))
+                    && w.tooltip_text().as_deref() == Some(text)
+            })
+            .collect()
+    }
+
+    fn type_chips_matching(
+        root: &gtk::Widget,
+        prefix: &str,
+    ) -> Vec<gtk::Label> {
+        descendants(root)
+            .into_iter()
+            .filter(|w| w.has_css_class("tag-chip"))
+            .filter_map(|w| w.downcast::<gtk::Label>().ok())
+            .filter(|l| l.label().starts_with(prefix))
+            .collect()
+    }
+
+    async fn collect_msgs(
+        rx: relm4::Receiver<Msg>,
+        seen: Rc<RefCell<Vec<Msg>>>,
+    ) {
         while let Some(msg) = rx.recv().await {
-            if matches!(msg, Msg::Refresh) {
-                count.set(count.get() + 1);
-            }
+            seen.borrow_mut().push(msg);
         }
     }
 
-    fn flush_refreshes(refreshes: &Cell<usize>) -> usize {
+    fn drain(seen: &RefCell<Vec<Msg>>) -> Vec<Msg> {
         let main = glib::MainContext::default();
         while main.iteration(false) {}
-        refreshes.replace(0)
+        seen.take()
     }
 
     #[test]
-    fn selected_tab_is_disabled_until_items_are_selected() {
-        crate::on_gtk_thread(run_selected_tab_availability);
+    fn right_pane_unifies_selected_tags_and_types_with_dashed_frame() {
+        crate::on_gtk_thread(run_unified_right_pane);
     }
 
-    fn run_selected_tab_availability() {
-        let db = Rc::new(Db::with_samples().unwrap());
+    fn run_unified_right_pane() {
+        let db = Db::shared_samples();
         let (tx, rx) = relm4::channel::<Msg>();
-        let refreshes = Rc::new(Cell::new(0usize));
+        let seen = Rc::new(RefCell::new(Vec::new()));
         glib::MainContext::default()
-            .spawn_local(count_refreshes(rx, refreshes.clone()));
+            .spawn_local(collect_msgs(rx, seen.clone()));
         let overlay = gtk::Overlay::new();
         let ctx = Ctx {
             tx,
@@ -387,70 +608,157 @@ mod selected_tab_availability {
             panel: Panel::new(&overlay),
         };
         let side = Side::new(&ctx);
-        let switcher = side
-            .inspector
-            .first_child()
-            .unwrap()
-            .next_sibling()
-            .unwrap();
-        let selected_btn = switcher
-            .first_child()
-            .and_downcast::<gtk::ToggleButton>()
-            .unwrap();
-        let types_btn = switcher
-            .last_child()
-            .and_downcast::<gtk::ToggleButton>()
-            .unwrap();
 
-        assert_eq!(flush_refreshes(&refreshes), 0);
-        assert_disabled(&selected_btn, true);
+        let buttons = tab_buttons(&side.inspector);
+        let labels: Vec<String> = buttons.iter().map(tab_label).collect();
+        assert_eq!(labels, vec!["Tag", "Type"]);
+        let (tags_btn, types_btn) = (&buttons[0], &buttons[1]);
         assert_eq!(side.tab(), SideTab::Tags);
+
+        let tags_frame = named(&side.inspector, "selected-tags-frame");
+        let types_frame = named(&side.inspector, "selected-types-frame");
+        assert!(tags_frame.has_css_class("selected-tags-frame"));
+        assert!(types_frame.has_css_class("selected-tags-frame"));
 
         side.show_inspector(0, Vec::new(), 1);
-        assert_eq!(flush_refreshes(&refreshes), 0);
-        assert_disabled(&selected_btn, true);
+        assert!(!tags_frame.is_visible());
+        assert!(!types_frame.is_visible());
+
+        let album = parse_tag("album:holiday").unwrap();
+        let todo = parse_tag("status:todo").unwrap();
+        let kind = parse_tag("item_kind:file").unwrap();
+        let attached =
+            vec![(album.clone(), 1), (todo.clone(), 1), (kind.clone(), 1)];
+        side.show_inspector(1, attached.clone(), 1);
         assert_eq!(side.tab(), SideTab::Tags);
+        assert!(tags_frame.is_visible());
+        assert_eq!(tag_chips_matching(&tags_frame, "album:holiday").len(), 1);
+        assert_eq!(tag_chips_matching(&tags_frame, "status:todo").len(), 1);
+        assert_eq!(tag_chips_matching(&tags_frame, "item_kind:file").len(), 1);
+        assert_eq!(
+            tag_chips_matching(side.inspector.upcast_ref(), "status:todo")
+                .len(),
+            1
+        );
+        assert!(tag_chips_matching(&tags_frame, "project:selector").is_empty());
+        assert_eq!(
+            tag_chips_matching(side.inspector.upcast_ref(), "project:selector")
+                .len(),
+            1
+        );
 
-        let tags = vec![(parse_tag("project:selector").unwrap(), 1)];
-        side.show_selected_tab();
-        side.show_inspector(1, tags.clone(), 1);
-        assert_eq!(flush_refreshes(&refreshes), 0);
-        assert_disabled(&selected_btn, false);
-        assert_eq!(side.tab(), SideTab::Selected);
+        let (kind_entry, label_entry) = finder_entries(&side.inspector);
+        let add_attach = named(&tags_frame, "side-add-attach")
+            .downcast::<gtk::Button>()
+            .unwrap();
+        let add_tag = named(&side.inspector, "side-add-tag")
+            .downcast::<gtk::Button>()
+            .unwrap();
+        assert!(!add_tag.is_ancestor(&tags_frame));
 
+        kind_entry.set_text("project");
+        label_entry.set_text("brandnew");
+        side.show_inspector(1, attached.clone(), 1);
+        assert!(add_attach.is_visible());
+        assert!(add_tag.is_visible());
+        assert_eq!(add_attach.label().as_deref(), Some("+ (project:brandnew)"));
+        assert_eq!(add_tag.label().as_deref(), Some("+ (project:brandnew)"));
+        drain(&seen);
+        add_attach.emit_clicked();
+        add_tag.emit_clicked();
+        let msgs = drain(&seen);
+        assert!(msgs.iter().any(|m| matches!(
+            m,
+            Msg::SideAdd(SideAddKind::Attach, t) if t == "project:brandnew"
+        )));
+        assert!(msgs.iter().any(|m| matches!(
+            m,
+            Msg::SideAdd(SideAddKind::CreateTag, t) if t == "project:brandnew"
+        )));
+
+        kind_entry.set_text("project");
+        label_entry.set_text("selector");
+        side.show_inspector(1, attached.clone(), 1);
+        assert!(add_attach.is_visible());
+        assert!(!add_tag.is_visible());
+
+        kind_entry.set_text("");
+        label_entry.set_text("");
         types_btn.emit_clicked();
-        assert_eq!(flush_refreshes(&refreshes), 1);
-        side.show_inspector(1, tags.clone(), 1);
+        side.show_inspector(1, attached.clone(), 1);
         assert_eq!(side.tab(), SideTab::Types);
-        assert_disabled(&selected_btn, false);
+        assert!(types_frame.is_visible());
+        assert_eq!(type_chips_matching(&types_frame, "album (").len(), 1);
+        assert_eq!(type_chips_matching(&types_frame, "status (").len(), 1);
+        assert_eq!(type_chips_matching(&types_frame, "item_kind (").len(), 1);
+        assert_eq!(
+            type_chips_matching(side.inspector.upcast_ref(), "album (").len(),
+            1
+        );
+        assert_eq!(
+            type_chips_matching(side.inspector.upcast_ref(), "status (").len(),
+            1
+        );
+        assert_eq!(
+            type_chips_matching(side.inspector.upcast_ref(), "item_kind (")
+                .len(),
+            1
+        );
+        assert!(type_chips_matching(&types_frame, "project (").is_empty());
+        assert_eq!(
+            type_chips_matching(side.inspector.upcast_ref(), "project (").len(),
+            1
+        );
 
-        selected_btn.emit_clicked();
-        assert_eq!(flush_refreshes(&refreshes), 1);
-        assert_eq!(side.tab(), SideTab::Selected);
+        let add_type = named(&side.inspector, "side-add-type")
+            .downcast::<gtk::Button>()
+            .unwrap();
+        assert!(!add_type.is_ancestor(&types_frame));
+        kind_entry.set_text("brandnewtype");
+        side.show_inspector(1, attached, 1);
+        assert!(add_type.is_visible());
+        assert_eq!(add_type.label().as_deref(), Some("+ (brandnewtype)"));
+        drain(&seen);
+        add_type.emit_clicked();
+        let msgs = drain(&seen);
+        assert!(msgs.iter().any(|m| matches!(
+            m,
+            Msg::SideAdd(SideAddKind::CreateType, t) if t == "brandnewtype"
+        )));
+        kind_entry.set_text("");
 
         side.show_inspector(0, Vec::new(), 1);
-        assert_eq!(flush_refreshes(&refreshes), 0);
-        assert_disabled(&selected_btn, true);
+        assert_eq!(side.tab(), SideTab::Types);
+        assert!(!tags_frame.is_visible());
+        assert!(!types_frame.is_visible());
+        assert_eq!(
+            type_chips_matching(side.inspector.upcast_ref(), "item_kind (")
+                .len(),
+            1
+        );
+        side.load_more(TagList::Types);
+        assert_eq!(
+            type_chips_matching(side.inspector.upcast_ref(), "album (").len(),
+            1
+        );
+        assert_eq!(
+            type_chips_matching(side.inspector.upcast_ref(), "status (").len(),
+            1
+        );
+
+        tags_btn.emit_clicked();
+        side.show_inspector(0, Vec::new(), 1);
         assert_eq!(side.tab(), SideTab::Tags);
-
-        side.show_selected_tab();
-        side.show_inspector(1, tags, 1);
-        assert_eq!(flush_refreshes(&refreshes), 0);
-        types_btn.emit_clicked();
-        assert_eq!(flush_refreshes(&refreshes), 1);
-        assert_eq!(side.tab(), SideTab::Types);
-
-        side.show_inspector(0, Vec::new(), 1);
-        assert_eq!(flush_refreshes(&refreshes), 0);
-        assert_disabled(&selected_btn, true);
-        assert_eq!(side.tab(), SideTab::Types);
+        assert_eq!(
+            tag_chips_matching(side.inspector.upcast_ref(), "status:todo")
+                .len(),
+            1
+        );
     }
 }
 
 #[cfg(test)]
 mod query_bar_mode_button {
-    use std::rc::Rc;
-
     use relm4::gtk;
     use relm4::gtk::prelude::*;
 
@@ -467,7 +775,7 @@ mod query_bar_mode_button {
     }
 
     fn run_query_bar_mode_button() {
-        let db = Rc::new(Db::with_samples().unwrap());
+        let db = Db::shared_samples();
         let (tx, _rx) = relm4::channel::<Msg>();
         let overlay = gtk::Overlay::new();
         let ctx = Ctx {
@@ -577,7 +885,7 @@ query = "status:done"
     }
 
     fn ctx_with_overlay() -> (Ctx, gtk::Overlay, relm4::Receiver<Msg>) {
-        let db = Rc::new(Db::with_samples().unwrap());
+        let db = Db::shared_samples();
         let (tx, rx) = relm4::channel::<Msg>();
         let overlay = gtk::Overlay::new();
         let ctx = Ctx {
@@ -1297,12 +1605,9 @@ query = "status:done"
         let query = QueryBar::new("status:todo");
         pane.show(&store, &query);
 
-        let window = gtk::Window::new();
-        window.set_default_size(500, 500);
         overlay.set_child(Some(&pane.root));
-        window.set_child(Some(&overlay));
-        window.present();
-        pump(Duration::from_millis(40));
+        let _win = crate::test_window(500, 500, &overlay);
+        pump(Duration::from_millis(20));
 
         let toggle = named(&pane.root, "left-pane-toggle")
             .downcast::<gtk::Button>()
@@ -1367,7 +1672,6 @@ query = "status:done"
         assert!(!gtk::prelude::WidgetExt::is_visible(&entry));
         assert!(!entry.has_css_class("left-pane-entry-error"));
         assert!(!ctx.panel.is_open());
-        window.close();
     }
 
     #[test]
@@ -1386,12 +1690,9 @@ query = "status:done"
         let query = QueryBar::new(STAR_QUERY);
         pane.show(&store, &query);
 
-        let window = gtk::Window::new();
-        window.set_default_size(320, 360);
         overlay.set_child(Some(&pane.root));
-        window.set_child(Some(&overlay));
-        window.present();
-        pump(Duration::from_millis(60));
+        let _win = crate::test_window(320, 360, &overlay);
+        pump(Duration::from_millis(25));
 
         let favorites = named(&pane.root, "left-pane-favorites");
         emit_scroll(&favorites, 1.0);
@@ -1415,7 +1716,6 @@ query = "status:done"
         let up_b = upper.compute_bounds(&middle).unwrap();
         let lo_b = lower.compute_bounds(&middle).unwrap();
         assert!(up_b.y() + up_b.height() <= lo_b.y() + 0.5);
-        window.close();
     }
 
     #[test]
@@ -1432,12 +1732,9 @@ query = "status:done"
         pane.flash_favorite(0);
         pane.show(&store, &query);
 
-        let window = gtk::Window::new();
-        window.set_default_size(600, 480);
         overlay.set_child(Some(&pane.root));
-        window.set_child(Some(&overlay));
-        window.present();
-        pump(Duration::from_millis(1150));
+        let _win = crate::test_window(600, 480, &overlay);
+        pump(crate::ui::left_pane::FLASH + Duration::from_millis(50));
 
         pane.open_icon_picker(0);
         pump(Duration::from_millis(40));
@@ -1451,7 +1748,6 @@ query = "status:done"
             .find(|w| w.has_css_class("floating-panel"))
             .unwrap();
         assert!(card.margin_start() > 0 && card.margin_top() > 0);
-        window.close();
     }
 
     fn press_key(entry: &gtk::Entry, key: gdk::Key) {
@@ -1482,12 +1778,9 @@ query = "status:done"
         let query = QueryBar::new(STAR_QUERY);
         pane.show(&store, &query);
 
-        let window = gtk::Window::new();
-        window.set_default_size(400, 400);
         overlay.set_child(Some(&pane.root));
-        window.set_child(Some(&overlay));
-        window.present();
-        pump(Duration::from_millis(40));
+        let _win = crate::test_window(400, 400, &overlay);
+        pump(Duration::from_millis(20));
 
         let toggle = named(&pane.root, "left-pane-toggle")
             .downcast::<gtk::Button>()
@@ -1524,7 +1817,6 @@ query = "status:done"
             matches!(msg, Msg::RenameFavorite(0, text) if text == "Custom Name")
         });
         assert!(renamed, "{sent:?}");
-        window.close();
     }
 
     #[test]
@@ -1548,11 +1840,8 @@ query = "status:done"
         body.append(&gtk::Separator::new(gtk::Orientation::Vertical));
         body.append(&right);
 
-        let window = gtk::Window::new();
-        window.set_default_size(1200, 780);
         overlay.set_child(Some(&body));
-        window.set_child(Some(&overlay));
-        window.present();
+        let _win = crate::test_window(1200, 780, &overlay);
         wait_for_height(&pane.root.last_child().unwrap());
 
         assert!(!pane.root.compute_expand(gtk::Orientation::Horizontal));
@@ -1612,7 +1901,6 @@ query = "status:done"
             "re-collapsed left pane width={}",
             pane.root.width()
         );
-        window.close();
     }
 
     #[test]
@@ -1628,12 +1916,9 @@ query = "status:done"
         let query = QueryBar::new(STAR_QUERY);
         pane.show(&store, &query);
 
-        let window = gtk::Window::new();
-        window.set_default_size(500, 500);
         overlay.set_child(Some(&pane.root));
-        window.set_child(Some(&overlay));
-        window.present();
-        pump(Duration::from_millis(40));
+        let _win = crate::test_window(500, 500, &overlay);
+        pump(Duration::from_millis(20));
 
         let toggle = named(&pane.root, "left-pane-toggle")
             .downcast::<gtk::Button>()
@@ -1675,7 +1960,6 @@ query = "status:done"
                 .any(|m| matches!(m, Msg::SetHome(t) if t == "status:")),
             "{sent:?}"
         );
-        window.close();
     }
 
     #[test]
@@ -1693,12 +1977,9 @@ query = "status:done"
         pane.flash_favorite(0);
         pane.show(&store, &query);
 
-        let window = gtk::Window::new();
-        window.set_default_size(400, 400);
         overlay.set_child(Some(&pane.root));
-        window.set_child(Some(&overlay));
-        window.present();
-        pump(Duration::from_millis(40));
+        let _win = crate::test_window(400, 400, &overlay);
+        pump(Duration::from_millis(20));
 
         let toggle = named(&pane.root, "left-pane-toggle")
             .downcast::<gtk::Button>()
@@ -1713,7 +1994,7 @@ query = "status:done"
             .find_map(|w| w.downcast::<gtk::Entry>().ok())
             .expect("rename entry exists");
         entry.set_text("Typing");
-        pump(Duration::from_millis(1150));
+        pump(crate::ui::left_pane::FLASH + Duration::from_millis(50));
 
         let entry_now = descendants(&favorites)
             .into_iter()
@@ -1721,7 +2002,6 @@ query = "status:done"
         assert!(entry_now.is_some());
         assert_eq!(entry_now.unwrap().text(), "Typing");
         assert!(drain(&seen).is_empty());
-        window.close();
     }
 
     #[test]
@@ -1737,12 +2017,9 @@ query = "status:done"
         let query = QueryBar::new("status:todo");
         pane.show(&store, &query);
 
-        let window = gtk::Window::new();
-        window.set_default_size(400, 400);
         overlay.set_child(Some(&pane.root));
-        window.set_child(Some(&overlay));
-        window.present();
-        pump(Duration::from_millis(40));
+        let _win = crate::test_window(400, 400, &overlay);
+        pump(Duration::from_millis(20));
 
         let toggle = named(&pane.root, "left-pane-toggle")
             .downcast::<gtk::Button>()
@@ -1763,7 +2040,6 @@ query = "status:done"
         pane.show(&store, &query);
         press_key(&entry, gdk::Key::Escape);
         assert_eq!(label.text(), "extension:rs");
-        window.close();
     }
 
     fn assert_history_state(
@@ -1797,20 +2073,16 @@ query = "status:done"
     }
 
     fn wait_for_height(widget: &gtk::Widget) {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while widget.height() <= 0 && Instant::now() < deadline {
-            pump(Duration::from_millis(10));
-        }
-        assert!(widget.height() > 0, "scroller did not allocate height");
+        let ok =
+            crate::pump_until(Duration::from_secs(2), || widget.height() > 0);
+        assert!(ok, "scroller did not allocate height");
         pump(Duration::from_millis(50));
     }
 
     fn wait_for_width(widget: &gtk::Widget, min: i32) {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while widget.width() < min && Instant::now() < deadline {
-            pump(Duration::from_millis(10));
-        }
-        assert!(widget.width() >= min, "width={} < {min}", widget.width());
+        let ok =
+            crate::pump_until(Duration::from_secs(2), || widget.width() >= min);
+        assert!(ok, "width={} < {min}", widget.width());
         pump(Duration::from_millis(30));
     }
 
@@ -1862,11 +2134,8 @@ query = "status:done"
         }
         pane.show(&store, &query);
 
-        let window = gtk::Window::new();
-        window.set_default_size(400, 680);
         overlay.set_child(Some(&pane.root));
-        window.set_child(Some(&overlay));
-        window.present();
+        let _win = crate::test_window(400, 680, &overlay);
         wait_for_height(&pane.root.last_child().unwrap());
 
         let history = named(&pane.root, "left-pane-history");
@@ -1957,8 +2226,6 @@ query = "status:done"
             .filter(|row| row.tooltip_text().as_deref() == Some("q:10"))
             .count();
         assert_eq!(count, 1);
-
-        window.close();
     }
 
     fn marker_btn(sep: &gtk::Widget, class: &str) -> Option<gtk::Button> {
@@ -1986,11 +2253,8 @@ query = "status:done"
         let pane = LeftPane::new(&ctx);
         pane.show(&FavoritesStore::detached(), &query);
 
-        let window = gtk::Window::new();
-        window.set_default_size(400, 600);
         overlay.set_child(Some(&pane.root));
-        window.set_child(Some(&overlay));
-        window.present();
+        let _win = crate::test_window(400, 600, &overlay);
         wait_for_height(&pane.root.last_child().unwrap());
 
         let hist_box = named(&pane.root, "left-pane-history");
@@ -2041,8 +2305,6 @@ query = "status:done"
             _ => false,
         };
         assert!(sent.iter().any(back), "{sent:?}");
-
-        window.close();
     }
 
     #[test]
@@ -2070,11 +2332,8 @@ query = "status:done"
         let pane = LeftPane::new(&ctx);
         pane.show(&FavoritesStore::detached(), &query);
 
-        let window = gtk::Window::new();
-        window.set_default_size(400, 600);
         overlay.set_child(Some(&pane.root));
-        window.set_child(Some(&overlay));
-        window.present();
+        let _win = crate::test_window(400, 600, &overlay);
         wait_for_height(&pane.root.last_child().unwrap());
 
         let hist_box = named(&pane.root, "left-pane-history");
@@ -2110,8 +2369,6 @@ query = "status:done"
         assert_eq!(&ticks[..4], ["━", "", "-", ""]);
         let saved = fs::read_to_string(dir.join(HISTORY_FILE)).unwrap();
         assert_eq!(saved, format!("{seed}name:q01\nname:q00\n"));
-
-        window.close();
     }
 
     #[test]
@@ -2168,11 +2425,8 @@ query = "status:done"
         let pane = LeftPane::new(&ctx);
         pane.show(&store, &query);
 
-        let window = gtk::Window::new();
-        window.set_default_size(600, 480);
         overlay.set_child(Some(&pane.root));
-        window.set_child(Some(&overlay));
-        window.present();
+        let _win = crate::test_window(600, 480, &overlay);
         wait_for_height(&pane.root.last_child().unwrap());
 
         let menu = history_menu(&ctx, &history_row("status:wip", false, false));
@@ -2225,7 +2479,6 @@ query = "status:done"
         store.clear_query_icon("status:wip").unwrap();
         pane.show(&store, &query);
         assert_eq!(icon_text(&current()), "auto");
-        window.close();
     }
 
     fn assert_rgba(actual: gdk::RGBA, rgb: (u8, u8, u8)) {
@@ -2260,11 +2513,8 @@ query = "status:done"
         let query = QueryBar::new(STAR_QUERY);
         pane.show(&store, &query);
 
-        let window = gtk::Window::new();
-        window.set_default_size(320, 320);
         overlay.set_child(Some(&pane.root));
-        window.set_child(Some(&overlay));
-        window.present();
+        let _win = crate::test_window(320, 320, &overlay);
         wait_for_height(&pane.root.last_child().unwrap());
 
         let history = named(&pane.root, "left-pane-history");
@@ -2280,8 +2530,6 @@ query = "status:done"
         pump(Duration::from_millis(30));
         assert_rgba(icon.color(), (200, 100, 50));
         assert_rgba(scale.color(), (200, 100, 50));
-
-        window.close();
     }
 
     fn area_counts(pane: &LeftPane) -> (usize, usize, usize) {
@@ -2459,11 +2707,8 @@ query = "status:done"
         body.append(&pane.root);
         body.append(&right);
 
-        let window = gtk::Window::new();
-        window.set_default_size(400, 600);
         overlay.set_child(Some(&body));
-        window.set_child(Some(&overlay));
-        window.present();
+        let _win = crate::test_window(400, 600, &overlay);
         wait_for_height(&pane.root.last_child().unwrap());
 
         assert_headers_visible(&pane, true);
@@ -2529,8 +2774,6 @@ query = "status:done"
         assert_headers_visible(&pane, false);
         assert_eq!(visible_sep_count(&middle), 1);
         assert!(total_rows(&pane) > before_hide);
-
-        window.close();
     }
 
     #[test]
@@ -2547,11 +2790,8 @@ query = "status:done"
         pane.set_show_headers(false);
         pane.show(&store, &query);
 
-        let window = gtk::Window::new();
-        window.set_default_size(320, 600);
         overlay.set_child(Some(&pane.root));
-        window.set_child(Some(&overlay));
-        window.present();
+        let _win = crate::test_window(320, 600, &overlay);
         wait_for_height(&pane.root.last_child().unwrap());
 
         let base = area_counts(&pane);
@@ -2616,8 +2856,6 @@ query = "status:done"
         );
         assert!(labels.contains(&"配分をリセット".to_string()), "{labels:?}");
         ctx.panel.close();
-
-        window.close();
     }
 
     fn sep_center_in_scroller(
@@ -2675,11 +2913,8 @@ query = "status:done"
         let query = seed_history(12);
         pane.show(&store, &query);
 
-        let window = gtk::Window::new();
-        window.set_default_size(320, 600);
         overlay.set_child(Some(&pane.root));
-        window.set_child(Some(&overlay));
-        window.present();
+        let _win = crate::test_window(320, 600, &overlay);
         wait_for_height(&pane.root.last_child().unwrap());
 
         let base = area_counts(&pane);
@@ -2782,8 +3017,6 @@ query = "status:done"
         drag.emit_by_name::<()>("drag-begin", &[&hx, &hy]);
         assert_header_drag_dirs(&pane, (false, false), (false, false));
         drag.emit_by_name::<()>("drag-end", &[&0.0f64, &0.0f64]);
-
-        window.close();
     }
 
     fn header_title_text(btn: &gtk::Button) -> String {
@@ -2924,11 +3157,8 @@ query = "status:done"
         body.append(&pane.root);
         body.append(&right);
 
-        let window = gtk::Window::new();
-        window.set_default_size(400, 600);
         overlay.set_child(Some(&body));
-        window.set_child(Some(&overlay));
-        window.present();
+        let _win = crate::test_window(400, 600, &overlay);
         wait_for_height(&pane.root.last_child().unwrap());
 
         assert!(pane.root.width() <= 56);
@@ -3026,7 +3256,6 @@ query = "status:done"
         let reloaded_prefs = UiPrefsStore::load(dir.to_path_buf()).unwrap();
         assert_eq!(reloaded_favs.pin_sets().len(), 2);
         assert_eq!(reloaded_prefs.data.active_pin_set, 1);
-        window.close();
     }
 
     #[test]
@@ -3093,11 +3322,8 @@ query = "status:done"
         let query = QueryBar::new(STAR_QUERY);
         pane.show(&store, &query);
 
-        let window = gtk::Window::new();
-        window.set_default_size(400, 480);
         overlay.set_child(Some(&pane.root));
-        window.set_child(Some(&overlay));
-        window.present();
+        let _win = crate::test_window(400, 480, &overlay);
         wait_for_height(&pane.root.last_child().unwrap());
 
         let pin_hdr = header_btn(&pane, "left-pane-header-pinned");
@@ -3172,11 +3398,3352 @@ query = "status:done"
         assert_eq!(header_icon_text(&pin_hdr), "🔥");
         let resolved = store.resolve_pin_set_icon(0, |_| false);
         assert_eq!(resolved, PinSetIcon::Symbol("🔥".to_string()));
-        window.close();
     }
 
     #[test]
     fn pin_set_inline_rename_and_icon_picker_update_pinned_header() {
         crate::on_gtk_thread(run_pin_set_rename_and_icon);
+    }
+}
+
+#[cfg(test)]
+mod stage_stack_and_tag_selection {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
+
+    use relm4::gtk;
+    use relm4::gtk::prelude::*;
+    use relm4::gtk::{gdk, glib};
+    use ttfm::types::{ItemId, SType};
+    use ttfm::{Item, SearchOptions, TagType, TypedTag};
+
+    use crate::app::{
+        blocked_by_focus, inspector_targets_for, key_action,
+        resolve_focused_items, KeyAction, Msg, StageClickOutcome, StageShelf,
+        Staged,
+    };
+    use crate::drops::{side_tag_drop_action, SideTagAction};
+    use crate::model::db::{Db, TagCursor};
+    use crate::model::query::{analyze_query_chips, QueryBar, STAR_QUERY};
+    use crate::model::tags::{
+        display_name, format_tag_display, parse_tag, virtual_tag_item,
+        virtual_type_item,
+    };
+    use crate::model::ui_prefs::UiPrefsStore;
+    use crate::test_support::TempHome;
+    use crate::ui::bar::Bar;
+    use crate::ui::dnd::{Origin, Payload, Zone};
+    use crate::ui::items::Items;
+    use crate::ui::overlay::Panel;
+    use crate::ui::side::Side;
+    use crate::ui::style::MOCK_CSS;
+    use crate::ui::Ctx;
+
+    fn pump(duration: Duration) {
+        let main = glib::MainContext::default();
+        let deadline = Instant::now() + duration;
+        while Instant::now() < deadline {
+            while main.iteration(false) {}
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn descendants(root: &gtk::Widget) -> Vec<gtk::Widget> {
+        let mut found = vec![root.clone()];
+        let mut index = 0;
+        while index < found.len() {
+            let mut child = found[index].first_child();
+            while let Some(widget) = child {
+                child = widget.next_sibling();
+                found.push(widget);
+            }
+            index += 1;
+        }
+        found
+    }
+
+    async fn collect(rx: relm4::Receiver<Msg>, seen: Rc<RefCell<Vec<Msg>>>) {
+        while let Some(msg) = rx.recv().await {
+            seen.borrow_mut().push(msg);
+        }
+    }
+
+    fn listen(rx: relm4::Receiver<Msg>) -> Rc<RefCell<Vec<Msg>>> {
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        glib::MainContext::default().spawn_local(collect(rx, seen.clone()));
+        seen
+    }
+
+    fn drain(seen: &RefCell<Vec<Msg>>) -> Vec<Msg> {
+        let main = glib::MainContext::default();
+        while main.iteration(false) {}
+        seen.take()
+    }
+
+    fn setup() -> (Ctx, gtk::Overlay, Rc<RefCell<Vec<Msg>>>) {
+        let db = Db::shared_samples();
+        let (tx, rx) = relm4::channel::<Msg>();
+        let overlay = gtk::Overlay::new();
+        let ctx = Ctx {
+            tx,
+            db,
+            panel: Panel::new(&overlay),
+        };
+        let seen = listen(rx);
+        (ctx, overlay, seen)
+    }
+
+    fn setup_mutable() -> (Ctx, gtk::Overlay, Rc<RefCell<Vec<Msg>>>) {
+        let db = Rc::new(Db::with_samples().unwrap());
+        let (tx, rx) = relm4::channel::<Msg>();
+        let overlay = gtk::Overlay::new();
+        let ctx = Ctx {
+            tx,
+            db,
+            panel: Panel::new(&overlay),
+        };
+        let seen = listen(rx);
+        (ctx, overlay, seen)
+    }
+
+    fn stage_chip_buttons(stage: &gtk::Box) -> Vec<gtk::Button> {
+        let scroller = descendants(stage.upcast_ref())
+            .into_iter()
+            .find(|w| w.widget_name() == "stage-collapsed-scroll")
+            .expect("collapsed stage scroller must exist");
+        descendants(&scroller)
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::Button>().ok())
+            .collect()
+    }
+
+    fn named_widget(root: &impl IsA<gtk::Widget>, name: &str) -> gtk::Widget {
+        descendants(root.upcast_ref())
+            .into_iter()
+            .find(|w| w.widget_name() == name)
+            .unwrap_or_else(|| panic!("widget {name} must exist"))
+    }
+
+    fn floating_panel(overlay: &gtk::Overlay) -> gtk::Box {
+        descendants(overlay.upcast_ref())
+            .into_iter()
+            .find(|w| w.has_css_class("floating-panel"))
+            .and_downcast::<gtk::Box>()
+            .expect("floating panel must exist")
+    }
+
+    fn find_click_for_button(
+        widget: &gtk::Widget,
+        button: u32,
+    ) -> gtk::GestureClick {
+        let controllers = widget.observe_controllers();
+        (0..controllers.n_items())
+            .filter_map(|i| controllers.item(i))
+            .filter_map(|obj| obj.downcast::<gtk::GestureClick>().ok())
+            .find(|c| c.button() == button)
+            .unwrap_or_else(|| {
+                panic!("widget must have GestureClick for button {button}")
+            })
+    }
+
+    fn click_chip(widget: &gtk::Widget) {
+        let click = find_click_for_button(widget, gdk::BUTTON_PRIMARY);
+        click.emit_by_name::<()>("pressed", &[&1i32, &4.0f64, &4.0f64]);
+        click.emit_by_name::<()>("released", &[&1i32, &4.0f64, &4.0f64]);
+    }
+
+    fn press_chip(widget: &gtk::Widget) {
+        let click = find_click_for_button(widget, gdk::BUTTON_PRIMARY);
+        click.emit_by_name::<()>("pressed", &[&1i32, &4.0f64, &4.0f64]);
+    }
+
+    fn right_click_widget(widget: &gtk::Widget) {
+        let click = find_click_for_button(widget, gdk::BUTTON_SECONDARY);
+        click.emit_by_name::<()>("pressed", &[&1i32, &4.0f64, &4.0f64]);
+    }
+
+    fn has_chip_text(widget: &gtk::Widget, text: &str) -> bool {
+        widget.tooltip_text().as_deref() == Some(text)
+            || widget
+                .downcast_ref::<gtk::Label>()
+                .is_some_and(|l| l.label() == text)
+    }
+
+    fn find_tag_chip(inspector: &gtk::Box, text: &str) -> gtk::Widget {
+        descendants(inspector.upcast_ref())
+            .into_iter()
+            .find(|w| {
+                has_chip_text(w, text)
+                    && (w.has_css_class("tag-chip")
+                        || w.has_css_class("tag-chip-selected"))
+            })
+            .unwrap_or_else(|| panic!("tag chip {text} must exist"))
+    }
+
+    fn visible_label_identicons(root: &gtk::Widget) -> Vec<gtk::DrawingArea> {
+        descendants(root)
+            .into_iter()
+            .filter(|w| w.has_css_class("label-identicon") && w.is_visible())
+            .filter_map(|w| w.downcast::<gtk::DrawingArea>().ok())
+            .collect()
+    }
+
+    fn visible_label_texts(root: &gtk::Widget) -> Vec<String> {
+        descendants(root)
+            .into_iter()
+            .filter(|w| w.is_visible())
+            .filter_map(|w| w.downcast::<gtk::Label>().ok())
+            .map(|l| l.label().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn bottom_pane_stacks_emit_staged_clicked_and_open_stack_focus_card() {
+        crate::on_gtk_thread(run_bottom_pane_stacks);
+    }
+
+    fn run_bottom_pane_stacks() {
+        let (ctx, overlay, seen) = setup();
+        let side = Side::new(&ctx);
+        let items_ui = Items::new(&ctx);
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        items_ui.root.set_vexpand(true);
+        root.append(&items_ui.root);
+        root.append(&side.stage);
+        overlay.set_child(Some(&root));
+        let _win = crate::test_window(900, 600, &overlay);
+
+        let mut shelf = StageShelf::default();
+        let id0 = shelf
+            .push_explicit(Staged::Items(vec![
+                (ItemId::Stored(10), "alpha.rs".into()),
+                (ItemId::Stored(11), "beta.rs".into()),
+                (ItemId::Stored(12), "gamma.rs".into()),
+            ]))
+            .unwrap();
+        let tag_stack = Staged::Tags(vec![
+            parse_tag("project:selector").unwrap(),
+            parse_tag("status:todo").unwrap(),
+            parse_tag("status:done").unwrap(),
+        ]);
+        let id1 = shelf.push_explicit(tag_stack).unwrap();
+        shelf.push_explicit(Staged::single_tag(
+            parse_tag("album:holiday").unwrap(),
+        ));
+        shelf.sync_selected_items(vec![
+            (ItemId::Stored(20), "tmp1.rs".into()),
+            (ItemId::Stored(21), "tmp2.rs".into()),
+        ]);
+        let temp_stack_id = shelf.temp()[0].id;
+        side.show_stage(&shelf, false);
+        pump(Duration::from_millis(30));
+
+        assert!(
+            !descendants(side.stage.upcast_ref())
+                .into_iter()
+                .filter_map(|w| w.downcast::<gtk::Label>().ok())
+                .any(|l| l.label() == "仮置き:"),
+            "text label must be replaced by toggle icon button"
+        );
+        let toggle = named_widget(&side.stage, "stage-toggle")
+            .downcast::<gtk::Button>()
+            .unwrap();
+        assert_eq!(toggle.icon_name().as_deref(), Some("go-up-symbolic"));
+
+        let chips = stage_chip_buttons(&side.stage);
+        assert_eq!(chips.len(), 4);
+        assert!(chips[0].has_css_class("stack-chip"));
+        assert!(chips[1].has_css_class("stack-chip"));
+        assert!(chips[2].has_css_class("tag-chip"));
+        assert!(chips[3].has_css_class("stack-chip"));
+        assert!(chips[3].has_css_class("stage-temp"));
+        assert!(descendants(chips[0].upcast_ref())
+            .iter()
+            .any(|w| w.is::<gtk::DrawingArea>()));
+        assert!(descendants(chips[0].upcast_ref())
+            .iter()
+            .filter_map(|w| w.downcast_ref::<gtk::Label>())
+            .any(|l| l.label() == "alpha.rs (+2)"));
+
+        chips[0].emit_clicked();
+        chips[1].emit_clicked();
+        chips[3].emit_clicked();
+        pump(Duration::from_millis(20));
+        assert!(!ctx.panel.is_open(), "stack click must not open balloon");
+        let msgs = drain(&seen);
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m, Msg::StagedClicked(id) if *id == id0)),
+            "{msgs:?}"
+        );
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m, Msg::StagedClicked(id) if *id == id1)),
+            "{msgs:?}"
+        );
+        assert!(
+            msgs.iter().any(|m| {
+                matches!(m, Msg::StagedClicked(id) if *id == temp_stack_id)
+            }),
+            "{msgs:?}"
+        );
+
+        let all_files = ctx.db.items("item_kind:file").unwrap();
+        assert!(all_files.len() >= 2);
+        let f0 = all_files[0].clone();
+        let f1 = all_files[1].clone();
+        let expected_or =
+            format!("item_id:{} | item_id:{}", f0.id.as_i64(), f1.id.as_i64());
+
+        items_ui.show(
+            false,
+            false,
+            &[f0.clone(), f1.clone()],
+            Some(false),
+            None,
+        );
+        pump(Duration::from_millis(30));
+
+        let card = descendants(items_ui.root.upcast_ref())
+            .into_iter()
+            .find(|w| w.has_css_class("focus-card"))
+            .expect("stack focus card must exist");
+        let stack_icon = named_widget(&card, "focus-stack-icon")
+            .downcast::<gtk::DrawingArea>()
+            .unwrap();
+        assert_eq!(stack_icon.content_width(), 48);
+        assert_eq!(stack_icon.content_height(), 48);
+        assert!(descendants(&card)
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::Label>().ok())
+            .any(|l| l.label() == "アイテムスタック (2 件)"));
+
+        let buttons = focus_card_buttons(&items_ui.root);
+        let labels: Vec<String> = buttons
+            .iter()
+            .filter_map(|b| b.label().map(|s| s.to_string()))
+            .collect();
+        assert!(labels.iter().any(|l| l == "↑ 検索"), "{labels:?}");
+        assert!(labels.iter().any(|l| l == "開く (Enter)"), "{labels:?}");
+        assert!(labels.iter().any(|l| l == "削除"), "{labels:?}");
+        assert!(labels.iter().any(|l| l == "仮置きへ固定"), "{labels:?}");
+        assert!(!labels.iter().any(|l| l == "& 追加"), "{labels:?}");
+
+        button_with_label(&buttons, &display_name(&f0)).emit_clicked();
+        button_with_label(&buttons, "↑ 検索").emit_clicked();
+        let msgs = drain(&seen);
+        assert!(
+            msgs.iter().any(|m| {
+                matches!(m, Msg::FocusItems(ids) if ids == &[f0.id])
+            }),
+            "{msgs:?}"
+        );
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m, Msg::SetQuery(q) if q == &expected_or)),
+            "{msgs:?}"
+        );
+
+        let mut bar = QueryBar::new(STAR_QUERY);
+        assert!(bar.submit(&expected_or).unwrap());
+        let found = ctx
+            .db
+            .search(&expected_or, SearchOptions::default())
+            .unwrap();
+        let mut found_ids: Vec<_> =
+            found.results.iter().map(|i| i.id).collect();
+        found_ids.sort_by_key(|id| id.as_i64());
+        let mut want_ids = vec![f0.id, f1.id];
+        want_ids.sort_by_key(|id| id.as_i64());
+        assert_eq!(found_ids, want_ids);
+
+        let proj = parse_tag("project:selector").unwrap();
+        let todo = parse_tag("status:todo").unwrap();
+        let t0 = virtual_tag_item(&proj);
+        let t1 = virtual_tag_item(&todo);
+        items_ui.show(false, false, &[t0, t1], Some(true), None);
+        pump(Duration::from_millis(30));
+
+        let card = descendants(items_ui.root.upcast_ref())
+            .into_iter()
+            .find(|w| w.has_css_class("focus-card"))
+            .expect("tag stack focus card must exist");
+        let stack_icon = named_widget(&card, "focus-stack-icon")
+            .downcast::<gtk::DrawingArea>()
+            .unwrap();
+        assert_eq!(stack_icon.content_width(), 48);
+        assert_eq!(stack_icon.content_height(), 48);
+        assert!(descendants(&card)
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::Label>().ok())
+            .any(|l| l.label() == "タグスタック (2 件)"));
+
+        let buttons = focus_card_buttons(&items_ui.root);
+        let pin_btn = named_widget(&items_ui.root, "focus-stage-pin")
+            .downcast::<gtk::Button>()
+            .unwrap();
+        assert_eq!(pin_btn.label().as_deref(), Some("仮置き解除"));
+        button_with_label(&buttons, "[TAG] project:selector").emit_clicked();
+        button_with_label(&buttons, "↑ 検索").emit_clicked();
+        button_with_label(&buttons, "& 追加").emit_clicked();
+        let msgs = drain(&seen);
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m, Msg::FocusTag(t) if *t == proj)),
+            "{msgs:?}"
+        );
+        assert!(msgs.iter().any(|m| {
+            matches!(
+                m,
+                Msg::SetQuery(q) if q == "project:selector | status:todo"
+            )
+        }));
+        assert!(msgs.iter().any(|m| {
+            matches!(
+                m,
+                Msg::AppendQuery(op, q)
+                    if op == "&" && q == "project:selector | status:todo"
+            )
+        }));
+    }
+
+    #[test]
+    fn right_pane_tag_click_replaces_or_appends_query_without_floating_pill() {
+        crate::on_gtk_thread(run_right_pane_tag_click);
+    }
+
+    fn run_right_pane_tag_click() {
+        let (ctx, overlay, seen) = setup();
+        let side = Side::new(&ctx);
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        let spacer = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        spacer.set_hexpand(true);
+        row.append(&spacer);
+        row.append(&side.inspector);
+        overlay.set_child(Some(&row));
+
+        let _win = crate::test_window(1020, 620, &overlay);
+
+        side.show_inspector(0, Vec::new(), 1);
+        pump(Duration::from_millis(25));
+
+        let has_pill = || {
+            descendants(overlay.upcast_ref())
+                .into_iter()
+                .any(|w| w.has_css_class("floating-action-pill"))
+        };
+        assert!(!has_pill(), "right pane must not create floating pill");
+
+        let tag_a = parse_tag("project:selector").unwrap();
+        let tag_b = parse_tag("status:todo").unwrap();
+        let chip_a = find_tag_chip(&side.inspector, "project:selector");
+        let chip_b = find_tag_chip(&side.inspector, "status:todo");
+
+        // Plain click selects tag A and replaces query with [tag A].
+        click_chip(&chip_a);
+        pump(Duration::from_millis(20));
+        assert!(side.has_tag_selection());
+        assert!(chip_a.has_css_class("tag-chip-selected"));
+        let msgs = drain(&seen);
+        assert!(
+            msgs.iter().any(|m| {
+                matches!(m, Msg::ReplaceQueryTags(t) if t == &[tag_a.clone()])
+            }),
+            "{msgs:?}"
+        );
+
+        // Re-clicking selected tag A deselects it and emits empty Replace.
+        click_chip(&chip_a);
+        pump(Duration::from_millis(20));
+        assert!(!side.has_tag_selection());
+        assert!(!chip_a.has_css_class("tag-chip-selected"));
+        let msgs = drain(&seen);
+        assert!(
+            msgs.iter().any(|m| {
+                matches!(m, Msg::ReplaceQueryTags(t) if t.is_empty())
+            }),
+            "{msgs:?}"
+        );
+
+        // Ctrl+click on unselected tag B appends tag B with &.
+        side.simulate_tag_click(&tag_b, true);
+        pump(Duration::from_millis(20));
+        assert!(!side.has_tag_selection());
+        let msgs = drain(&seen);
+        assert!(
+            msgs.iter().any(|m| {
+                matches!(m, Msg::AppendQueryTags(t) if t == &[tag_b.clone()])
+            }),
+            "{msgs:?}"
+        );
+
+        // Non-focus rubberband selection selects both and updates query to OR.
+        side.simulate_rubberband_select(&[tag_a.clone(), tag_b.clone()]);
+        pump(Duration::from_millis(20));
+        assert!(side.has_tag_selection());
+        assert!(chip_a.has_css_class("tag-chip-selected"));
+        assert!(chip_b.has_css_class("tag-chip-selected"));
+        assert!(!has_pill());
+        let msgs = drain(&seen);
+        assert!(
+            msgs.iter().any(|m| {
+                matches!(
+                    m,
+                    Msg::ReplaceQueryTags(t)
+                        if t == &[tag_a.clone(), tag_b.clone()]
+                )
+            }),
+            "{msgs:?}"
+        );
+
+        // Plain click on selected tag B deselects only B, leaving [tag A].
+        click_chip(&chip_b);
+        pump(Duration::from_millis(20));
+        assert!(side.has_tag_selection());
+        assert!(chip_a.has_css_class("tag-chip-selected"));
+        assert!(!chip_b.has_css_class("tag-chip-selected"));
+        let msgs = drain(&seen);
+        assert!(
+            msgs.iter().any(|m| {
+                matches!(m, Msg::ReplaceQueryTags(t) if t == &[tag_a.clone()])
+            }),
+            "{msgs:?}"
+        );
+    }
+
+    #[test]
+    fn focus_card_omits_tags_and_right_pane_click_selects_single_while_focused()
+    {
+        crate::on_gtk_thread(run_focus_omits_tags_and_single_select);
+    }
+
+    fn run_focus_omits_tags_and_single_select() {
+        let (ctx, overlay, seen) = setup();
+        let side = Side::new(&ctx);
+        let items_ui = Items::new(&ctx);
+        let root = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        root.append(&items_ui.root);
+        root.append(&side.inspector);
+        overlay.set_child(Some(&root));
+
+        let _win = crate::test_window(1100, 660, &overlay);
+
+        let main_rs = ctx.db.items("name:main.rs").unwrap()[0].clone();
+        side.show_inspector(0, Vec::new(), 1);
+        pump(Duration::from_millis(50));
+
+        items_ui.show(
+            false,
+            false,
+            std::slice::from_ref(&main_rs),
+            Some(false),
+            None,
+        );
+        pump(Duration::from_millis(30));
+        let focus = descendants(items_ui.root.upcast_ref())
+            .into_iter()
+            .find(|w| w.has_css_class("focus-card"))
+            .expect("focus card must exist");
+        let focus_tag_chips: Vec<_> = descendants(&focus)
+            .into_iter()
+            .filter(|w| {
+                w.has_css_class("tag-chip")
+                    || w.has_css_class("tag-chip-forbidden")
+            })
+            .collect();
+        assert!(focus_tag_chips.is_empty(), "focus card must omit tag chips");
+        let focus_labels = visible_label_texts(&focus);
+        assert!(focus_labels.iter().any(|t| t == &display_name(&main_rs)));
+        assert!(!focus_labels.iter().any(|t| {
+            t.starts_with("場所:")
+                || t.contains("サイズ:")
+                || t.contains("更新日:")
+                || t.contains("Rank:")
+        }));
+
+        let size_tag = TypedTag::new(SType::Size, 1500_i64);
+        let mtime_tag = TypedTag::new(SType::Mtime, 1_700_000_000_i64);
+        let mtime_display = format_tag_display(&mtime_tag);
+        assert!(!mtime_display.contains("1700000000"));
+        side.show_inspector(1, vec![(size_tag, 1), (mtime_tag, 1)], 1);
+        pump(Duration::from_millis(30));
+        let inspector_labels = visible_label_texts(side.inspector.upcast_ref());
+        assert!(inspector_labels.iter().any(|t| t == "size:1.50KB"));
+        assert!(!inspector_labels.iter().any(|t| t == "size:1500"));
+        assert!(inspector_labels.iter().any(|t| t == &mtime_display));
+        assert!(!inspector_labels.iter().any(|t| t.contains("1700000000")));
+        side.show_inspector(0, Vec::new(), 1);
+        pump(Duration::from_millis(30));
+
+        side.set_focused(true);
+        let tag_a = parse_tag("project:selector").unwrap();
+        let tag_b = parse_tag("status:todo").unwrap();
+        let chip_a = find_tag_chip(&side.inspector, "project:selector");
+        let chip_b = find_tag_chip(&side.inspector, "status:todo");
+        drain(&seen);
+
+        click_chip(&chip_a);
+        pump(Duration::from_millis(20));
+        assert!(side.has_tag_selection());
+        assert!(chip_a.has_css_class("tag-chip-selected"));
+        let msgs = drain(&seen);
+        assert!(
+            !msgs.iter().any(|m| matches!(m, Msg::ReplaceQueryTags(_))),
+            "{msgs:?}"
+        );
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                Msg::TagSelectionChanged(t) if t == &[tag_a.clone()]
+            )),
+            "{msgs:?}"
+        );
+
+        click_chip(&chip_b);
+        pump(Duration::from_millis(20));
+        assert!(!chip_a.has_css_class("tag-chip-selected"));
+        assert!(chip_b.has_css_class("tag-chip-selected"));
+        let msgs = drain(&seen);
+        assert!(
+            !msgs.iter().any(|m| matches!(m, Msg::ReplaceQueryTags(_))),
+            "{msgs:?}"
+        );
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                Msg::TagSelectionChanged(t) if t == &[tag_b.clone()]
+            )),
+            "{msgs:?}"
+        );
+
+        // In focus mode, Ctrl+click on already-selected tag B deselects it;
+        // Ctrl+click on unselected tag A still appends via &.
+        side.simulate_tag_click(&tag_b, true);
+        pump(Duration::from_millis(20));
+        assert!(!side.has_tag_selection());
+        let msgs = drain(&seen);
+        assert!(
+            msgs.iter().any(|m| {
+                matches!(m, Msg::TagSelectionChanged(t) if t.is_empty())
+            }),
+            "{msgs:?}"
+        );
+        assert!(
+            !msgs.iter().any(|m| matches!(m, Msg::AppendQueryTags(_))),
+            "{msgs:?}"
+        );
+
+        side.simulate_tag_click(&tag_a, true);
+        pump(Duration::from_millis(20));
+        assert!(!side.has_tag_selection());
+        let msgs = drain(&seen);
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                Msg::AppendQueryTags(t) if t == &[tag_a.clone()]
+            )),
+            "{msgs:?}"
+        );
+
+        side.show_types_tab();
+        pump(Duration::from_millis(30));
+        let type_chips: Vec<gtk::Label> =
+            descendants(side.inspector.upcast_ref())
+                .into_iter()
+                .filter(|w| w.is_visible() && w.has_css_class("tag-chip"))
+                .filter_map(|w| w.downcast::<gtk::Label>().ok())
+                .take(2)
+                .collect();
+        assert_eq!(type_chips.len(), 2);
+        let type_0 = TagType::from(
+            type_chips[0]
+                .label()
+                .split(" (")
+                .next()
+                .unwrap()
+                .to_string(),
+        );
+        let type_1 = TagType::from(
+            type_chips[1]
+                .label()
+                .split(" (")
+                .next()
+                .unwrap()
+                .to_string(),
+        );
+        drain(&seen);
+
+        click_chip(type_chips[0].upcast_ref());
+        pump(Duration::from_millis(20));
+        assert!(side.has_type_selection());
+        assert!(type_chips[0].has_css_class("tag-chip-selected"));
+        let msgs = drain(&seen);
+        assert!(
+            !msgs.iter().any(|m| matches!(m, Msg::SetQuery(_))),
+            "{msgs:?}"
+        );
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                Msg::TypeSelectionChanged(t) if t == &[type_0.clone()]
+            )),
+            "{msgs:?}"
+        );
+
+        click_chip(type_chips[1].upcast_ref());
+        pump(Duration::from_millis(20));
+        assert!(!type_chips[0].has_css_class("tag-chip-selected"));
+        assert!(type_chips[1].has_css_class("tag-chip-selected"));
+        let msgs = drain(&seen);
+        assert!(
+            !msgs.iter().any(|m| matches!(m, Msg::SetQuery(_))),
+            "{msgs:?}"
+        );
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                Msg::TypeSelectionChanged(t) if t == &[type_1.clone()]
+            )),
+            "{msgs:?}"
+        );
+
+        side.set_focused(false);
+        click_chip(type_chips[0].upcast_ref());
+        pump(Duration::from_millis(20));
+        assert!(side.has_type_selection());
+        assert!(type_chips[0].has_css_class("tag-chip-selected"));
+        let msgs = drain(&seen);
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                Msg::ReplaceQueryTypes(t) if t == &[type_0.clone()]
+            )),
+            "{msgs:?}"
+        );
+
+        let tag_tab = switcher_tab_button(&side.inspector, "Tag");
+        tag_tab
+            .downcast::<gtk::ToggleButton>()
+            .unwrap()
+            .emit_clicked();
+        side.show_inspector(0, Vec::new(), 1);
+        pump(Duration::from_millis(30));
+        let chip_a2 = find_tag_chip(&side.inspector, "project:selector");
+        drain(&seen);
+        click_chip(&chip_a2);
+        pump(Duration::from_millis(20));
+        let msgs = drain(&seen);
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                Msg::ReplaceQueryTags(t) if t == &[tag_a.clone()]
+            )),
+            "{msgs:?}"
+        );
+    }
+
+    #[test]
+    fn bottom_pane_hides_overflow_without_shrinking_and_fades_older_temp() {
+        crate::on_gtk_thread(run_bottom_pane_overflow_and_fade);
+    }
+
+    fn run_bottom_pane_overflow_and_fade() {
+        let (ctx, overlay, _seen) = setup();
+        let side = Side::new(&ctx);
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        root.append(&side.stage);
+        overlay.set_child(Some(&root));
+        let _win = crate::test_window(420, 500, &overlay);
+
+        let mut shelf = StageShelf::default();
+        shelf.set_keep_zero_rank(true);
+        shelf.push_explicit(Staged::single_type(TagType::from("extension")));
+        for group in [
+            vec![parse_tag("album:holiday").unwrap()],
+            vec![parse_tag("status:todo").unwrap()],
+            vec![parse_tag("project:selector").unwrap()],
+            vec![parse_tag("status:done").unwrap()],
+            vec![
+                parse_tag("album:holiday").unwrap(),
+                parse_tag("status:todo").unwrap(),
+            ],
+            vec![
+                parse_tag("project:selector").unwrap(),
+                parse_tag("status:done").unwrap(),
+            ],
+        ] {
+            shelf.sync_selected_tags(group);
+        }
+        side.show_stage(&shelf, false);
+        pump(Duration::from_millis(30));
+
+        let chips = stage_chip_buttons(&side.stage);
+        assert_eq!(chips.len(), 5);
+        let pin_icon = named_widget(&chips[0], "stage-pin-icon")
+            .downcast::<gtk::Image>()
+            .unwrap();
+        assert_eq!(pin_icon.icon_name().as_deref(), Some("view-pin-symbolic"));
+        for chip in &chips {
+            let labels: Vec<gtk::Label> = descendants(chip.upcast_ref())
+                .into_iter()
+                .filter_map(|w| w.downcast::<gtk::Label>().ok())
+                .collect();
+            assert!(
+                labels
+                    .iter()
+                    .all(|l| l.ellipsize() == gtk::pango::EllipsizeMode::None),
+                "collapsed stage chips must not ellipsize"
+            );
+        }
+
+        let vis: Vec<bool> = chips.iter().map(|c| c.is_visible()).collect();
+        assert!(vis[0], "explicit chip should stay visible: {vis:?}");
+        assert!(!vis[4], "overflowing chip must be hidden: {vis:?}");
+        let hidden_at = vis.iter().position(|v| !v).unwrap();
+        assert!(vis[hidden_at..].iter().all(|v| !v), "{vis:?}");
+
+        let collapsed_ranks = [
+            "stage-temp-rank-10",
+            "stage-temp-rank-9",
+            "stage-temp-rank-8",
+            "stage-temp-rank-7",
+        ];
+        for (idx, class_name) in collapsed_ranks.iter().enumerate() {
+            let chip = &chips[idx + 1];
+            assert!(chip.has_css_class("stage-temp"));
+            assert!(
+                chip.has_css_class(class_name),
+                "temp idx {idx} missing {class_name}"
+            );
+        }
+
+        named_widget(&side.stage, "stage-toggle")
+            .downcast::<gtk::Button>()
+            .unwrap()
+            .emit_clicked();
+        pump(Duration::from_millis(40));
+        let expanded = named_widget(&side.stage, "stage-expanded");
+        let exp_chips: Vec<gtk::Button> = descendants(&expanded)
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::Button>().ok())
+            .collect();
+        assert_eq!(exp_chips.len(), 7);
+        assert!(exp_chips.iter().all(|c| c.is_visible()));
+        let expanded_ranks = [
+            "stage-temp-rank-10",
+            "stage-temp-rank-9",
+            "stage-temp-rank-8",
+            "stage-temp-rank-7",
+            "stage-temp-rank-7",
+            "stage-temp-rank-7",
+        ];
+        for (idx, class_name) in expanded_ranks.iter().enumerate() {
+            let chip = &exp_chips[idx + 1];
+            assert!(chip.has_css_class("stage-temp"));
+            assert!(
+                chip.has_css_class(class_name),
+                "expanded temp idx {idx} missing {class_name}"
+            );
+        }
+    }
+
+    #[test]
+    fn bottom_pane_temp_entries_and_vertical_expand_with_search_filter() {
+        crate::on_gtk_thread(run_bottom_pane_temp_and_expand);
+    }
+
+    fn run_bottom_pane_temp_and_expand() {
+        let (ctx, overlay, _seen) = setup();
+        let side = Side::new(&ctx);
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        root.append(&side.stage);
+        overlay.set_child(Some(&root));
+        let _win = crate::test_window(900, 600, &overlay);
+
+        let mut shelf = StageShelf::default();
+        shelf.push_explicit(Staged::single_tag(
+            parse_tag("album:holiday").unwrap(),
+        ));
+        shelf.sync_selected_items(vec![
+            (ItemId::Stored(1), "alpha.rs".into()),
+            (ItemId::Stored(2), "beta.rs".into()),
+            (ItemId::Stored(3), "gamma.rs".into()),
+        ]);
+        shelf.sync_selected_tags(vec![
+            parse_tag("project:selector").unwrap(),
+            parse_tag("status:todo").unwrap(),
+        ]);
+        side.show_stage(&shelf, false);
+        pump(Duration::from_millis(30));
+
+        let chips = stage_chip_buttons(&side.stage);
+        assert_eq!(chips.len(), 3);
+        assert!(!chips[0].has_css_class("stage-temp"));
+        assert!(chips[1].has_css_class("stage-temp"));
+        assert!(chips[2].has_css_class("stage-temp"));
+
+        let toggle = named_widget(&side.stage, "stage-toggle")
+            .downcast::<gtk::Button>()
+            .unwrap();
+        let search = named_widget(&side.stage, "stage-search")
+            .downcast::<gtk::Entry>()
+            .unwrap();
+        let expanded = named_widget(&side.stage, "stage-expanded");
+        let is_vis = |w: &gtk::Entry| gtk::prelude::WidgetExt::is_visible(w);
+        assert!(!side.is_stage_expanded());
+        assert!(!is_vis(&search));
+        assert!(!expanded.is_visible());
+
+        toggle.emit_clicked();
+        pump(Duration::from_millis(30));
+        assert!(side.is_stage_expanded());
+        assert_eq!(toggle.icon_name().as_deref(), Some("go-down-symbolic"));
+        assert!(is_vis(&search));
+        assert!(expanded.is_visible());
+
+        let expanded_chips = || -> Vec<gtk::Button> {
+            descendants(&expanded)
+                .into_iter()
+                .filter_map(|w| w.downcast::<gtk::Button>().ok())
+                .collect()
+        };
+        assert_eq!(expanded_chips().len(), 3);
+
+        search.set_text("beta");
+        pump(Duration::from_millis(30));
+        let filtered = expanded_chips();
+        assert_eq!(filtered.len(), 1);
+        assert!(filtered[0].has_css_class("stage-temp"));
+
+        search.set_text("");
+        pump(Duration::from_millis(30));
+        assert_eq!(expanded_chips().len(), 3);
+
+        toggle.emit_clicked();
+        pump(Duration::from_millis(30));
+        assert!(!side.is_stage_expanded());
+        assert_eq!(toggle.icon_name().as_deref(), Some("go-up-symbolic"));
+        assert!(!is_vis(&search));
+        assert!(!expanded.is_visible());
+    }
+
+    #[test]
+    fn bottom_pane_uses_box_layout_and_shows_resize_handle_only_when_expanded()
+    {
+        crate::on_gtk_thread(run_bottom_pane_resize_handle_visibility);
+    }
+
+    fn run_bottom_pane_resize_handle_visibility() {
+        let (ctx, overlay, _seen) = setup();
+        let side = Side::new(&ctx);
+        let center = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let filler = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        filler.set_vexpand(true);
+        center.append(&filler);
+        center.append(&side.stage);
+        side.bind_stage_container(&center);
+        overlay.set_child(Some(&center));
+        let _win = crate::test_window(900, 600, &overlay);
+        pump(Duration::from_millis(20));
+
+        let sep = named_widget(&side.stage, "stage-collapsed-separator");
+        let handle = named_widget(&side.stage, "stage-resize-handle");
+        let expanded = named_widget(&side.stage, "stage-expanded");
+        let toggle = named_widget(&side.stage, "stage-toggle")
+            .downcast::<gtk::Button>()
+            .unwrap();
+
+        assert!(sep.is_visible());
+        assert!(!handle.is_visible());
+        assert!(!expanded.is_visible());
+
+        toggle.emit_clicked();
+        pump(Duration::from_millis(30));
+        assert!(side.is_stage_expanded());
+        assert!(!sep.is_visible());
+        assert!(handle.is_visible());
+        assert!(!handle.compute_expand(gtk::Orientation::Vertical));
+        assert!(!side.stage.compute_expand(gtk::Orientation::Vertical));
+        assert_eq!(handle.margin_top(), 3);
+        assert_eq!(handle.margin_bottom(), 3);
+        assert_eq!(handle.height_request(), 6);
+        let deadline = std::time::Instant::now() + Duration::from_millis(1000);
+        while handle.height() == 0 && std::time::Instant::now() < deadline {
+            pump(Duration::from_millis(20));
+        }
+        assert_eq!(handle.height(), 6);
+        assert!(expanded.is_visible());
+        assert!(expanded.height_request() >= 100);
+
+        toggle.emit_clicked();
+        pump(Duration::from_millis(30));
+        assert!(!side.is_stage_expanded());
+        assert!(sep.is_visible());
+        assert!(!handle.is_visible());
+        assert!(!expanded.is_visible());
+        assert_eq!(expanded.height_request(), -1);
+    }
+
+    fn item_card_widget(root: &gtk::Box, item: &Item) -> gtk::Widget {
+        let target = item.id.to_string();
+        descendants(root.upcast_ref())
+            .into_iter()
+            .find(|w| w.has_css_class("item-card") && w.widget_name() == target)
+            .unwrap_or_else(|| panic!("item card for {target} must exist"))
+    }
+
+    fn focus_card_buttons(root: &gtk::Box) -> Vec<gtk::Button> {
+        let card = descendants(root.upcast_ref())
+            .into_iter()
+            .find(|w| w.has_css_class("focus-card"))
+            .expect("focus card must exist");
+        descendants(&card)
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::Button>().ok())
+            .collect()
+    }
+
+    fn button_with_label<'a>(
+        buttons: &'a [gtk::Button],
+        label: &str,
+    ) -> &'a gtk::Button {
+        buttons
+            .iter()
+            .find(|b| b.label().as_deref() == Some(label))
+            .unwrap_or_else(|| panic!("button '{label}' must exist"))
+    }
+
+    #[test]
+    fn focus_card_shows_per_kind_actions_and_stage_pin_toggle() {
+        crate::on_gtk_thread(run_focus_card_actions);
+    }
+
+    fn run_focus_card_actions() {
+        let (ctx, overlay, seen) = setup_mutable();
+        let items_ui = Items::new(&ctx);
+        overlay.set_child(Some(&items_ui.root));
+        let _win = crate::test_window(900, 600, &overlay);
+
+        let tag = parse_tag("project:beta").unwrap();
+        assert!(ctx.db.create_tag(&tag).unwrap());
+        let tag_item = ctx.db.find_tag_item(&tag).unwrap();
+        let slice = std::slice::from_ref(&tag_item);
+
+        items_ui.show(false, false, slice, Some(false), None);
+        pump(Duration::from_millis(30));
+
+        let buttons = focus_card_buttons(&items_ui.root);
+        let labels: Vec<String> = buttons
+            .iter()
+            .filter_map(|b| b.label().map(|s| s.to_string()))
+            .collect();
+        assert!(labels.iter().any(|l| l == "↑ 検索"), "{labels:?}");
+        assert!(labels.iter().any(|l| l == "& 追加"), "{labels:?}");
+        assert!(labels.iter().any(|l| l == "削除"), "{labels:?}");
+        assert!(labels.iter().any(|l| l == "仮置きへ固定"), "{labels:?}");
+        assert!(labels.iter().any(|l| l == "閉じる (Esc)"), "{labels:?}");
+        assert!(!labels.iter().any(|l| l == "開く (Enter)"), "{labels:?}");
+
+        button_with_label(&buttons, "↑ 検索").emit_clicked();
+        button_with_label(&buttons, "& 追加").emit_clicked();
+        named_widget(&items_ui.root, "focus-stage-pin")
+            .downcast::<gtk::Button>()
+            .unwrap()
+            .emit_clicked();
+        let msgs = drain(&seen);
+        assert!(msgs
+            .iter()
+            .any(|m| { matches!(m, Msg::SetQuery(q) if q == "project:beta") }));
+        assert!(msgs.iter().any(|m| matches!(
+            m,
+            Msg::AppendQuery(op, q) if op == "&" && q == "project:beta"
+        )));
+        assert!(msgs.iter().any(|m| matches!(m, Msg::ToggleFocusedStagePin)));
+
+        // Re-render the SAME item with stage_pin toggled to true.
+        items_ui.show(false, false, slice, Some(true), None);
+        pump(Duration::from_millis(20));
+        let pin_btn = named_widget(&items_ui.root, "focus-stage-pin")
+            .downcast::<gtk::Button>()
+            .unwrap();
+        assert_eq!(pin_btn.label().as_deref(), Some("仮置き解除"));
+
+        // Volatile type item gets ↑/& and no delete button.
+        let type_item = virtual_type_item(&TagType::from("project"));
+        items_ui.show(
+            false,
+            false,
+            std::slice::from_ref(&type_item),
+            Some(false),
+            None,
+        );
+        pump(Duration::from_millis(20));
+        let buttons = focus_card_buttons(&items_ui.root);
+        let labels: Vec<String> = buttons
+            .iter()
+            .filter_map(|b| b.label().map(|s| s.to_string()))
+            .collect();
+        assert!(!labels.iter().any(|l| l == "削除"), "{labels:?}");
+        button_with_label(&buttons, "↑ 検索").emit_clicked();
+        button_with_label(&buttons, "& 追加").emit_clicked();
+        let msgs = drain(&seen);
+        assert!(msgs
+            .iter()
+            .any(|m| { matches!(m, Msg::SetQuery(q) if q == "project:*") }));
+        assert!(msgs.iter().any(|m| matches!(
+            m,
+            Msg::AppendQuery(op, q) if op == "&" && q == "project:*"
+        )));
+
+        // Regular file keeps Open (Enter) and omits ↑/&.
+        let files = ctx.db.items("name:main.rs").unwrap();
+        let main_rs = files[0].clone();
+        items_ui.show(
+            false,
+            false,
+            std::slice::from_ref(&main_rs),
+            Some(false),
+            None,
+        );
+        pump(Duration::from_millis(20));
+        let buttons = focus_card_buttons(&items_ui.root);
+        let labels: Vec<String> = buttons
+            .iter()
+            .filter_map(|b| b.label().map(|s| s.to_string()))
+            .collect();
+        assert!(labels.iter().any(|l| l == "開く (Enter)"), "{labels:?}");
+        assert!(!labels.iter().any(|l| l == "↑ 検索"), "{labels:?}");
+        assert!(!labels.iter().any(|l| l == "& 追加"), "{labels:?}");
+    }
+
+    fn panel_button_labels(overlay: &gtk::Overlay) -> Vec<String> {
+        let panel = floating_panel(overlay);
+        descendants(panel.upcast_ref())
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::Button>().ok())
+            .filter_map(|b| b.label().map(|s| s.to_string()))
+            .collect()
+    }
+
+    fn click_panel_button(overlay: &gtk::Overlay, label: &str) {
+        let panel = floating_panel(overlay);
+        let btn = descendants(panel.upcast_ref())
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::Button>().ok())
+            .find(|b| b.label().as_deref() == Some(label))
+            .unwrap_or_else(|| panic!("panel button '{label}' must exist"));
+        btn.emit_clicked();
+    }
+
+    #[test]
+    fn mouse_down_temp_stage_and_right_click_menus_on_tags_and_types() {
+        crate::on_gtk_thread(run_mouse_down_stage_and_menus);
+    }
+
+    fn run_mouse_down_stage_and_menus() {
+        let (ctx, overlay, seen) = setup_mutable();
+        let side = Side::new(&ctx);
+        let items_ui = Items::new(&ctx);
+        let root = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        root.append(&items_ui.root);
+        root.append(&side.inspector);
+        overlay.set_child(Some(&root));
+        let _win = crate::test_window(1100, 700, &overlay);
+
+        let proj_tag = parse_tag("project:selector").unwrap();
+        let todo_tag = parse_tag("status:todo").unwrap();
+        let kind_tag = parse_tag("item_kind:file").unwrap();
+        let main_rs = ctx.db.items("name:main.rs").unwrap()[0].clone();
+        ctx.db.create_tag(&todo_tag).unwrap();
+        let tag_item = ctx.db.find_tag_item(&todo_tag).unwrap();
+        items_ui.set_items(&[main_rs.clone(), tag_item.clone()], false);
+        side.show_inspector(0, Vec::new(), 1);
+        pump(Duration::from_millis(40));
+
+        // 1. Right pane: All Tags tab mouse-down & right-click menu.
+        let lib_chip = find_tag_chip(&side.inspector, "status:todo");
+        press_chip(&lib_chip);
+        let msgs = drain(&seen);
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                Msg::StageTempTags(tags) if tags == &[todo_tag.clone()]
+            )),
+            "{msgs:?}"
+        );
+        right_click_widget(&lib_chip);
+        pump(Duration::from_millis(20));
+        let labels = panel_button_labels(&overlay);
+        assert_eq!(
+            labels,
+            vec![
+                "クエリ入れ替え (↑)",
+                "クエリへ & 追加",
+                "下ペインへ仮置き",
+                "詳細を表示",
+                "アイテムとして表示",
+                "コピー",
+            ]
+        );
+        click_panel_button(&overlay, "コピー");
+        let msgs = drain(&seen);
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m, Msg::CopyText(t) if t == "status:todo")),
+            "{msgs:?}"
+        );
+        right_click_widget(&lib_chip);
+        pump(Duration::from_millis(20));
+        click_panel_button(&overlay, "詳細を表示");
+        let msgs = drain(&seen);
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m, Msg::FocusTag(t) if *t == todo_tag)),
+            "{msgs:?}"
+        );
+
+        // 2. Right pane: Selected tab removable vs non-editable tag menu.
+        side.show_inspector(
+            1,
+            vec![(todo_tag.clone(), 1), (kind_tag.clone(), 1)],
+            1,
+        );
+        pump(Duration::from_millis(20));
+        let attached_todo = find_tag_chip(&side.inspector, "status:todo");
+        press_chip(&attached_todo);
+        let msgs = drain(&seen);
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                Msg::StageTempTags(tags) if tags == &[todo_tag.clone()]
+            )),
+            "{msgs:?}"
+        );
+        right_click_widget(&attached_todo);
+        pump(Duration::from_millis(20));
+        let labels = panel_button_labels(&overlay);
+        assert_eq!(
+            labels,
+            vec![
+                "クエリ入れ替え (↑)",
+                "クエリへ & 追加",
+                "下ペインへ仮置き",
+                "詳細を表示",
+                "アイテムとして表示",
+                "コピー",
+                "タグを外す",
+            ]
+        );
+        click_panel_button(&overlay, "タグを外す");
+        let msgs = drain(&seen);
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                Msg::Dropped(
+                    Payload::Tag(t, Origin::Inspector),
+                    Zone::Trash,
+                ) if *t == todo_tag
+            )),
+            "{msgs:?}"
+        );
+
+        let attached_kind = descendants(side.inspector.upcast_ref())
+            .into_iter()
+            .find(|w| {
+                w.has_css_class("tag-chip-forbidden")
+                    && has_chip_text(w, "item_kind:file")
+            })
+            .expect("forbidden attached chip must exist");
+        right_click_widget(&attached_kind);
+        pump(Duration::from_millis(20));
+        let labels = panel_button_labels(&overlay);
+        assert!(!labels.iter().any(|l| l == "タグを外す"), "{labels:?}");
+        ctx.panel.close();
+
+        // 3. Right pane: Type tab click replaces query + mouse-down + menu.
+        let target_type = ctx
+            .db
+            .type_page("", TagCursor::default())
+            .entries
+            .into_iter()
+            .next()
+            .expect("page 1 must contain at least one type");
+        let type_prefix = format!("{target_type} (");
+        side.show_types_tab();
+        pump(Duration::from_millis(30));
+        let kind_chip = descendants(side.inspector.upcast_ref())
+            .into_iter()
+            .find(|w| {
+                w.has_css_class("tag-chip")
+                    && w.downcast_ref::<gtk::Label>()
+                        .is_some_and(|l| l.label().starts_with(&type_prefix))
+            })
+            .expect("first page type chip must exist");
+        press_chip(&kind_chip);
+        let msgs = drain(&seen);
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                Msg::StageTempTypes(types) if types == &[target_type.clone()]
+            )),
+            "{msgs:?}"
+        );
+        click_chip(&kind_chip);
+        let msgs = drain(&seen);
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                Msg::ReplaceQueryTypes(types) if types == &[target_type.clone()]
+            )),
+            "{msgs:?}"
+        );
+        right_click_widget(&kind_chip);
+        pump(Duration::from_millis(20));
+        assert_eq!(
+            panel_button_labels(&overlay),
+            vec![
+                "クエリ入れ替え (↑)",
+                "クエリへ & 追加",
+                "下ペインへ仮置き",
+                "詳細を表示",
+                "アイテムとして表示",
+            ]
+        );
+        click_panel_button(&overlay, "詳細を表示");
+        let msgs = drain(&seen);
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                Msg::FocusType(t) if *t == target_type
+            )),
+            "{msgs:?}"
+        );
+
+        // 4. Center pane item handle press + tag chip + cell + focus chips.
+        let card = item_card_widget(&items_ui.root, &main_rs);
+        let stack = descendants(items_ui.root.upcast_ref())
+            .into_iter()
+            .find(|w| w.is::<gtk::Stack>())
+            .expect("items stack must exist");
+        let bounds = card.compute_bounds(&stack).expect("card bounds");
+        let press_x = f64::from(bounds.x() + bounds.width() / 2.0);
+        let press_y = f64::from(bounds.y() + 6.0);
+        let stack_click = find_click_for_button(&stack, gdk::BUTTON_PRIMARY);
+        stack_click.emit_by_name::<()>("pressed", &[&1i32, &press_x, &press_y]);
+        let msgs = drain(&seen);
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                Msg::StageTempItems(ids) if ids == &[main_rs.id]
+            )),
+            "{msgs:?}"
+        );
+
+        let card_tag = descendants(&card)
+            .into_iter()
+            .find(|w| {
+                w.has_css_class("tag-chip")
+                    && (has_chip_text(w, "project:selector")
+                        || has_chip_text(w, "status:todo"))
+            })
+            .expect("card tag chip must exist");
+        let expected_tag = if has_chip_text(&card_tag, "project:selector") {
+            proj_tag.clone()
+        } else {
+            todo_tag.clone()
+        };
+        press_chip(&card_tag);
+        let msgs = drain(&seen);
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                Msg::StageTempTags(tags) if tags == &[expected_tag.clone()]
+            )),
+            "{msgs:?}"
+        );
+        right_click_widget(&card_tag);
+        pump(Duration::from_millis(20));
+        assert_eq!(
+            panel_button_labels(&overlay),
+            vec![
+                "クエリ入れ替え (↑)",
+                "クエリへ & 追加",
+                "下ペインへ仮置き",
+                "詳細を表示",
+                "アイテムとして表示",
+                "コピー",
+            ]
+        );
+        ctx.panel.close();
+
+        // Single ItemKind::Tag result cell opens tag_menu on right-click.
+        let tag_card = item_card_widget(&items_ui.root, &tag_item);
+        let tag_cell = tag_card.parent().expect("grid item wrapper cell");
+        right_click_widget(&tag_cell);
+        pump(Duration::from_millis(20));
+        assert_eq!(
+            panel_button_labels(&overlay),
+            vec![
+                "クエリ入れ替え (↑)",
+                "クエリへ & 追加",
+                "下ペインへ仮置き",
+                "詳細を表示",
+                "アイテムとして表示",
+                "コピー",
+            ]
+        );
+        ctx.panel.close();
+
+        // Focus card omits tag chips and shows metadata/actions only.
+        items_ui.show(
+            false,
+            false,
+            std::slice::from_ref(&main_rs),
+            Some(false),
+            None,
+        );
+        pump(Duration::from_millis(20));
+        let focus = descendants(items_ui.root.upcast_ref())
+            .into_iter()
+            .find(|w| w.has_css_class("focus-card"))
+            .unwrap();
+        let focus_tags: Vec<_> = descendants(&focus)
+            .into_iter()
+            .filter(|w| {
+                w.has_css_class("tag-chip")
+                    || w.has_css_class("tag-chip-forbidden")
+            })
+            .collect();
+        assert!(
+            focus_tags.is_empty(),
+            "focus card must not render tag chips"
+        );
+        let focus_labels = visible_label_texts(&focus);
+        assert!(focus_labels.iter().any(|t| t == &display_name(&main_rs)));
+        assert!(!focus_labels.iter().any(|t| {
+            t.starts_with("場所:")
+                || t.contains("サイズ:")
+                || t.contains("更新日:")
+                || t.contains("Rank:")
+        }));
+    }
+
+    #[test]
+    fn query_history_undo_redo_steps_through_left_pane_entries() {
+        let mut bar = QueryBar::new(STAR_QUERY);
+        assert!(bar.submit("status:todo").unwrap());
+        assert!(bar.submit("project:selector").unwrap());
+        assert_eq!(bar.committed, "project:selector");
+        assert_eq!(bar.selected_age(), 0);
+
+        assert!(bar.undo_history().unwrap());
+        assert_eq!(bar.committed, "status:todo");
+        assert_eq!(bar.selected_age(), 1);
+
+        assert!(bar.undo_history().unwrap());
+        assert_eq!(bar.committed, "*:*");
+        assert_eq!(bar.selected_age(), 2);
+
+        assert!(!bar.undo_history().unwrap());
+        assert_eq!(bar.selected_age(), 2);
+
+        assert!(bar.redo_history().unwrap());
+        assert_eq!(bar.committed, "status:todo");
+        assert_eq!(bar.selected_age(), 1);
+
+        assert!(bar.redo_history().unwrap());
+        assert_eq!(bar.committed, "project:selector");
+        assert_eq!(bar.selected_age(), 0);
+
+        assert!(!bar.redo_history().unwrap());
+
+        let ctrl = gdk::ModifierType::CONTROL_MASK;
+        let ctrl_shift = ctrl | gdk::ModifierType::SHIFT_MASK;
+        assert!(matches!(
+            key_action(gdk::Key::z, ctrl, false, false),
+            Some(KeyAction::Emit(Msg::UndoQuery))
+        ));
+        assert!(matches!(
+            key_action(gdk::Key::y, ctrl, false, false),
+            Some(KeyAction::Emit(Msg::RedoQuery))
+        ));
+        assert!(matches!(
+            key_action(gdk::Key::Z, ctrl_shift, false, false),
+            Some(KeyAction::Emit(Msg::RedoQuery))
+        ));
+        assert!(key_action(gdk::Key::z, ctrl, true, false).is_none());
+        assert!(key_action(gdk::Key::z, ctrl, false, true).is_none());
+
+        let mut shelf = StageShelf::default();
+        let pin_id = shelf
+            .push_explicit(Staged::single_item(
+                ItemId::Stored(1),
+                "pinned.rs".into(),
+            ))
+            .unwrap();
+        shelf.record_temp(Staged::single_type(TagType::from("project")));
+        assert_eq!(shelf.explicit().len(), 1);
+        assert_eq!(shelf.explicit()[0].id, pin_id);
+        assert_eq!(
+            shelf.temp()[0].staged,
+            Staged::single_type(TagType::from("project"))
+        );
+    }
+
+    #[test]
+    fn stage_rank_sorting_threshold_glow_pin_menu_and_zero_rank_pref() {
+        crate::on_gtk_thread(run_stage_rank_and_menu);
+    }
+
+    fn run_stage_rank_and_menu() {
+        let dir = TempHome::new("stage-keep-zero-rank");
+        let mut prefs = UiPrefsStore::load(dir.to_path_buf()).unwrap();
+        assert!(!prefs.data.keep_zero_rank_stage);
+        prefs.set_keep_zero_rank_stage(true).unwrap();
+        let reloaded = UiPrefsStore::load(dir.to_path_buf()).unwrap();
+        assert!(reloaded.data.keep_zero_rank_stage);
+
+        let (ctx, overlay, seen) = setup();
+        let side = Side::new(&ctx);
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        root.append(&side.stage);
+        overlay.set_child(Some(&root));
+        let _win = crate::test_window(900, 500, &overlay);
+
+        // Rank 0 auto-prunes by default when 11 distinct temp items arrive.
+        let mut shelf = StageShelf::default();
+        for n in 101..=111 {
+            shelf.record_temp(Staged::single_item(
+                ItemId::Stored(n),
+                format!("f{n}.rs"),
+            ));
+        }
+        assert_eq!(shelf.temp().len(), 10);
+        assert!(shelf.temp().iter().all(|e| e.staged.text() != "f101.rs"));
+
+        // Consecutive record_temp on the same latest item adds +10 (max 15).
+        let latest = Staged::single_item(ItemId::Stored(111), "f111.rs".into());
+        shelf.record_temp(latest);
+        assert_eq!(shelf.temp()[0].staged.text(), "f111.rs");
+        assert_eq!(shelf.temp()[0].rank, 15);
+        assert_eq!(shelf.temp().len(), 9);
+
+        // Retain rank 0 when enabled; next addition decays f103.rs to rank 0.
+        shelf.set_keep_zero_rank(true);
+        shelf.record_temp(Staged::single_item(
+            ItemId::Stored(112),
+            "f112.rs".into(),
+        ));
+        assert_eq!(shelf.temp().len(), 10);
+        let tail_id = shelf.temp().last().unwrap().id;
+        assert_eq!(shelf.temp().last().unwrap().rank, 0);
+        // Pin an entry and push one more; tail_id remains retained at rank 0.
+        let extra =
+            shelf.push_explicit(Staged::single_type(TagType::from("album")));
+        let pin_id = extra.unwrap();
+        shelf.record_temp(Staged::single_type(TagType::from("name")));
+        assert!(shelf.temp().iter().any(|e| e.id == tail_id && e.rank == 0));
+
+        // Low-rank (< 10) click jumps rank to 13 without opening and glows.
+        assert_eq!(
+            shelf.click_stage(tail_id),
+            StageClickOutcome::BoostedOnly { new_rank: 13 }
+        );
+        // Second click (>= 10) opens and lifts rank to 15.
+        assert_eq!(
+            shelf.click_stage(tail_id),
+            StageClickOutcome::BoostedAndOpen { new_rank: 15 }
+        );
+        assert_eq!(shelf.temp()[0].id, tail_id);
+
+        side.show_stage(&shelf, false);
+        let chips = stage_chip_buttons(&side.stage);
+        assert!(chips[1].has_css_class("stage-rank-boost"));
+        let deadline = Instant::now() + Duration::from_millis(1000);
+        while chips[1].has_css_class("stage-rank-boost")
+            && Instant::now() < deadline
+        {
+            pump(Duration::from_millis(20));
+        }
+        assert!(!chips[1].has_css_class("stage-rank-boost"));
+
+        // Right-click pinned chip -> "固定解除" -> Msg::ToggleStagePin(pin_id).
+        right_click_widget(chips[0].upcast_ref());
+        pump(Duration::from_millis(20));
+        assert_eq!(
+            panel_button_labels(&overlay),
+            vec!["固定解除", "アイテムとして表示"]
+        );
+        click_panel_button(&overlay, "固定解除");
+        let msgs = drain(&seen);
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m, Msg::ToggleStagePin(id) if *id == pin_id)),
+            "{msgs:?}"
+        );
+
+        // Demoting moves pinned entry to temp[0] with rank 15.
+        assert!(shelf.demote_by_id(pin_id));
+        assert_eq!(shelf.temp()[0].id, pin_id);
+        assert_eq!(shelf.temp()[0].rank, 15);
+
+        side.show_stage(&shelf, false);
+        pump(Duration::from_millis(20));
+        let chips = stage_chip_buttons(&side.stage);
+        assert!(chips[0].has_css_class("stage-temp-rank-15"));
+        right_click_widget(chips[0].upcast_ref());
+        pump(Duration::from_millis(20));
+        assert_eq!(
+            panel_button_labels(&overlay),
+            vec!["固定する", "削除", "アイテムとして表示"]
+        );
+        ctx.panel.close();
+    }
+
+    #[test]
+    fn stored_type_and_tag_focus_cache_resolves_and_opens_focus_card() {
+        crate::on_gtk_thread(run_stored_type_and_tag_focus);
+    }
+
+    fn run_stored_type_and_tag_focus() {
+        let (ctx, overlay, _seen) = setup_mutable();
+        let items_ui = Items::new(&ctx);
+        overlay.set_child(Some(&items_ui.root));
+        let _win = crate::test_window(900, 600, &overlay);
+
+        let mood = TagType::from("mood");
+        assert!(ctx.db.create_type(&mood).unwrap());
+        let type_item = ctx.db.find_type_item(&mood).unwrap();
+        let beta = parse_tag("project:beta").unwrap();
+        assert!(ctx.db.create_tag(&beta).unwrap());
+        let tag_item = ctx.db.find_tag_item(&beta).unwrap();
+
+        let file_items = ctx.db.items("item_kind:file").unwrap();
+        assert!(!file_items.is_empty());
+
+        // Stored Type item resolves from focus cache and opens focus card.
+        let focus_ids = vec![type_item.id];
+        let resolved_type = resolve_focused_items(
+            &ctx.db,
+            &file_items,
+            &focus_ids,
+            std::slice::from_ref(&type_item),
+        );
+        assert_eq!(resolved_type, vec![type_item]);
+        items_ui.show(false, false, &resolved_type, Some(false), None);
+        pump(Duration::from_millis(20));
+        let labels: Vec<String> = focus_card_buttons(&items_ui.root)
+            .iter()
+            .filter_map(|b| b.label().map(|s| s.to_string()))
+            .collect();
+        assert!(labels.iter().any(|l| l == "↑ 検索"), "{labels:?}");
+        assert!(labels.iter().any(|l| l == "& 追加"), "{labels:?}");
+
+        // Stored Tag item resolves from focus cache and opens focus card.
+        let focus_tag_ids = vec![tag_item.id];
+        let resolved_tag = resolve_focused_items(
+            &ctx.db,
+            &file_items,
+            &focus_tag_ids,
+            std::slice::from_ref(&tag_item),
+        );
+        assert_eq!(resolved_tag, vec![tag_item]);
+        items_ui.show(false, false, &resolved_tag, Some(false), None);
+        pump(Duration::from_millis(20));
+        let labels: Vec<String> = focus_card_buttons(&items_ui.root)
+            .iter()
+            .filter_map(|b| b.label().map(|s| s.to_string()))
+            .collect();
+        assert!(labels.iter().any(|l| l == "↑ 検索"), "{labels:?}");
+        assert!(labels.iter().any(|l| l == "& 追加"), "{labels:?}");
+        assert!(labels.iter().any(|l| l == "削除"), "{labels:?}");
+        assert!(labels.iter().any(|l| l == "仮置きへ固定"), "{labels:?}");
+    }
+
+    #[test]
+    fn query_bar_compacts_same_length_labels_only_when_overflowing() {
+        crate::on_gtk_thread(run_query_bar_compacts_when_overflowing);
+    }
+
+    fn run_query_bar_compacts_when_overflowing() {
+        let (ctx, overlay, _seen) = setup();
+        let long_path = "/workspace/selector/mock/module";
+        let bar_wide = Bar::new(&ctx);
+        let root_wide = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        root_wide.append(&bar_wide.header);
+        overlay.set_child(Some(&root_wide));
+        let _win = crate::test_window(1100, 200, &overlay);
+
+        let single_query = QueryBar::new(&format!("parentdir:{long_path}"));
+        bar_wide.show(&single_query, false);
+        pump(Duration::from_millis(30));
+        assert!(
+            visible_label_identicons(bar_wide.header.upcast_ref()).is_empty(),
+            "single fitting query block must not compact"
+        );
+        assert!(
+            visible_label_texts(bar_wide.header.upcast_ref())
+                .iter()
+                .any(|t| t == long_path),
+            "single fitting label must stay full text"
+        );
+        let id_query =
+            QueryBar::new("item_id:2305843009213693952 & file_id:987654321");
+        bar_wide.show(&id_query, false);
+        pump(Duration::from_millis(30));
+        let id_icons = visible_label_identicons(bar_wide.header.upcast_ref());
+        assert_eq!(id_icons.len(), 2, "item_id and file_id always iconize");
+        assert!(id_icons
+            .iter()
+            .all(|i| i.content_width() == 20 && i.content_height() == 12));
+        let id_texts = visible_label_texts(bar_wide.header.upcast_ref());
+        assert!(id_texts.iter().any(|t| t == "item_id:"), "{id_texts:?}");
+        assert!(id_texts.iter().any(|t| t == "file_id:"), "{id_texts:?}");
+        drop(_win);
+
+        let (ctx2, overlay2, _seen2) = setup();
+        let bar_narrow = Bar::new(&ctx2);
+        let root_narrow = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        root_narrow.append(&bar_narrow.header);
+        overlay2.set_child(Some(&root_narrow));
+        let _win = crate::test_window(700, 200, &overlay2);
+
+        let multi_query = QueryBar::new(
+            "status:a & (project:alpha_01 | project:bravo_01 | \
+             project:delta_01 | project:gamma_01 | project:omega_01)",
+        );
+        bar_narrow.show(&multi_query, false);
+        pump(Duration::from_millis(30));
+
+        let icons = visible_label_identicons(bar_narrow.header.upcast_ref());
+        assert_eq!(icons.len(), 5, "all equal-length project labels compact");
+        assert!(icons
+            .iter()
+            .all(|icon| icon.content_width() == 20
+                && icon.content_height() == 12));
+        let texts = visible_label_texts(bar_narrow.header.upcast_ref());
+        assert!(texts.iter().any(|t| t == "a"), "{texts:?}");
+        assert_eq!(texts.iter().filter(|t| *t == "project:").count(), 5);
+    }
+
+    #[test]
+    fn bottom_pane_compacts_same_length_labels_before_hiding_overflow() {
+        crate::on_gtk_thread(run_bottom_pane_label_compaction);
+    }
+
+    fn run_bottom_pane_label_compaction() {
+        let (ctx, overlay, _seen) = setup();
+        let side = Side::new(&ctx);
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        root.append(&side.stage);
+        overlay.set_child(Some(&root));
+        let _win = crate::test_window(700, 400, &overlay);
+
+        let long_item = "very_long_document_name_for_single_stage_test.pdf";
+        let mut single = StageShelf::default();
+        single.push_explicit(Staged::single_item(
+            ItemId::Stored(50),
+            long_item.into(),
+        ));
+        side.show_stage(&single, false);
+        pump(Duration::from_millis(30));
+        assert!(
+            visible_label_identicons(side.stage.upcast_ref()).is_empty(),
+            "single stage item fitting width must not compact"
+        );
+        assert!(
+            visible_label_texts(side.stage.upcast_ref())
+                .iter()
+                .any(|t| t == long_item),
+            "single fitting stage item must display full text"
+        );
+        drop(_win);
+
+        let (ctx2, overlay2, _seen2) = setup();
+        let side2 = Side::new(&ctx2);
+        let root2 = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        root2.append(&side2.stage);
+        overlay2.set_child(Some(&root2));
+        let _win = crate::test_window(620, 400, &overlay2);
+
+        let mut shelf = StageShelf::default();
+        shelf
+            .push_explicit(Staged::single_tag(parse_tag("status:ok").unwrap()));
+        shelf.push_explicit(Staged::single_tag(
+            parse_tag("project:long_alpha_12").unwrap(),
+        ));
+        shelf.push_explicit(Staged::single_tag(
+            parse_tag("project:long_bravo_12").unwrap(),
+        ));
+        shelf.push_explicit(Staged::Items(vec![
+            (ItemId::Stored(51), "staged_stack_doc.txt".into()),
+            (ItemId::Stored(52), "second.txt".into()),
+        ]));
+        shelf.push_explicit(Staged::single_type(TagType::from(
+            "very_long_overflow_type_name",
+        )));
+        side2.show_stage(&shelf, false);
+        pump(Duration::from_millis(30));
+
+        let chips = stage_chip_buttons(&side2.stage);
+        assert_eq!(chips.len(), 5);
+        assert_eq!(
+            visible_label_identicons(chips[1].upcast_ref()).len(),
+            1,
+            "first equal-length long tag must compact"
+        );
+        assert_eq!(
+            visible_label_identicons(chips[2].upcast_ref()).len(),
+            1,
+            "second equal-length long tag must compact simultaneously"
+        );
+        assert!(
+            visible_label_identicons(chips[0].upcast_ref()).is_empty(),
+            "short tag must stay uncompacted"
+        );
+        let texts1 = visible_label_texts(chips[1].upcast_ref());
+        assert!(texts1.iter().any(|t| t == "project:"), "{texts1:?}");
+        assert_eq!(
+            chips[1].tooltip_text().as_deref(),
+            Some("project:long_alpha_12")
+        );
+        let texts3 = visible_label_texts(chips[3].upcast_ref());
+        assert!(texts3.iter().any(|t| t.contains("(+1)")), "{texts3:?}");
+        assert!(!chips[4].is_visible(), "overflow tail still hides cleanly");
+    }
+
+    #[test]
+    fn right_pane_and_card_compact_overflowing_tags_while_focus_shows_full() {
+        crate::on_gtk_thread(run_right_pane_card_and_focus_tags);
+    }
+
+    fn run_right_pane_card_and_focus_tags() {
+        let long_val =
+            "very_long_identifier_that_exceeds_right_pane_width_12345";
+        let long_tag = parse_tag(&format!("project:{long_val}")).unwrap();
+        let short_tag = parse_tag("status:todo").unwrap();
+        let kind_tag = parse_tag("item_kind:file").unwrap();
+
+        let (ctx, overlay, _seen) = setup();
+        let side = Side::new(&ctx);
+        let mut item =
+            Item::new_empty(ItemId::Stored(901), ttfm::ItemKind::File);
+        item.tags.push(short_tag.clone(), ttfm::Origin::User);
+        item.tags.push(long_tag.clone(), ttfm::Origin::User);
+        item.tags.push(kind_tag, ttfm::Origin::Builtin);
+
+        let inspector_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        side.inspector.set_hexpand(true);
+        inspector_box.append(&side.inspector);
+        overlay.set_child(Some(&inspector_box));
+        let _win = crate::test_window(280, 500, &overlay);
+
+        side.show_inspector(
+            1,
+            vec![(short_tag.clone(), 1), (long_tag.clone(), 1)],
+            1,
+        );
+        pump(Duration::from_millis(30));
+
+        let short_chip = find_tag_chip(&side.inspector, "status:todo");
+        let long_text = long_tag.to_string();
+        let long_chip = find_tag_chip(&side.inspector, &long_text);
+        assert!(visible_label_identicons(&short_chip).is_empty());
+        assert_eq!(visible_label_identicons(&long_chip).len(), 1);
+        let long_visible = visible_label_texts(&long_chip);
+        assert!(long_visible.iter().any(|t| t == "project:"));
+        drop(_win);
+
+        // Wide right pane shows full text without identicon.
+        let (ctx_w, overlay_w, _) = setup();
+        let side_w = Side::new(&ctx_w);
+        side_w.inspector.set_hexpand(true);
+        overlay_w.set_child(Some(&side_w.inspector));
+        let _win = crate::test_window(900, 500, &overlay_w);
+        side_w.show_inspector(
+            1,
+            vec![(short_tag.clone(), 1), (long_tag.clone(), 1)],
+            1,
+        );
+        pump(Duration::from_millis(30));
+        let wide_long = find_tag_chip(&side_w.inspector, &long_text);
+        assert!(
+            visible_label_identicons(&wide_long).is_empty(),
+            "wide right pane must show full tag text"
+        );
+        drop(_win);
+
+        // Center pane card compacts long tag; Focus Card shows full text.
+        let (ctx_i, overlay_i, _) = setup();
+        let items_ui = Items::new(&ctx_i);
+        let items_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        items_box.append(&items_ui.root);
+        overlay_i.set_child(Some(&items_box));
+        let _win = crate::test_window(900, 600, &overlay_i);
+
+        items_ui.set_items(std::slice::from_ref(&item), false);
+        items_ui.show(false, false, &[], None, None);
+        pump(Duration::from_millis(30));
+        let card = item_card_widget(&items_ui.root, &item);
+        let card_short = descendants(&card)
+            .into_iter()
+            .find(|w| {
+                w.has_css_class("tag-chip") && has_chip_text(w, "status:todo")
+            })
+            .expect("short card tag must exist");
+        let card_long = descendants(&card)
+            .into_iter()
+            .find(|w| {
+                w.has_css_class("tag-chip") && has_chip_text(w, &long_text)
+            })
+            .expect("long card tag must exist");
+        assert!(visible_label_identicons(&card_short).is_empty());
+        assert_eq!(visible_label_identicons(&card_long).len(), 1);
+
+        items_ui.show(
+            false,
+            false,
+            std::slice::from_ref(&item),
+            Some(false),
+            None,
+        );
+        pump(Duration::from_millis(25));
+        let focus = descendants(items_ui.root.upcast_ref())
+            .into_iter()
+            .find(|w| w.has_css_class("focus-card"))
+            .expect("focus card must exist");
+        assert!(descendants(&focus)
+            .into_iter()
+            .all(|w| !w.has_css_class("tag-chip")
+                && !w.has_css_class("tag-chip-forbidden")));
+        assert!(!visible_label_texts(&focus).iter().any(|t| t == &long_text));
+    }
+
+    #[test]
+    fn status_bar_ellipsizes_long_item_id_query_without_expanding_window() {
+        crate::on_gtk_thread(run_status_bar_ellipsize_check);
+    }
+
+    fn run_status_bar_ellipsize_check() {
+        let status = gtk::Label::new(Some("準備完了"));
+        crate::app::configure_status_label(&status);
+        let ids: Vec<String> = (0..10)
+            .map(|n| format!("item_id:{}", 2_305_843_009_213_693_952_i64 + n))
+            .collect();
+        let note = format!("クエリ実行: {}", ids.join(" | "));
+        crate::app::set_status_note(&status, &note);
+
+        assert_eq!(status.ellipsize(), gtk::pango::EllipsizeMode::End);
+        assert!(status.hexpands());
+        assert_eq!(status.halign(), gtk::Align::Fill);
+        assert_eq!(status.xalign(), 0.0);
+        assert_eq!(status.tooltip_text().as_deref(), Some(note.as_str()));
+        let (min_w, _, _, _) = status.measure(gtk::Orientation::Horizontal, -1);
+        assert!(
+            min_w < 200,
+            "long status min width must stay small: {min_w}"
+        );
+    }
+
+    #[test]
+    fn id_tags_always_iconize_and_tag_copy_writes_clipboard() {
+        crate::on_gtk_thread(run_id_tags_and_tag_copy);
+    }
+
+    fn run_id_tags_and_tag_copy() {
+        let item_tag = parse_tag("item_id:2305843009213693952").unwrap();
+        let file_tag = parse_tag("file_id:987654321").unwrap();
+        let plain_tag = parse_tag("status:todo").unwrap();
+        let item_text = item_tag.to_string();
+        let file_text = file_tag.to_string();
+
+        // Wide stage pane iconizes item_id/file_id by default.
+        let (ctx, overlay, seen) = setup();
+        let side = Side::new(&ctx);
+        let items_ui = Items::new(&ctx);
+        let bar = Bar::new(&ctx);
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        root.append(&bar.header);
+        root.append(&items_ui.root);
+        root.append(&side.inspector);
+        root.append(&side.stage);
+        overlay.set_child(Some(&root));
+        let _win = crate::test_window(1100, 760, &overlay);
+
+        let mut shelf = StageShelf::default();
+        shelf.push_explicit(Staged::single_tag(item_tag.clone()));
+        shelf.push_explicit(Staged::single_tag(file_tag.clone()));
+        shelf.push_explicit(Staged::single_tag(plain_tag.clone()));
+        side.show_stage(&shelf, false);
+        pump(Duration::from_millis(30));
+        let chips = stage_chip_buttons(&side.stage);
+        assert_eq!(visible_label_identicons(chips[0].upcast_ref()).len(), 1);
+        assert_eq!(visible_label_identicons(chips[1].upcast_ref()).len(), 1);
+        assert!(visible_label_identicons(chips[2].upcast_ref()).is_empty());
+
+        // Bottom-pane Staged::Tags context menu has "コピー".
+        right_click_widget(chips[0].upcast_ref());
+        pump(Duration::from_millis(20));
+        assert_eq!(
+            panel_button_labels(&overlay),
+            vec!["固定解除", "アイテムとして表示", "コピー"]
+        );
+        click_panel_button(&overlay, "コピー");
+        let msgs = drain(&seen);
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m, Msg::CopyText(t) if t == &item_text)),
+            "{msgs:?}"
+        );
+
+        // Wide right pane Tag tab defaults item_id/file_id to identicons.
+        side.show_inspector(
+            1,
+            vec![
+                (item_tag.clone(), 1),
+                (file_tag.clone(), 1),
+                (plain_tag.clone(), 1),
+            ],
+            1,
+        );
+        pump(Duration::from_millis(30));
+        let find_any = |text: &str| {
+            descendants(side.inspector.upcast_ref())
+                .into_iter()
+                .find(|w| {
+                    (w.has_css_class("tag-chip")
+                        || w.has_css_class("tag-chip-forbidden"))
+                        && has_chip_text(w, text)
+                })
+                .unwrap_or_else(|| panic!("chip {text} must exist"))
+        };
+        assert_eq!(visible_label_identicons(&find_any(&item_text)).len(), 1);
+        assert_eq!(visible_label_identicons(&find_any(&file_text)).len(), 1);
+        assert!(visible_label_identicons(&find_any("status:todo")).is_empty());
+
+        // Center card iconizes item_id/file_id, Focus Card keeps full text.
+        let mut item =
+            Item::new_empty(ItemId::Stored(950), ttfm::ItemKind::File);
+        item.tags.push(item_tag.clone(), ttfm::Origin::User);
+        item.tags.push(file_tag.clone(), ttfm::Origin::User);
+        items_ui.set_items(std::slice::from_ref(&item), false);
+        items_ui.show(false, false, &[], None, None);
+        pump(Duration::from_millis(30));
+        let card = item_card_widget(&items_ui.root, &item);
+        assert_eq!(visible_label_identicons(&card).len(), 2);
+
+        items_ui.show(
+            false,
+            false,
+            std::slice::from_ref(&item),
+            Some(false),
+            None,
+        );
+        pump(Duration::from_millis(40));
+        let focus = descendants(items_ui.root.upcast_ref())
+            .into_iter()
+            .find(|w| w.has_css_class("focus-card"))
+            .unwrap();
+        assert!(descendants(&focus)
+            .into_iter()
+            .all(|w| !w.has_css_class("tag-chip")
+                && !w.has_css_class("tag-chip-forbidden")));
+        let focus_labels = visible_label_texts(&focus);
+        assert!(!focus_labels.iter().any(|t| t == &item_text));
+        assert!(!focus_labels.iter().any(|t| t == &file_text));
+        items_ui.show(false, false, &[], None, None);
+
+        // Query-bar tag block right-click offers "コピー" -> Msg::CopyText.
+        bar.show(&QueryBar::new(&file_text), false);
+        pump(Duration::from_millis(40));
+        let qblock = descendants(bar.header.upcast_ref())
+            .into_iter()
+            .find(|w| w.has_css_class("query-block"))
+            .expect("query block must exist");
+        right_click_widget(&qblock);
+        pump(Duration::from_millis(20));
+        assert_eq!(panel_button_labels(&overlay), vec!["コピー", "削除"]);
+        click_panel_button(&overlay, "コピー");
+        let msgs = drain(&seen);
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m, Msg::CopyText(t) if t == &file_text)),
+            "{msgs:?}"
+        );
+
+        // Ctrl+C shortcut and GTK Display clipboard write roundtrip.
+        let ctrl = gdk::ModifierType::CONTROL_MASK;
+        let ctrl_shift = ctrl | gdk::ModifierType::SHIFT_MASK;
+        assert!(matches!(
+            key_action(gdk::Key::c, ctrl, false, false),
+            Some(KeyAction::Emit(Msg::CopySelection))
+        ));
+        assert!(key_action(gdk::Key::c, ctrl_shift, false, false).is_none());
+        assert!(key_action(gdk::Key::c, ctrl, true, false).is_none());
+        assert!(key_action(gdk::Key::c, ctrl, false, true).is_none());
+
+        let display = gdk::Display::default().unwrap();
+        let sample = "status:todo\nproject:selector";
+        crate::app::copy_text_to_clipboard(&display, sample);
+        pump(Duration::from_millis(20));
+        let content = display.clipboard().content().expect("clipboard text");
+        let copied: String = content
+            .value(String::static_type())
+            .expect("string value")
+            .get()
+            .unwrap();
+        assert_eq!(copied, sample);
+    }
+
+    #[test]
+    fn type_stack_definition_item_actions_and_tab_gestures() {
+        crate::on_gtk_thread(run_type_stack_and_tab_gestures);
+    }
+
+    fn switcher_tab_button(
+        inspector: &gtk::Box,
+        label_text: &str,
+    ) -> gtk::Widget {
+        let switcher = descendants(inspector.upcast_ref())
+            .into_iter()
+            .find(|w| w.is::<gtk::StackSwitcher>())
+            .expect("StackSwitcher must exist");
+        descendants(&switcher)
+            .into_iter()
+            .find(|w| {
+                w.is::<gtk::ToggleButton>()
+                    && descendants(w).into_iter().any(|c| {
+                        c.downcast_ref::<gtk::Label>()
+                            .is_some_and(|l| l.label() == label_text)
+                    })
+            })
+            .unwrap_or_else(|| panic!("tab button '{label_text}' must exist"))
+    }
+
+    fn trigger_tab_long_press(tab: &gtk::Widget) {
+        let controllers = tab.observe_controllers();
+        let long_press = (0..controllers.n_items())
+            .filter_map(|i| controllers.item(i))
+            .find_map(|obj| obj.downcast::<gtk::GestureLongPress>().ok())
+            .expect("tab must have GestureLongPress");
+        long_press.emit_by_name::<()>("pressed", &[&4.0f64, &4.0f64]);
+    }
+
+    fn prepare_drag_value(widget: &gtk::Widget) -> glib::Value {
+        let controllers = widget.observe_controllers();
+        let source = (0..controllers.n_items())
+            .filter_map(|i| controllers.item(i))
+            .find_map(|obj| obj.downcast::<gtk::DragSource>().ok())
+            .expect("widget must have DragSource");
+        let provider: gdk::ContentProvider = source
+            .emit_by_name::<Option<gdk::ContentProvider>>(
+                "prepare",
+                &[&4.0f64, &4.0f64],
+            )
+            .expect("DragSource must prepare ContentProvider");
+        let types = provider.formats().types();
+        let payload_type = *types
+            .iter()
+            .find(|t| t.name() == "SelectorPayload")
+            .expect("provider must contain SelectorPayload");
+        provider
+            .value(payload_type)
+            .expect("ContentProvider must return SelectorPayload value")
+    }
+
+    fn drop_value_on_query_bar(bar: &Bar, value: &glib::Value) {
+        use relm4::gtk::glib::translate::ToGlibPtr;
+
+        let target = descendants(bar.header.upcast_ref())
+            .into_iter()
+            .find_map(|w| {
+                let controllers = w.observe_controllers();
+                (0..controllers.n_items())
+                    .filter_map(|i| controllers.item(i))
+                    .find_map(|obj| obj.downcast::<gtk::DropTarget>().ok())
+            })
+            .expect("Bar must have DropTarget for Zone::Query");
+        let gval: *const glib::gobject_ffi::GValue = value.to_glib_none().0;
+        let mut accepted: glib::ffi::gboolean = 0;
+        unsafe {
+            glib::gobject_ffi::g_signal_emit_by_name(
+                target.as_ptr().cast(),
+                c"drop".as_ptr(),
+                gval,
+                10.0_f64,
+                10.0_f64,
+                &mut accepted,
+            );
+        }
+        assert_ne!(accepted, 0);
+    }
+
+    fn run_type_stack_and_tab_gestures() {
+        let (ctx, overlay, seen) = setup_mutable();
+        let bar = Bar::new(&ctx);
+        let side = Side::new(&ctx);
+        let items_ui = Items::new(&ctx);
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        root.append(&bar.header);
+        let center = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        items_ui.root.set_vexpand(true);
+        center.append(&items_ui.root);
+        center.append(&side.stage);
+        let paned = gtk::Paned::new(gtk::Orientation::Horizontal);
+        paned.set_position(820);
+        paned.set_start_child(Some(&center));
+        paned.set_end_child(Some(&side.inspector));
+        paned.set_vexpand(true);
+        root.append(&paned);
+        overlay.set_child(Some(&root));
+
+        let _win = crate::test_window(1200, 760, &overlay);
+
+        // 1. Right-pane Type tab rubberband selection syncs Type stack & focus.
+        let t_proj = TagType::from("project");
+        let t_status = TagType::from("status");
+        side.show_types_tab();
+        pump(Duration::from_millis(40));
+        side.simulate_type_rubberband_select(&[
+            t_proj.clone(),
+            t_status.clone(),
+        ]);
+        let msgs = drain(&seen);
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                Msg::ReplaceQueryTypes(types)
+                    if types == &[t_proj.clone(), t_status.clone()]
+            )),
+            "{msgs:?}"
+        );
+
+        let mut shelf = StageShelf::default();
+        shelf.sync_selected_types(vec![t_proj.clone(), t_status.clone()]);
+        let type_stack_id = shelf.temp()[0].id;
+        let t_single = TagType::from("album");
+        let single_type_id = shelf
+            .push_explicit(Staged::single_type(t_single.clone()))
+            .unwrap();
+        let tag_a = parse_tag("project:selector").unwrap();
+        let tag_b = parse_tag("status:todo").unwrap();
+        let tag_stack_id = shelf
+            .push_explicit(Staged::Tags(vec![tag_a.clone(), tag_b.clone()]))
+            .unwrap();
+        side.show_stage(&shelf, false);
+        pump(Duration::from_millis(40));
+
+        let chips = stage_chip_buttons(&side.stage);
+        assert_eq!(chips.len(), 3);
+        assert!(chips[2].has_css_class("stack-chip"));
+        assert!(chips[2].has_css_class("stage-temp"));
+        assert_eq!(
+            descendants(chips[2].upcast_ref())
+                .into_iter()
+                .filter(|w| w.is::<gtk::DrawingArea>())
+                .count(),
+            1
+        );
+        assert!(visible_label_texts(chips[2].upcast_ref())
+            .iter()
+            .any(|t| t == "project: (+1)"));
+
+        // Right-click menus on staged single/stack Type and Tag stacks.
+        right_click_widget(chips[0].upcast_ref());
+        pump(Duration::from_millis(20));
+        assert_eq!(
+            panel_button_labels(&overlay),
+            vec!["固定解除", "アイテムとして表示"]
+        );
+        click_panel_button(&overlay, "アイテムとして表示");
+        let msgs = drain(&seen);
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m, Msg::SetQuery(q) if q == "type:album")),
+            "{msgs:?}"
+        );
+
+        right_click_widget(chips[1].upcast_ref());
+        pump(Duration::from_millis(20));
+        assert_eq!(
+            panel_button_labels(&overlay),
+            vec!["固定解除", "アイテムとして表示", "コピー"]
+        );
+        click_panel_button(&overlay, "アイテムとして表示");
+        let msgs = drain(&seen);
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                Msg::SetQuery(q)
+                    if q == "tag:\"project:selector\" | tag:\"status:todo\""
+            )),
+            "{msgs:?}"
+        );
+
+        right_click_widget(chips[2].upcast_ref());
+        pump(Duration::from_millis(20));
+        assert_eq!(
+            panel_button_labels(&overlay),
+            vec!["固定する", "削除", "アイテムとして表示"]
+        );
+        click_panel_button(&overlay, "アイテムとして表示");
+        let msgs = drain(&seen);
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                Msg::SetQuery(q) if q == "type:project | type:status"
+            )),
+            "{msgs:?}"
+        );
+        let _ = (single_type_id, tag_stack_id, type_stack_id);
+
+        // 2. Focus card for Type stack shows actions + "アイテムとして表示".
+        let type_items =
+            vec![virtual_type_item(&t_proj), virtual_type_item(&t_status)];
+        items_ui.show(false, false, &type_items, Some(false), None);
+        pump(Duration::from_millis(30));
+        let focus = descendants(items_ui.root.upcast_ref())
+            .into_iter()
+            .find(|w| w.has_css_class("focus-card"))
+            .unwrap();
+        assert!(visible_label_texts(&focus)
+            .iter()
+            .any(|t| t == "Type スタック (2 件)"));
+        let buttons = focus_card_buttons(&items_ui.root);
+        button_with_label(&buttons, "↑ 検索").emit_clicked();
+        button_with_label(&buttons, "& 追加").emit_clicked();
+        button_with_label(&buttons, "アイテムとして表示").emit_clicked();
+        let member = descendants(&focus)
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::Button>().ok())
+            .find(|b| b.label().as_deref() == Some("[TYPE] project"))
+            .expect("member Type button must exist");
+        member.emit_clicked();
+        let msgs = drain(&seen);
+        assert!(msgs.iter().any(|m| {
+            matches!(m, Msg::SetQuery(q) if q == "project:* | status:*")
+        }));
+        assert!(msgs.iter().any(|m| matches!(
+            m,
+            Msg::AppendQuery(op, q)
+                if op == "&" && q == "project:* | status:*"
+        )));
+        assert!(msgs.iter().any(|m| {
+            matches!(m, Msg::SetQuery(q) if q == "type:project | type:status")
+        }));
+        assert!(msgs
+            .iter()
+            .any(|m| { matches!(m, Msg::FocusType(t) if *t == t_proj) }));
+
+        // 3. Center [TYPE] result cell right-click offers "アイテムとして表示".
+        assert!(!ctx.db.items("type:project").unwrap().is_empty());
+        let mood = TagType::from("mood");
+        assert!(ctx.db.create_type(&mood).unwrap());
+        let type_cell_item = ctx.db.find_type_item(&mood).unwrap();
+        items_ui.set_items(std::slice::from_ref(&type_cell_item), false);
+        items_ui.show(false, false, &[], None, None);
+        pump(Duration::from_millis(40));
+        let type_card = item_card_widget(&items_ui.root, &type_cell_item);
+        let type_cell = type_card.parent().unwrap();
+        right_click_widget(&type_cell);
+        pump(Duration::from_millis(20));
+        click_panel_button(&overlay, "アイテムとして表示");
+        let msgs = drain(&seen);
+        assert!(msgs
+            .iter()
+            .any(|m| matches!(m, Msg::SetQuery(q) if q == "type:mood")));
+
+        // 4. Tab long-press replaces query; dragging tab to QueryBar appends.
+        let tags_tab = switcher_tab_button(&side.inspector, "Tag");
+        let types_tab = switcher_tab_button(&side.inspector, "Type");
+        trigger_tab_long_press(&tags_tab);
+        trigger_tab_long_press(&types_tab);
+        let msgs = drain(&seen);
+        assert!(msgs
+            .iter()
+            .any(|m| matches!(m, Msg::SetQuery(q) if q == "tag:*")));
+        assert!(msgs
+            .iter()
+            .any(|m| matches!(m, Msg::SetQuery(q) if q == "type:*")));
+
+        let tag_drag = prepare_drag_value(&tags_tab);
+        drop_value_on_query_bar(&bar, &tag_drag);
+        let type_drag = prepare_drag_value(&types_tab);
+        drop_value_on_query_bar(&bar, &type_drag);
+        let msgs = drain(&seen);
+        assert!(msgs.iter().any(|m| matches!(
+            m,
+            Msg::Dropped(Payload::Operand(q), Zone::Query) if q == "tag:*"
+        )));
+        assert!(msgs.iter().any(|m| matches!(
+            m,
+            Msg::Dropped(Payload::Operand(q), Zone::Query) if q == "type:*"
+        )));
+    }
+
+    fn find_motion_controller(
+        widget: &gtk::Widget,
+    ) -> gtk::EventControllerMotion {
+        let ctrls = widget.observe_controllers();
+        for index in 0..ctrls.n_items() {
+            let item = ctrls.item(index);
+            if let Some(motion) =
+                item.and_downcast::<gtk::EventControllerMotion>()
+            {
+                return motion;
+            }
+        }
+        panic!("missing EventControllerMotion");
+    }
+
+    #[test]
+    fn stage_boost_mutes_hover_until_pointer_moves_or_leaves() {
+        crate::on_gtk_thread(run_stage_boost_hover_mute);
+    }
+
+    fn run_stage_boost_hover_mute() {
+        let (ctx, _overlay, _seen) = setup();
+        let side = Side::new(&ctx);
+        let _win = crate::test_window(900, 600, &side.stage);
+
+        let mut shelf = StageShelf::default();
+        for i in 101..=104 {
+            shelf.record_temp(Staged::single_item(
+                ItemId::Stored(i),
+                format!("f{i}.rs"),
+            ));
+        }
+        let low_id = shelf.temp().last().unwrap().id;
+        assert_eq!(shelf.temp().last().unwrap().rank, 7);
+
+        side.show_stage(&shelf, false);
+        assert!(side.stage.has_css_class("stage-pane"));
+        assert!(!side.stage.has_css_class("stage-hover-muted"));
+
+        let motion = find_motion_controller(side.stage.upcast_ref());
+        motion.emit_by_name::<()>("enter", &[&120.0_f64, &16.0_f64]);
+
+        assert_eq!(
+            shelf.click_stage(low_id),
+            StageClickOutcome::BoostedOnly { new_rank: 13 }
+        );
+        side.show_stage(&shelf, false);
+        assert!(side.stage.has_css_class("stage-hover-muted"));
+        let chips = stage_chip_buttons(&side.stage);
+        assert!(chips[0].has_css_class("stage-rank-boost"));
+
+        // Synthetic enter and <= 3px jitter keep hover muted.
+        motion.emit_by_name::<()>("enter", &[&120.0_f64, &16.0_f64]);
+        assert!(side.stage.has_css_class("stage-hover-muted"));
+        motion.emit_by_name::<()>("motion", &[&122.0_f64, &17.0_f64]);
+        assert!(side.stage.has_css_class("stage-hover-muted"));
+
+        // Real pointer movement (> 3px) clears hover mute.
+        motion.emit_by_name::<()>("motion", &[&125.0_f64, &16.0_f64]);
+        assert!(!side.stage.has_css_class("stage-hover-muted"));
+
+        // Leaving the stage pane also clears hover mute after a boost.
+        assert_eq!(
+            shelf.click_stage(low_id),
+            StageClickOutcome::BoostedAndOpen { new_rank: 15 }
+        );
+        side.show_stage(&shelf, false);
+        assert!(side.stage.has_css_class("stage-hover-muted"));
+        motion.emit_by_name::<()>("leave", &[]);
+        assert!(!side.stage.has_css_class("stage-hover-muted"));
+
+        // Cold origin (boost while pointer_pos is None) anchors on enter/motion
+        // without unmuting until pointer moves > 3px.
+        let second_id = shelf.temp().last().unwrap().id;
+        assert_eq!(
+            shelf.click_stage(second_id),
+            StageClickOutcome::BoostedOnly { new_rank: 13 }
+        );
+        side.show_stage(&shelf, false);
+        assert!(side.stage.has_css_class("stage-hover-muted"));
+        motion.emit_by_name::<()>("enter", &[&80.0_f64, &16.0_f64]);
+        assert!(side.stage.has_css_class("stage-hover-muted"));
+        motion.emit_by_name::<()>("motion", &[&81.0_f64, &16.0_f64]);
+        assert!(side.stage.has_css_class("stage-hover-muted"));
+        motion.emit_by_name::<()>("motion", &[&85.0_f64, &16.0_f64]);
+        assert!(!side.stage.has_css_class("stage-hover-muted"));
+    }
+
+    #[test]
+    fn focus_dimmer_blocks_background_accepts_drop_and_closes_on_release() {
+        crate::on_gtk_thread(run_focus_dimmer_interactions);
+    }
+
+    fn run_focus_dimmer_interactions() {
+        use relm4::gtk::glib::translate::ToGlibPtr;
+
+        let (ctx, overlay, seen) = setup();
+        let items_ui = Items::new(&ctx);
+        overlay.set_child(Some(&items_ui.root));
+        let _win = crate::test_window(900, 600, &overlay);
+
+        let stack = descendants(items_ui.root.upcast_ref())
+            .into_iter()
+            .find(|w| w.is::<gtk::Stack>())
+            .expect("Items root must contain center gtk::Stack");
+        let dimmer = descendants(items_ui.root.upcast_ref())
+            .into_iter()
+            .find(|w| w.has_css_class("focus-dimmer"))
+            .expect("Items root must contain .focus-dimmer");
+        pump(Duration::from_millis(20));
+
+        // 1. Before focus: center stack accepts targeting and dimmer is hidden.
+        assert!(stack.can_target());
+        assert!(!dimmer.is_visible());
+
+        // 2. While focused: center stack blocks background targeting, dimmer
+        // receives Zone::Center drops, and backdrop closes only on release.
+        let main_rs = ctx
+            .db
+            .items("item_kind:file")
+            .unwrap()
+            .into_iter()
+            .next()
+            .expect("seed DB must contain at least one file item");
+        items_ui.show(false, false, &[main_rs], Some(false), None);
+        pump(Duration::from_millis(30));
+
+        assert!(!stack.can_target());
+        assert!(dimmer.is_visible());
+
+        let tag = parse_tag("project:selector").unwrap();
+        let provider = crate::ui::dnd::provider(
+            Payload::Tag(tag.clone(), Origin::Library),
+            &[],
+        );
+        let payload_type = *provider
+            .formats()
+            .types()
+            .iter()
+            .find(|t| t.name() == "SelectorPayload")
+            .expect("provider must contain SelectorPayload");
+        let value = provider
+            .value(payload_type)
+            .expect("ContentProvider must return SelectorPayload value");
+        let controllers = dimmer.observe_controllers();
+        let target = (0..controllers.n_items())
+            .filter_map(|i| controllers.item(i))
+            .find_map(|obj| obj.downcast::<gtk::DropTarget>().ok())
+            .expect("focus-dimmer must have DropTarget for Zone::Center");
+        let gval: *const glib::gobject_ffi::GValue = value.to_glib_none().0;
+        let mut accepted: glib::ffi::gboolean = 0;
+        unsafe {
+            glib::gobject_ffi::g_signal_emit_by_name(
+                target.as_ptr().cast(),
+                c"drop".as_ptr(),
+                gval,
+                10.0_f64,
+                10.0_f64,
+                &mut accepted,
+            );
+        }
+        assert_ne!(accepted, 0);
+        let msgs = drain(&seen);
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                Msg::Dropped(Payload::Tag(t, Origin::Library), Zone::Center)
+                    if *t == tag
+            )),
+            "{msgs:?}"
+        );
+
+        let click = (0..controllers.n_items())
+            .filter_map(|i| controllers.item(i))
+            .find_map(|obj| obj.downcast::<gtk::GestureClick>().ok())
+            .expect("focus-dimmer must have GestureClick");
+        click.emit_by_name::<()>("pressed", &[&1i32, &4.0f64, &4.0f64]);
+        let msgs = drain(&seen);
+        assert!(
+            !msgs.iter().any(|m| matches!(m, Msg::ClickBackground)),
+            "pressed alone must not emit ClickBackground: {msgs:?}"
+        );
+        click.emit_by_name::<()>("released", &[&1i32, &4.0f64, &4.0f64]);
+        let msgs = drain(&seen);
+        assert!(
+            msgs.iter().any(|m| matches!(m, Msg::ClickBackground)),
+            "released on backdrop must emit ClickBackground: {msgs:?}"
+        );
+
+        // 3. After closing focus: center stack targeting is restored.
+        items_ui.show(false, false, &[], None, None);
+        pump(Duration::from_millis(20));
+        assert!(stack.can_target());
+        assert!(!dimmer.is_visible());
+    }
+
+    #[test]
+    fn right_pane_query_sync_or_and_not_focus_restore_and_non_mutating_gestures(
+    ) {
+        crate::on_gtk_thread(run_right_pane_query_sync_and_gestures);
+    }
+
+    fn run_right_pane_query_sync_and_gestures() {
+        let (ctx, overlay, seen) = setup();
+        let side = Side::new(&ctx);
+        overlay.set_child(Some(&side.inspector));
+        let _win = crate::test_window(360, 680, &overlay);
+
+        side.show_inspector(0, Vec::new(), 1);
+        pump(Duration::from_millis(25));
+
+        let tag_a = parse_tag("project:selector").unwrap();
+        let tag_b = parse_tag("status:todo").unwrap();
+        let chip_a = find_tag_chip(&side.inspector, "project:selector");
+        let chip_b = find_tag_chip(&side.inspector, "status:todo");
+        let is_selected =
+            |w: &gtk::Widget| w.has_css_class("tag-chip-selected");
+        let is_and = |w: &gtk::Widget| w.has_css_class("tag-chip-query-and");
+        let is_not = |w: &gtk::Widget| w.has_css_class("tag-chip-query-not");
+
+        // 1. Tag tab query role classes: *:* / single / OR / AND / - / :^=.
+        side.sync_query_chips(&analyze_query_chips(STAR_QUERY));
+        assert!(!is_selected(&chip_a) && !is_and(&chip_a) && !is_not(&chip_a));
+        assert!(!is_selected(&chip_b) && !is_and(&chip_b) && !is_not(&chip_b));
+
+        side.sync_query_chips(&analyze_query_chips("project:selector"));
+        assert!(is_selected(&chip_a));
+        assert!(!is_selected(&chip_b) && !is_and(&chip_b) && !is_not(&chip_b));
+
+        side.sync_query_chips(&analyze_query_chips(
+            "project:selector | status:todo",
+        ));
+        assert!(is_selected(&chip_a) && is_selected(&chip_b));
+
+        side.sync_query_chips(&analyze_query_chips(
+            "project:selector & status:todo",
+        ));
+        assert!(!is_selected(&chip_a) && chip_a.has_css_class("tag-chip"));
+        assert!(is_and(&chip_a) && is_and(&chip_b));
+
+        side.sync_query_chips(&analyze_query_chips("status: :^= todo"));
+        assert!(!is_selected(&chip_b) && is_not(&chip_b));
+
+        side.sync_query_chips(&analyze_query_chips(
+            "project:selector - status:todo",
+        ));
+        assert!(is_selected(&chip_a) && !is_and(&chip_a) && !is_not(&chip_a));
+        assert!(
+            !is_selected(&chip_b)
+                && chip_b.has_css_class("tag-chip")
+                && is_not(&chip_b)
+        );
+        drain(&seen);
+
+        // 2. Right-click and drag start must NOT emit query changes.
+        let is_query_mut = |m: &Msg| {
+            matches!(
+                m,
+                Msg::ReplaceQueryTags(_)
+                    | Msg::ReplaceQueryTypes(_)
+                    | Msg::SetQuery(_)
+                    | Msg::AppendQueryTags(_)
+                    | Msg::AppendQuery(_, _)
+            )
+        };
+        right_click_widget(&chip_a);
+        pump(Duration::from_millis(20));
+        ctx.panel.close();
+        let _ = prepare_drag_value(&chip_b);
+        pump(Duration::from_millis(20));
+        let msgs = drain(&seen);
+        assert!(!msgs.iter().any(is_query_mut), "{msgs:?}");
+
+        // 3. Clicking an AND/NOT subtle chip acts like unselected.
+        click_chip(&chip_b);
+        pump(Duration::from_millis(20));
+        assert!(is_selected(&chip_b) && !is_not(&chip_b));
+        assert!(!is_selected(&chip_a));
+        let msgs = drain(&seen);
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                Msg::ReplaceQueryTags(t) if t == &[tag_b.clone()]
+            )),
+            "{msgs:?}"
+        );
+
+        // 4. Ctrl+rubberband adds OR selection; Ctrl+click deselects 1st.
+        side.simulate_rubberband_select(&[tag_a.clone()]);
+        drain(&seen);
+        side.simulate_rubberband_add(&[tag_b.clone()]);
+        pump(Duration::from_millis(20));
+        assert!(is_selected(&chip_a) && is_selected(&chip_b));
+        let msgs = drain(&seen);
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                Msg::ReplaceQueryTags(t)
+                    if t == &[tag_a.clone(), tag_b.clone()]
+            )),
+            "{msgs:?}"
+        );
+
+        side.simulate_tag_click(&tag_a, true);
+        pump(Duration::from_millis(20));
+        assert!(!is_selected(&chip_a) && is_selected(&chip_b));
+        let msgs = drain(&seen);
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                Msg::ReplaceQueryTags(t) if t == &[tag_b.clone()]
+            )),
+            "{msgs:?}"
+        );
+
+        side.simulate_tag_click(&tag_b, true);
+        pump(Duration::from_millis(20));
+        assert!(!side.has_tag_selection());
+        let msgs = drain(&seen);
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                Msg::ReplaceQueryTags(t) if t.is_empty()
+            )),
+            "{msgs:?}"
+        );
+
+        // Ctrl+click on unselected appends via &.
+        side.simulate_tag_click(&tag_a, true);
+        pump(Duration::from_millis(20));
+        let msgs = drain(&seen);
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                Msg::AppendQueryTags(t) if t == &[tag_a.clone()]
+            )),
+            "{msgs:?}"
+        );
+
+        // 5. Focus isolation restores previous query state on focus exit.
+        side.sync_query_chips(&analyze_query_chips(
+            "project:selector - status:todo",
+        ));
+        assert!(is_selected(&chip_a) && is_not(&chip_b));
+        drain(&seen);
+
+        side.set_focused(true);
+        assert!(!side.has_tag_selection());
+        assert!(!is_selected(&chip_a) && !is_not(&chip_b));
+
+        click_chip(&chip_b);
+        pump(Duration::from_millis(20));
+        assert!(is_selected(&chip_b) && !is_selected(&chip_a));
+        let msgs = drain(&seen);
+        assert!(!msgs.iter().any(is_query_mut), "{msgs:?}");
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                Msg::TagSelectionChanged(t) if t == &[tag_b.clone()]
+            )),
+            "{msgs:?}"
+        );
+
+        side.set_focused(false);
+        assert!(
+            is_selected(&chip_a) && !is_selected(&chip_b) && is_not(&chip_b)
+        );
+        let msgs = drain(&seen);
+        assert!(!msgs.iter().any(is_query_mut), "{msgs:?}");
+
+        // 6. Type tab query roles.
+        side.show_types_tab();
+        pump(Duration::from_millis(30));
+        let type_chips: Vec<gtk::Label> =
+            descendants(side.inspector.upcast_ref())
+                .into_iter()
+                .filter(|w| w.is_visible() && w.has_css_class("tag-chip"))
+                .filter_map(|w| w.downcast::<gtk::Label>().ok())
+                .take(2)
+                .collect();
+        assert_eq!(type_chips.len(), 2);
+        let type_0 = type_chips[0]
+            .label()
+            .split(" (")
+            .next()
+            .unwrap()
+            .to_string();
+        let type_1 = type_chips[1]
+            .label()
+            .split(" (")
+            .next()
+            .unwrap()
+            .to_string();
+        let t0_chip: gtk::Widget = type_chips[0].clone().upcast();
+        let t1_chip: gtk::Widget = type_chips[1].clone().upcast();
+
+        let or_types_q = format!("{type_0}: | {type_1}:");
+        side.sync_query_chips(&analyze_query_chips(&or_types_q));
+        assert!(is_selected(&t0_chip) && is_selected(&t1_chip));
+
+        let and_types_q = format!("{type_0}: & {type_1}:");
+        side.sync_query_chips(&analyze_query_chips(&and_types_q));
+        assert!(!is_selected(&t0_chip) && is_and(&t0_chip));
+        assert!(!is_selected(&t1_chip) && is_and(&t1_chip));
+
+        let not_types_q = format!("{type_0}:* - {type_1}:*");
+        side.sync_query_chips(&analyze_query_chips(&not_types_q));
+        assert!(is_selected(&t0_chip) && !is_not(&t0_chip));
+        assert!(!is_selected(&t1_chip) && is_not(&t1_chip));
+    }
+
+    #[test]
+    fn focus_locks_query_bar_while_keeping_bottom_pane_interactive() {
+        crate::on_gtk_thread(run_focus_locks_query_bar);
+    }
+
+    fn run_focus_locks_query_bar() {
+        let (ctx, overlay, seen) = setup();
+        let bar = Bar::new(&ctx);
+        let side = Side::new(&ctx);
+        let items_ui = Items::new(&ctx);
+
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        root.append(&bar.header);
+        items_ui.root.set_vexpand(true);
+        root.append(&items_ui.root);
+        root.append(&side.stage);
+        overlay.set_child(Some(&root));
+        let _win = crate::test_window(1000, 620, &overlay);
+
+        let mut query = QueryBar::new("project:selector");
+        query.raw_mode = true;
+        bar.show(&query, false);
+
+        let mut shelf = StageShelf::default();
+        let stage_id = shelf
+            .push_explicit(Staged::single_tag(
+                parse_tag("status:todo").unwrap(),
+            ))
+            .unwrap();
+        side.show_stage(&shelf, false);
+
+        let frame = descendants(bar.header.upcast_ref())
+            .into_iter()
+            .find(|w| w.has_css_class("ttql-input-box"))
+            .expect("query bar frame must exist");
+        let mode = frame
+            .prev_sibling()
+            .expect("mode button must precede frame");
+        let view_btn = descendants(bar.header.upcast_ref())
+            .into_iter()
+            .find(|w| w.tooltip_text().as_deref() == Some("一覧表示切替"))
+            .expect("view button must exist");
+        let settings_btn = descendants(bar.header.upcast_ref())
+            .into_iter()
+            .find(|w| w.tooltip_text().as_deref() == Some("メニュー・設定"))
+            .expect("settings button must exist");
+        let raw = descendants(&frame)
+            .into_iter()
+            .find_map(|w| w.downcast::<gtk::Entry>().ok())
+            .expect("raw entry must exist");
+
+        assert!(frame.is_sensitive());
+        assert!(mode.is_sensitive());
+        assert!(side.stage.is_sensitive());
+
+        raw.grab_focus();
+        crate::pump_until(Duration::from_millis(100), || {
+            crate::ui::focused_within(&raw)
+        });
+        assert!(crate::ui::focused_within(&raw));
+        ctx.panel
+            .open(&frame, 10.0, 10.0, &gtk::Label::new(Some("Cand")));
+        assert!(ctx.panel.is_open());
+
+        // Entering focus locks query bar & panel, keeps stage active.
+        let item = ctx.db.items("item_kind:file").unwrap()[0].clone();
+        bar.set_locked(true);
+        bar.show(&query, false);
+        items_ui.show(false, false, &[item], Some(false), None);
+        pump(Duration::from_millis(20));
+
+        assert!(!frame.is_sensitive());
+        assert!(!mode.is_sensitive());
+        assert!(!crate::ui::focused_within(&raw));
+        assert!(!ctx.panel.is_open());
+        assert!(view_btn.is_sensitive());
+        assert!(settings_btn.is_sensitive());
+        assert!(side.stage.is_sensitive());
+
+        drain(&seen);
+        let chips = stage_chip_buttons(&side.stage);
+        assert_eq!(chips.len(), 1);
+        chips[0].emit_clicked();
+        let msgs = drain(&seen);
+        assert!(
+            msgs.iter().any(
+                |m| matches!(m, Msg::StagedClicked(id) if *id == stage_id)
+            ),
+            "{msgs:?}"
+        );
+
+        let blocked = [
+            Msg::ReplaceBlock(0, "status:todo".into()),
+            Msg::DeleteBlock(0),
+            Msg::SelectBlock(0, false),
+            Msg::WrapBlocks,
+            Msg::ToggleRawMode,
+            Msg::UpdateDraft("status:".into()),
+            Msg::CommitDraft,
+            Msg::Dropped(Payload::Query("status:todo".into()), Zone::Query),
+        ];
+        for msg in &blocked {
+            assert!(blocked_by_focus(msg, true), "must block {msg:?}");
+        }
+        let allowed = [
+            Msg::SetQuery("status:todo".into()),
+            Msg::AppendQuery("&".into(), "status:todo".into()),
+            Msg::SelectHistory(1),
+            Msg::UndoQuery,
+            Msg::RedoQuery,
+            Msg::StagedClicked(stage_id),
+            Msg::Dropped(Payload::Query("status:todo".into()), Zone::Center),
+            Msg::Dropped(Payload::Query("status:todo".into()), Zone::Stage),
+        ];
+        for msg in &allowed {
+            assert!(!blocked_by_focus(msg, true), "must allow {msg:?}");
+        }
+
+        // Leaving focus unlocks query bar frame and mode toggle.
+        bar.set_locked(false);
+        bar.show(&query, false);
+        assert!(frame.is_sensitive());
+        assert!(mode.is_sensitive());
+    }
+
+    #[test]
+    fn system_expander_arrow_is_clickable_and_body_gap_starts_rubberband() {
+        crate::on_gtk_thread(run_system_expander_arrow_and_rubberband);
+    }
+
+    fn run_system_expander_arrow_and_rubberband() {
+        let css = gtk::CssProvider::new();
+        css.load_from_string(MOCK_CSS);
+        let display = gdk::Display::default();
+        if let Some(display) = display.as_ref() {
+            gtk::style_context_add_provider_for_display(
+                display,
+                &css,
+                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
+        }
+
+        let (ctx, overlay, seen) = setup();
+        let side = Side::new(&ctx);
+        let center = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        center.set_hexpand(true);
+        let paned = gtk::Paned::new(gtk::Orientation::Horizontal);
+        paned.set_position(620);
+        paned.set_resize_end_child(false);
+        paned.set_shrink_end_child(false);
+        paned.set_start_child(Some(&center));
+        paned.set_end_child(Some(&side.inspector));
+        overlay.set_child(Some(&paned));
+        let _win = crate::test_window(960, 620, &overlay);
+
+        side.show_inspector(0, Vec::new(), 1);
+        pump(Duration::from_millis(30));
+
+        // 1. Expander arrow (including left edge) clears Paned separator,
+        // and "システム" starts expanded by default.
+        let exp = named_widget(&side.inspector, "system-tags-expander")
+            .downcast::<gtk::Expander>()
+            .expect("system expander must exist");
+        assert!(exp.is_expanded(), "システム section must expand by default");
+        let exp_w = exp.upcast_ref::<gtk::Widget>();
+        let arrow = descendants(exp_w)
+            .into_iter()
+            .find(|w| w.css_name() == "expander")
+            .expect("expander arrow widget must exist");
+        assert!(arrow.is_mapped() && arrow.width() > 0 && arrow.height() > 0);
+        let h = arrow.height() as f32;
+        let w = arrow.width() as f32;
+        for (ax, ay) in [(1.0_f32, h / 2.0), (w / 2.0, h / 2.0)] {
+            let pt = arrow
+                .compute_point(&paned, &gtk::graphene::Point::new(ax, ay))
+                .expect("arrow point maps to paned");
+            let picked = paned
+                .pick(pt.x() as f64, pt.y() as f64, gtk::PickFlags::DEFAULT)
+                .expect("paned.pick at arrow must hit widget");
+            assert_ne!(
+                picked.css_name(),
+                "separator",
+                "arrow point ({ax},{ay}) was swallowed by Paned separator"
+            );
+            assert!(
+                picked == *exp_w || picked.is_ancestor(exp_w),
+                "expected expander hit, got {:?}",
+                picked.css_name()
+            );
+        }
+
+        // 2. Default-expanded "システム" lets gap drag select system tags.
+        pump(Duration::from_millis(20));
+
+        let sys_box = exp.child().expect("system expander child must exist");
+        let sys_flow = descendants(&sys_box)
+            .into_iter()
+            .find(|w| w.is::<gtk::FlowBox>())
+            .expect("system FlowBox must exist");
+        let sys_chips: Vec<gtk::Widget> = descendants(&sys_flow)
+            .into_iter()
+            .filter(|w| w.is_visible() && w.has_css_class("tag-chip"))
+            .take(2)
+            .collect();
+        assert!(sys_chips.len() >= 2, "need >= 2 system chips");
+
+        let tags_scroll = descendants(side.inspector.upcast_ref())
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::ScrolledWindow>().ok())
+            .find(|sc| exp.is_ancestor(sc.upcast_ref::<gtk::Widget>()))
+            .expect("tags ScrolledWindow must contain system expander");
+        let sc_w = tags_scroll.upcast_ref::<gtk::Widget>();
+
+        // Ensure first 2 system chips are visible inside tags_scroll.
+        let flow_pt = sys_flow
+            .compute_point(sc_w, &gtk::graphene::Point::zero())
+            .unwrap();
+        let vadj = tags_scroll.vadjustment();
+        if flow_pt.y() + (sys_flow.height() as f32) > sc_w.height() as f32 {
+            let target = (vadj.value() + f64::from(flow_pt.y()) - 40.0).clamp(
+                vadj.lower(),
+                (vadj.upper() - vadj.page_size()).max(0.0),
+            );
+            vadj.set_value(target);
+            pump(Duration::from_millis(20));
+        }
+
+        let b0 = sys_chips[0].compute_bounds(sc_w).unwrap();
+        let b1 = sys_chips[1].compute_bounds(sc_w).unwrap();
+        let flow_b = sys_flow.compute_bounds(sc_w).unwrap();
+        let gap_x = (flow_b.x() + flow_b.width() - 2.0) as f64;
+        let gap_y = (flow_b.y() + flow_b.height() + 3.0) as f64;
+        let end_x = (b0.x().min(b1.x()) + 2.0) as f64;
+        let end_y = (b0.y().min(b1.y()) + 2.0) as f64;
+
+        let ctrls = tags_scroll.observe_controllers();
+        let drag = (0..ctrls.n_items())
+            .filter_map(|i| ctrls.item(i))
+            .find_map(|obj| obj.downcast::<gtk::GestureDrag>().ok())
+            .expect("tags_scroll must have GestureDrag");
+
+        drain(&seen);
+        drag.emit_by_name::<()>("drag-begin", &[&gap_x, &gap_y]);
+        drag.emit_by_name::<()>(
+            "drag-update",
+            &[&(end_x - gap_x), &(end_y - gap_y)],
+        );
+        drag.emit_by_name::<()>("drag-end", &[&0.0_f64, &0.0_f64]);
+        pump(Duration::from_millis(20));
+
+        assert!(sys_chips[0].has_css_class("tag-chip-selected"));
+        assert!(sys_chips[1].has_css_class("tag-chip-selected"));
+        let msgs = drain(&seen);
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m, Msg::ReplaceQueryTags(t) if t.len() >= 2)),
+            "expected ReplaceQueryTags with >=2 system tags: {msgs:?}"
+        );
+
+        if let Some(display) = display.as_ref() {
+            gtk::style_context_remove_provider_for_display(display, &css);
+        }
+    }
+
+    #[test]
+    fn selected_frames_and_system_default_expanded_and_collapsible() {
+        crate::on_gtk_thread(run_selected_frames_and_system_collapse);
+    }
+
+    fn run_selected_frames_and_system_collapse() {
+        let (ctx, overlay, _seen) = setup();
+        let side = Side::new(&ctx);
+        overlay.set_child(Some(&side.inspector));
+        let _win = crate::test_window(360, 680, &overlay);
+
+        side.show_inspector(0, Vec::new(), 1);
+        pump(Duration::from_millis(30));
+
+        // 1. System section starts expanded with system chips loaded.
+        let sys_exp = named_widget(&side.inspector, "system-tags-expander")
+            .downcast::<gtk::Expander>()
+            .expect("system expander must exist");
+        assert!(sys_exp.is_expanded());
+        let sys_box = sys_exp.child().expect("system child must exist");
+        let sys_chips: Vec<_> = descendants(&sys_box)
+            .into_iter()
+            .filter(|w| w.has_css_class("tag-chip"))
+            .collect();
+        assert!(!sys_chips.is_empty(), "system tags must load on start");
+        assert!(sys_chips[0].is_mapped());
+
+        // 2. Focus mode shows expanded selected-tags expander with counts.
+        let album = parse_tag("album:holiday").unwrap();
+        let todo = parse_tag("status:todo").unwrap();
+        let kind = parse_tag("item_kind:file").unwrap();
+        let attached = vec![(album, 1), (todo, 1), (kind, 1)];
+        side.set_focused(true);
+        side.show_inspector(1, attached.clone(), 1);
+        pump(Duration::from_millis(30));
+
+        let tags_frame = named_widget(&side.inspector, "selected-tags-frame");
+        let tags_exp = named_widget(&tags_frame, "selected-tags-expander")
+            .downcast::<gtk::Expander>()
+            .expect("selected tags expander must exist");
+        assert!(tags_exp.is_expanded());
+        let tags_lbl = tags_exp.label().unwrap_or_default();
+        assert!(tags_lbl.contains("1 件") && tags_lbl.contains("3"));
+
+        // 3. Collapsing unmaps attached chips, keeps #side-add-attach mapped.
+        tags_exp.set_expanded(false);
+        pump(Duration::from_millis(20));
+        let exp_body = tags_exp.child().unwrap();
+        let attached_todo = descendants(&exp_body)
+            .into_iter()
+            .find(|w| {
+                has_chip_text(w, "status:todo") && w.has_css_class("tag-chip")
+            })
+            .expect("attached status:todo chip must exist");
+        assert!(!attached_todo.is_mapped());
+
+        let entries: Vec<gtk::Entry> = descendants(side.inspector.upcast_ref())
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::Entry>().ok())
+            .collect();
+        let (kind_entry, label_entry) = (&entries[0], &entries[1]);
+        kind_entry.set_text("project");
+        label_entry.set_text("brandnew");
+        side.show_inspector(1, attached.clone(), 1);
+        pump(Duration::from_millis(20));
+        let add_attach = named_widget(&tags_frame, "side-add-attach");
+        assert!(add_attach.is_visible() && add_attach.is_mapped());
+        assert!(add_attach.is_ancestor(&tags_frame));
+        assert!(!add_attach.is_ancestor(&exp_body));
+
+        // 4. Drag over visible tags skips collapsed attached chips.
+        kind_entry.set_text("");
+        label_entry.set_text("");
+        side.show_inspector(1, attached.clone(), 1);
+        pump(Duration::from_millis(20));
+        let attached_todo = descendants(&exp_body)
+            .into_iter()
+            .find(|w| {
+                has_chip_text(w, "status:todo") && w.has_css_class("tag-chip")
+            })
+            .expect("rebuilt attached status:todo chip must exist");
+        assert!(!attached_todo.is_mapped());
+        let lib_chip = find_tag_chip(&side.inspector, "project:selector");
+        let tags_scroll = descendants(side.inspector.upcast_ref())
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::ScrolledWindow>().ok())
+            .find(|sc| tags_exp.is_ancestor(sc.upcast_ref::<gtk::Widget>()))
+            .expect("tags ScrolledWindow must exist");
+        let sc_w = tags_scroll.upcast_ref::<gtk::Widget>();
+        let lib_b = lib_chip.compute_bounds(sc_w).unwrap();
+        let ctrls = tags_scroll.observe_controllers();
+        let drag = (0..ctrls.n_items())
+            .filter_map(|i| ctrls.item(i))
+            .find_map(|obj| obj.downcast::<gtk::GestureDrag>().ok())
+            .expect("tags_scroll must have GestureDrag");
+        let start_x = f64::from(sc_w.width() - 20);
+        let start_y = f64::from(lib_b.y() + lib_b.height() + 2.0);
+        let end_x = 2.0_f64;
+        let end_y = 2.0_f64;
+        drag.emit_by_name::<()>("drag-begin", &[&start_x, &start_y]);
+        drag.emit_by_name::<()>(
+            "drag-update",
+            &[&(end_x - start_x), &(end_y - start_y)],
+        );
+        drag.emit_by_name::<()>("drag-end", &[&0.0_f64, &0.0_f64]);
+        pump(Duration::from_millis(20));
+        assert!(lib_chip.has_css_class("tag-chip-selected"));
+        assert!(!attached_todo.has_css_class("tag-chip-selected"));
+
+        // 5. Type tab selected-types-expander starts expanded & collapses.
+        side.show_types_tab();
+        side.show_inspector(1, attached, 1);
+        pump(Duration::from_millis(20));
+        let types_frame = named_widget(&side.inspector, "selected-types-frame");
+        let types_exp = named_widget(&types_frame, "selected-types-expander")
+            .downcast::<gtk::Expander>()
+            .expect("selected types expander must exist");
+        assert!(types_exp.is_expanded());
+        let types_lbl = types_exp.label().unwrap_or_default();
+        assert!(types_lbl.contains("1 件") && types_lbl.contains("3"));
+        types_exp.set_expanded(false);
+        pump(Duration::from_millis(10));
+        assert!(!types_exp.is_expanded());
+
+        // 6. Exiting focus resets both expanders to expanded.
+        side.set_focused(false);
+        assert!(tags_exp.is_expanded());
+        assert!(types_exp.is_expanded());
+
+        // 7. Inspector targets exist only while focused.
+        let id1 = ItemId::Stored(10);
+        let id2 = ItemId::Stored(20);
+        assert!(inspector_targets_for(false, &[id1, id2]).is_empty());
+        assert!(inspector_targets_for(true, &[]).is_empty());
+        assert_eq!(inspector_targets_for(true, &[id1, id2]), vec![id1, id2]);
+    }
+
+    #[test]
+    fn right_pane_dnd_between_selected_frame_and_unselected_area() {
+        crate::on_gtk_thread(run_right_pane_dnd_selected_unselected);
+    }
+
+    fn run_right_pane_dnd_selected_unselected() {
+        use relm4::gtk::glib::translate::ToGlibPtr;
+
+        let emit_drop = |widget: &gtk::Widget, payload: Payload| {
+            let provider = crate::ui::dnd::provider(payload, &[]);
+            let ty = *provider
+                .formats()
+                .types()
+                .iter()
+                .find(|t| t.name() == "SelectorPayload")
+                .expect("provider must contain SelectorPayload");
+            let val = provider.value(ty).expect("provider value");
+            let ctrls = widget.observe_controllers();
+            let target = (0..ctrls.n_items())
+                .filter_map(|i| ctrls.item(i))
+                .find_map(|o| o.downcast::<gtk::DropTarget>().ok())
+                .expect("widget must have DropTarget");
+            let gval: *const glib::gobject_ffi::GValue = val.to_glib_none().0;
+            let mut accepted: glib::ffi::gboolean = 0;
+            unsafe {
+                glib::gobject_ffi::g_signal_emit_by_name(
+                    target.as_ptr().cast(),
+                    c"drop".as_ptr(),
+                    gval,
+                    10.0_f64,
+                    10.0_f64,
+                    &mut accepted,
+                );
+            }
+            assert_ne!(accepted, 0);
+        };
+
+        let (ctx, overlay, seen) = setup();
+        let side = Side::new(&ctx);
+        overlay.set_child(Some(&side.inspector));
+        let _win = crate::test_window(360, 680, &overlay);
+
+        let todo = parse_tag("status:todo").unwrap();
+        let proj = parse_tag("project:selector").unwrap();
+        side.set_focused(true);
+        side.show_inspector(1, vec![(todo.clone(), 1)], 1);
+        pump(Duration::from_millis(30));
+
+        let tags_frame = named_widget(&side.inspector, "selected-tags-frame");
+        let tags_exp = named_widget(&tags_frame, "selected-tags-expander")
+            .downcast::<gtk::Expander>()
+            .expect("selected tags expander must exist");
+        let lib_chip = find_tag_chip(&side.inspector, "project:selector");
+
+        // a. Library tag dropped on #selected-tags-frame => SideSelected.
+        drain(&seen);
+        emit_drop(&tags_frame, Payload::Tag(proj.clone(), Origin::Library));
+        let msgs = drain(&seen);
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                Msg::Dropped(Payload::Tag(t, Origin::Library), z)
+                    if *t == proj && *z == Zone::SideSelected
+            )),
+            "{msgs:?}"
+        );
+
+        // b. Collapsed #selected-tags-frame still emits Zone::SideSelected.
+        tags_exp.set_expanded(false);
+        pump(Duration::from_millis(15));
+        emit_drop(&tags_frame, Payload::Tag(proj.clone(), Origin::Library));
+        let msgs = drain(&seen);
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                Msg::Dropped(Payload::Tag(t, Origin::Library), z)
+                    if *t == proj && *z == Zone::SideSelected
+            )),
+            "{msgs:?}"
+        );
+
+        // c. Expanded attached chip drop emits Chip(_, Origin::Inspector).
+        tags_exp.set_expanded(true);
+        pump(Duration::from_millis(15));
+        let exp_body = tags_exp.child().unwrap();
+        let todo_chip = descendants(&exp_body)
+            .into_iter()
+            .find(|w| {
+                has_chip_text(w, "status:todo") && w.has_css_class("tag-chip")
+            })
+            .expect("attached status:todo chip must exist");
+        drain(&seen);
+        emit_drop(&todo_chip, Payload::Tag(proj.clone(), Origin::Library));
+        let msgs = drain(&seen);
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                Msg::Dropped(Payload::Tag(t, Origin::Library), z)
+                    if *t == proj
+                        && *z == Zone::Chip(todo.clone(), Origin::Inspector)
+            )),
+            "{msgs:?}"
+        );
+
+        // d. Inspector tag dropped on side.inspector => Zone::Side.
+        emit_drop(
+            side.inspector.upcast_ref(),
+            Payload::Tag(todo.clone(), Origin::Inspector),
+        );
+        let msgs = drain(&seen);
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                Msg::Dropped(Payload::Tag(t, Origin::Inspector), z)
+                    if *t == todo && *z == Zone::Side
+            )),
+            "{msgs:?}"
+        );
+
+        // e. Inspector tag dropped on library chip => Chip(_, Library).
+        emit_drop(&lib_chip, Payload::Tag(todo.clone(), Origin::Inspector));
+        let msgs = drain(&seen);
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                Msg::Dropped(Payload::Tag(t, Origin::Inspector), z)
+                    if *t == todo
+                        && *z == Zone::Chip(proj.clone(), Origin::Library)
+            )),
+            "{msgs:?}"
+        );
+
+        // Action mapping verification for cross-area vs same-area drops.
+        let lib_p = Payload::Tag(proj.clone(), Origin::Library);
+        let ins_p = Payload::Tag(todo.clone(), Origin::Inspector);
+        assert_eq!(
+            side_tag_drop_action(&lib_p, true),
+            Some(SideTagAction::Attach(vec![proj.clone()]))
+        );
+        assert_eq!(
+            side_tag_drop_action(&lib_p, false),
+            Some(SideTagAction::Ignore)
+        );
+        assert_eq!(
+            side_tag_drop_action(&ins_p, false),
+            Some(SideTagAction::Untag(vec![todo]))
+        );
+        assert_eq!(
+            side_tag_drop_action(&ins_p, true),
+            Some(SideTagAction::Ignore)
+        );
     }
 }

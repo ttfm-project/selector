@@ -19,6 +19,8 @@ pub struct UiPrefsData {
     pub show_headers: bool,
     #[serde(default)]
     pub active_pin_set: usize,
+    #[serde(default)]
+    pub keep_zero_rank_stage: bool,
     #[serde(flatten, default)]
     pub split: PaneSplit,
 }
@@ -28,6 +30,7 @@ impl Default for UiPrefsData {
         Self {
             show_headers: true,
             active_pin_set: 0,
+            keep_zero_rank_stage: false,
             split: PaneSplit::default(),
         }
     }
@@ -117,6 +120,15 @@ impl UiPrefsStore {
     pub fn set_active_pin_set(&mut self, index: usize) -> Result<(), String> {
         let mut next = self.data;
         next.active_pin_set = index;
+        self.try_save(next)
+    }
+
+    pub fn set_keep_zero_rank_stage(
+        &mut self,
+        keep: bool,
+    ) -> Result<(), String> {
+        let mut next = self.data;
+        next.keep_zero_rank_stage = keep;
         self.try_save(next)
     }
 
