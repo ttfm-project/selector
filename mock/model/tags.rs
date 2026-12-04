@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use ttfm::edit::EditStrategy;
 use ttfm::query::parse_nowarn;
 use ttfm::tag::TagRegistry;
-use ttfm::types::{ItemId, SType};
+use ttfm::types::{BiticalType, ItemId, SType};
 use ttfm::{Item, ItemKind, Origin, QueryNode, TagType, TypedTag};
 
 thread_local! {
@@ -18,16 +18,24 @@ pub fn strategy_of(tag_type: &TagType) -> Option<EditStrategy> {
 }
 
 pub fn is_editable(tag_type: &TagType) -> bool {
-    strategy_of(tag_type).is_some()
+    matches!(
+        strategy_of(tag_type),
+        Some(
+            EditStrategy::Append
+                | EditStrategy::Replace
+                | EditStrategy::Relocate
+                | EditStrategy::SetFileAttr
+        )
+    )
 }
 
-// edit_of only fails for types that cannot be edited, which is a plain "no".
+// Tags removed via inspector/UI are limited to value/custom attributes;
+// location tags (path) and identity (item_id) are deleted explicitly via items.
 pub fn can_untag(tag_type: &TagType) -> bool {
-    REGISTRY.with(|registry| {
-        registry
-            .edit_of(tag_type)
-            .is_ok_and(|edit| edit.can_untag())
-    })
+    matches!(
+        strategy_of(tag_type),
+        Some(EditStrategy::Append | EditStrategy::Replace)
+    )
 }
 
 pub fn is_droppable(tag: &TypedTag) -> bool {
@@ -37,6 +45,17 @@ pub fn is_droppable(tag: &TypedTag) -> bool {
             strategy_of(&tag.tag_type()),
             Some(EditStrategy::Append | EditStrategy::Replace)
         )
+}
+
+/// Return true when a Type in the Library pane can be fully deleted.
+pub fn can_delete_library_type(tag_type: &TagType) -> bool {
+    matches!(tag_type, TagType::Custom(_)) && can_untag(tag_type)
+}
+
+/// Return true when a concrete custom Tag in the Library can be deleted.
+pub fn can_delete_library_tag(tag: &TypedTag) -> bool {
+    can_delete_library_type(&tag.tag_type())
+        && !tag.label.as_str().contains(['*', '?'])
 }
 
 // Callers ask whether the text is a single tag; a parse error means it is not.
@@ -112,6 +131,36 @@ pub fn definable_tag(text: &str) -> Result<TypedTag, &'static str> {
     Ok(tag)
 }
 
+/// Collect all tags and fixed/intrinsic attributes of `item` without
+/// duplicates for display in the right-pane inspector.
+pub fn item_all_tags(item: &Item) -> Vec<TypedTag> {
+    let mut tags = Vec::new();
+    let mut push_unique = |tag: TypedTag| {
+        if !tags.contains(&tag) {
+            tags.push(tag);
+        }
+    };
+    for entry in &item.tags.entries {
+        push_unique(entry.typed_tag.clone());
+    }
+    if item.id.is_stored() {
+        push_unique(TypedTag::new(SType::ItemId, item.id.as_i64()));
+    }
+    for stype in [
+        SType::ItemKind,
+        SType::Origin,
+        SType::Rank,
+        SType::Size,
+        SType::Mtime,
+        SType::Hash,
+    ] {
+        for tag in item.get_all_labels(&TagType::Base(stype)) {
+            push_unique(tag);
+        }
+    }
+    tags
+}
+
 pub fn tag_value(item: &Item, tag_type: SType) -> Option<String> {
     let wanted = TagType::from(tag_type);
     item.tags
@@ -180,12 +229,45 @@ pub fn icon_name(item: &Item) -> &'static str {
     }
 }
 
+pub fn is_meta_wildcard_tag(tag: &TypedTag) -> bool {
+    matches!(tag.tag_type(), TagType::Base(SType::TypedTag | SType::Type))
+        && tag.label.as_str() == "*"
+}
+
+pub fn meta_wildcard_tags() -> [TypedTag; 2] {
+    [
+        TypedTag::new(SType::TypedTag, "*"),
+        TypedTag::new(SType::Type, "*"),
+    ]
+}
+
+pub fn is_meta_wildcard_item(item: &Item) -> bool {
+    item.item_kind == ItemKind::Tag
+        && parse_tag_title(&item_title(item))
+            .is_some_and(|tag| is_meta_wildcard_tag(&tag))
+}
+
+pub fn meta_wildcard_hint(item: &Item) -> Option<&'static str> {
+    if item.item_kind != ItemKind::Tag {
+        return None;
+    }
+    let tag = parse_tag_title(&item_title(item))?;
+    if !is_meta_wildcard_tag(&tag) {
+        return None;
+    }
+    Some(match tag.tag_type() {
+        TagType::Base(SType::TypedTag) => "すべてのタグ定義アイテムを検索",
+        _ => "すべての Type 定義アイテムを検索",
+    })
+}
+
 pub fn display_name(item: &Item) -> String {
     let badge = match item.item_kind {
         ItemKind::File if is_dir(item) => "DIR",
         ItemKind::File => "FILE",
         ItemKind::Note => "NOTE",
         ItemKind::Volatile => "RESULT",
+        ItemKind::Tag if is_meta_wildcard_item(item) => "QUERY",
         ItemKind::Tag => "TAG",
         ItemKind::Type => "TYPE",
     };
@@ -197,6 +279,104 @@ pub fn id_query(ids: &[ttfm::types::ItemId]) -> String {
         .map(|id| format!("item_id:{}", id.as_i64()))
         .collect::<Vec<_>>()
         .join(" | ")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TypeProperties {
+    pub is_builtin: bool,
+    pub strategy: Option<EditStrategy>,
+    pub data_type: Option<BiticalType>,
+}
+
+fn builtin_data_type(tag_type: &TagType) -> Option<BiticalType> {
+    match tag_type {
+        TagType::Base(SType::Rank | SType::ItemId) => {
+            Some(BiticalType::Integer)
+        }
+        TagType::Base(
+            SType::Name
+            | SType::Content
+            | SType::Hash
+            | SType::Origin
+            | SType::ItemKind,
+        ) => Some(BiticalType::String),
+        _ => None,
+    }
+}
+
+/// Resolve edit strategy, origin kind, and stored data type for `tag_type`.
+pub fn resolve_type_properties(
+    registry: &TagRegistry,
+    tag_type: &TagType,
+) -> TypeProperties {
+    let name = tag_type.to_string();
+    let builtin = registry.get(&name);
+    let is_builtin = builtin.is_some();
+    let strategy = registry.edit_of(tag_type).ok().map(|edit| edit.strategy());
+    let data_type = if let Some(func) = builtin {
+        func.index()
+            .map(|idx| idx.sql_type())
+            .or_else(|| builtin_data_type(tag_type))
+    } else {
+        registry
+            .type_config(tag_type)
+            .and_then(|cfg| cfg.bitical_type)
+    };
+    TypeProperties {
+        is_builtin,
+        strategy,
+        data_type,
+    }
+}
+
+pub fn strategy_label(strategy: Option<EditStrategy>) -> &'static str {
+    match strategy {
+        Some(EditStrategy::Append) => "Append",
+        Some(EditStrategy::Replace) => "Replace",
+        Some(EditStrategy::RemoveOnly) => "削除のみ",
+        Some(EditStrategy::Relocate) => "Relocate",
+        Some(EditStrategy::SetFileAttr) => "属性更新",
+        Some(EditStrategy::ModifyInjection) => "自動注入",
+        None => "編集不可",
+    }
+}
+
+pub fn data_type_label(data_type: BiticalType) -> &'static str {
+    match data_type {
+        BiticalType::String => "string",
+        BiticalType::Integer => "integer",
+        BiticalType::Double => "double",
+        BiticalType::Boolean => "boolean",
+        BiticalType::Uuid => "uuid",
+    }
+}
+
+/// Return the associated `TagType` only for `Type` or `Tag` definition items.
+pub fn focus_type_for_definition(item: &Item) -> Option<TagType> {
+    match item.item_kind {
+        ItemKind::Type => Some(TagType::from(item_title(item))),
+        ItemKind::Tag => parse_tag_title(&item_title(item))
+            .filter(|tag| !is_meta_wildcard_tag(tag))
+            .map(|tag| tag.tag_type()),
+        _ => None,
+    }
+}
+
+/// Format concise property badge labels for a Type/Tag definition focus card.
+pub fn type_property_badges(props: &TypeProperties) -> Vec<String> {
+    let kind = if props.is_builtin {
+        "組み込み"
+    } else {
+        "ユーザー定義"
+    };
+    let mut badges = vec![
+        format!("戦略: {}", strategy_label(props.strategy)),
+        format!("区分: {kind}"),
+    ];
+    if let Some(data_type) = props.data_type {
+        badges.push(format!("型: {}", data_type_label(data_type)));
+    }
+    badges
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -215,7 +395,11 @@ pub fn tag_definition_query(tag: &TypedTag) -> String {
 
 /// Format multiple tags as an OR query selecting their Tag definition items.
 pub fn tags_definition_query(tags: &[TypedTag]) -> Option<String> {
-    let parts: Vec<String> = tags.iter().map(tag_definition_query).collect();
+    let parts: Vec<String> = tags
+        .iter()
+        .filter(|tag| !is_meta_wildcard_tag(tag))
+        .map(tag_definition_query)
+        .collect();
     (!parts.is_empty()).then(|| parts.join(" | "))
 }
 
@@ -241,9 +425,9 @@ pub fn types_definition_query(types: &[TagType]) -> Option<String> {
 
 fn definition_query_for_item(item: &Item) -> Option<String> {
     match item.item_kind {
-        ItemKind::Tag => {
-            parse_tag_title(&item_title(item)).map(|t| tag_definition_query(&t))
-        }
+        ItemKind::Tag => parse_tag_title(&item_title(item))
+            .filter(|tag| !is_meta_wildcard_tag(tag))
+            .map(|t| tag_definition_query(&t)),
         ItemKind::Type => {
             Some(type_definition_query(&TagType::from(item_title(item))))
         }
@@ -602,5 +786,164 @@ mod tests {
         let item_id = parse_tag("item_id:2305843009213693952").unwrap();
         assert_eq!(format_tag_label(&item_id), "File(0)");
         assert_eq!(format_tag_display(&item_id), "item_id:File(0)");
+    }
+
+    #[test]
+    fn type_properties_resolve_builtin_user_and_badges() {
+        use ttfm::edit::EditStrategy;
+        use ttfm::tag::TagRegistry;
+        use ttfm::types::BiticalType;
+
+        use super::{
+            data_type_label, resolve_type_properties, strategy_label,
+            type_property_badges, TypeProperties,
+        };
+
+        let registry = TagRegistry::with_standard();
+        let size_props =
+            resolve_type_properties(&registry, &TagType::from("size"));
+        assert_eq!(
+            size_props,
+            TypeProperties {
+                is_builtin: true,
+                strategy: None,
+                data_type: Some(BiticalType::Integer),
+            }
+        );
+        assert_eq!(
+            type_property_badges(&size_props),
+            vec!["戦略: 編集不可", "区分: 組み込み", "型: integer"]
+        );
+
+        let filename_props =
+            resolve_type_properties(&registry, &TagType::from("filename"));
+        assert_eq!(
+            filename_props,
+            TypeProperties {
+                is_builtin: true,
+                strategy: Some(EditStrategy::Relocate),
+                data_type: Some(BiticalType::String),
+            }
+        );
+        assert_eq!(
+            type_property_badges(&filename_props),
+            vec!["戦略: Relocate", "区分: 組み込み", "型: string"]
+        );
+
+        let default_user =
+            resolve_type_properties(&registry, &TagType::from("project"));
+        assert_eq!(
+            default_user,
+            TypeProperties {
+                is_builtin: false,
+                strategy: Some(EditStrategy::Append),
+                data_type: None,
+            }
+        );
+        assert_eq!(
+            type_property_badges(&default_user),
+            vec!["戦略: Append", "区分: ユーザー定義"]
+        );
+
+        let configured = TypeProperties {
+            is_builtin: false,
+            strategy: Some(EditStrategy::Replace),
+            data_type: Some(BiticalType::String),
+        };
+        assert_eq!(
+            type_property_badges(&configured),
+            vec!["戦略: Replace", "区分: ユーザー定義", "型: string"]
+        );
+
+        assert_eq!(strategy_label(Some(EditStrategy::RemoveOnly)), "削除のみ");
+        assert_eq!(strategy_label(Some(EditStrategy::SetFileAttr)), "属性更新");
+        assert_eq!(
+            strategy_label(Some(EditStrategy::ModifyInjection)),
+            "自動注入"
+        );
+        assert_eq!(data_type_label(BiticalType::Double), "double");
+        assert_eq!(data_type_label(BiticalType::Boolean), "boolean");
+        assert_eq!(data_type_label(BiticalType::Uuid), "uuid");
+    }
+
+    #[test]
+    fn focus_type_for_definition_matches_only_type_and_tag() {
+        use super::focus_type_for_definition;
+
+        let type_item = virtual_type_item(&TagType::from("project"));
+        assert_eq!(
+            focus_type_for_definition(&type_item),
+            Some(TagType::from("project"))
+        );
+
+        let tag_item = virtual_tag_item(&parse_tag("status:todo").unwrap());
+        assert_eq!(
+            focus_type_for_definition(&tag_item),
+            Some(TagType::from("status"))
+        );
+
+        let file = Item::new_empty(ItemId::Stored(1), ItemKind::File);
+        let note = Item::new_empty(ItemId::Stored(2), ItemKind::Note);
+        let volatile = Item::new_empty(ItemId::Volatile(0), ItemKind::Volatile);
+        assert_eq!(focus_type_for_definition(&file), None);
+        assert_eq!(focus_type_for_definition(&note), None);
+        assert_eq!(focus_type_for_definition(&volatile), None);
+    }
+
+    #[test]
+    fn meta_wildcard_tags_use_query_display_and_skip_definition_actions() {
+        use super::{
+            display_name, focus_type_for_definition, is_editable,
+            is_meta_wildcard_item, is_meta_wildcard_tag, meta_wildcard_hint,
+            meta_wildcard_tags,
+        };
+
+        let [tag_all, type_all] = meta_wildcard_tags();
+        assert!(is_meta_wildcard_tag(&tag_all));
+        assert!(is_meta_wildcard_tag(&type_all));
+        assert!(!is_editable(&tag_all.tag_type()));
+        assert!(!is_editable(&type_all.tag_type()));
+        assert!(!is_meta_wildcard_tag(&parse_tag("status:todo").unwrap()));
+
+        let tag_item = virtual_tag_item(&tag_all);
+        let type_item = virtual_tag_item(&type_all);
+        assert!(is_meta_wildcard_item(&tag_item));
+        assert!(is_meta_wildcard_item(&type_item));
+        assert_eq!(display_name(&tag_item), "[QUERY] tag:*");
+        assert_eq!(display_name(&type_item), "[QUERY] type:*");
+        assert!(meta_wildcard_hint(&tag_item).is_some());
+        assert!(meta_wildcard_hint(&type_item).is_some());
+        assert_eq!(focus_type_for_definition(&tag_item), None);
+        assert_eq!(focus_type_for_definition(&type_item), None);
+
+        assert_eq!(
+            focus_actions_for(&[tag_item.clone()]),
+            vec![
+                FocusAction::QueryReplace("tag:*".into()),
+                FocusAction::QueryAppend("tag:*".into()),
+            ]
+        );
+        assert_eq!(
+            focus_actions_for(&[type_item]),
+            vec![
+                FocusAction::QueryReplace("type:*".into()),
+                FocusAction::QueryAppend("type:*".into()),
+            ]
+        );
+
+        let todo = parse_tag("status:todo").unwrap();
+        let todo_item = virtual_tag_item(&todo);
+        assert_eq!(
+            tags_definition_query(&[tag_all, todo]),
+            Some("tag:\"status:todo\"".into())
+        );
+        assert_eq!(
+            focus_actions_for(&[tag_item, todo_item]),
+            vec![
+                FocusAction::QueryReplace("tag:* | status:todo".into()),
+                FocusAction::QueryAppend("tag:* | status:todo".into()),
+                FocusAction::ShowAsItem("tag:\"status:todo\"".into()),
+            ]
+        );
     }
 }

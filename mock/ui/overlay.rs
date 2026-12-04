@@ -111,15 +111,26 @@ impl Panel {
         self.closed.borrow_mut().push(Rc::new(closed));
     }
 
+    pub fn is_anchored_inside(
+        &self,
+        container: &impl IsA<gtk::Widget>,
+    ) -> bool {
+        let container = container.as_ref();
+        self.anchor.borrow().as_ref().is_some_and(|anchor| {
+            anchor == container || anchor.is_ancestor(container)
+        })
+    }
+
+    pub fn is_inside_card(&self, widget: &gtk::Widget) -> bool {
+        *widget == *self.card.upcast_ref::<gtk::Widget>()
+            || widget.is_ancestor(&self.card)
+    }
+
     pub fn close_inside(&self, container: &impl IsA<gtk::Widget>) {
         if self.suspended.get() {
             return;
         }
-        let container = container.as_ref();
-        let inside = self.anchor.borrow().as_ref().is_some_and(|anchor| {
-            anchor == container || anchor.is_ancestor(container)
-        });
-        if inside {
+        if self.is_anchored_inside(container) {
             self.close();
         }
     }

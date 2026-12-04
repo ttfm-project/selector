@@ -7,7 +7,7 @@ use crate::app::{App, Outcome, StageClickOutcome, StageId, Staged};
 use crate::model::drop_plan::{drop_branches, merged};
 use crate::model::stage::tags_query;
 use crate::model::tags::{id_query, item_title, tag_text};
-use crate::ui::dnd::{Origin, Payload, Zone};
+use crate::ui::dnd::{extract_cut_types, Origin, Payload, Zone};
 
 const UNKNOWN_FAVORITE: &str = "ドロップされたお気に入りが見つかりません";
 
@@ -16,6 +16,56 @@ pub(crate) enum SideTagAction {
     Attach(Vec<TypedTag>),
     Untag(Vec<TypedTag>),
     Ignore,
+}
+
+pub(crate) fn staged_payload_id(payload: &Payload) -> Option<StageId> {
+    match payload {
+        Payload::StagedItems(id, _) => Some(*id),
+        Payload::Tag(_, Origin::Staged(id))
+        | Payload::Tags(_, Origin::Staged(id))
+        | Payload::Type(_, Origin::Staged(id))
+        | Payload::Types(_, Origin::Staged(id)) => Some(*id),
+        _ => None,
+    }
+}
+
+pub(crate) fn cut_type_payload_id(payload: &Payload) -> Option<u64> {
+    match payload {
+        Payload::Type(_, Origin::CutType(id))
+        | Payload::Types(_, Origin::CutType(id)) => Some(*id),
+        _ => None,
+    }
+}
+
+pub(crate) fn should_auto_demote_stage_drop(zone: &Zone) -> bool {
+    !matches!(zone, Zone::Stage | Zone::Trash)
+}
+
+pub(crate) fn should_auto_clear_finder_drop(zone: &Zone) -> bool {
+    !matches!(
+        zone,
+        Zone::Side
+            | Zone::SideSelected
+            | Zone::SideTypeTab
+            | Zone::SideFinder
+            | Zone::Chip(..)
+    )
+}
+
+/// Resolve right-pane finder drops to a single filter query string.
+pub(crate) fn side_filter_drop_target(
+    payload: &Payload,
+    zone: &Zone,
+) -> Option<String> {
+    match (zone, payload) {
+        (Zone::SideFinder, Payload::Type(tag_type, _)) => {
+            Some(format!("{tag_type}:"))
+        }
+        (Zone::SideFinder, Payload::Tag(tag, _)) => {
+            Some(format!("{}:{}", tag.tag_type(), tag.label.as_str()))
+        }
+        _ => None,
+    }
 }
 
 /// Resolve right-pane tag drops between the selected frame and tag library.
@@ -153,8 +203,25 @@ impl App {
             | Payload::Type(_, Origin::Block(index)) => {
                 self.delete_block(index)
             }
+            Payload::Type(_, Origin::CutType(id))
+            | Payload::Types(_, Origin::CutType(id)) => {
+                self.side.remove_cut_type(id);
+                Ok(())
+            }
             Payload::Tag(tag, Origin::Inspector) => self.remove_tag(tag),
             Payload::Tags(tags, Origin::Inspector) => self.remove_tags(&tags),
+            Payload::Tag(tag, Origin::Library) => {
+                self.start_delete_library_tags(&[tag])
+            }
+            Payload::Tags(tags, Origin::Library) => {
+                self.start_delete_library_tags(&tags)
+            }
+            Payload::Type(tag_type, Origin::Library) => {
+                self.start_delete_library_types(&[tag_type])
+            }
+            Payload::Types(types, Origin::Library) => {
+                self.start_delete_library_types(&types)
+            }
             Payload::Tag(..)
             | Payload::Tags(..)
             | Payload::Type(..)
@@ -162,7 +229,7 @@ impl App {
             | Payload::Query(_)
             | Payload::Operand(_)
             | Payload::Favorite(_) => {
-                Err("一覧やクエリは直接削除できません".into())
+                Err("選択された項目は削除できません".into())
             }
         }
     }
@@ -341,24 +408,55 @@ impl App {
 
     pub(crate) fn dropped(&mut self, payload: Payload, zone: Zone) -> Outcome {
         let payload = self.recalled(payload, &zone);
-        match zone {
+        let staged_id = staged_payload_id(&payload);
+        let cut_id = cut_type_payload_id(&payload);
+        let outcome = match &zone {
             Zone::Trash => self.drop_on_trash(payload),
             Zone::Stage => {
                 self.drop_on_stage(payload);
                 Ok(())
             }
             Zone::Home => self.drop_on_home(payload),
-            Zone::Pinned(slot) => self.drop_on_pinned(payload, slot),
+            Zone::Pinned(slot) => self.drop_on_pinned(payload, *slot),
             Zone::Favorites => self.drop_on_favorites(payload),
             Zone::Query => self.drop_on_query(payload),
             Zone::Center => self.drop_on_items(payload, self.targets()),
             Zone::Item(id) => {
-                self.drop_on_items(payload, self.drag_targets(id))
+                self.drop_on_items(payload, self.drag_targets(*id))
             }
             Zone::Side => self.drop_on_side(payload, false),
             Zone::SideSelected => self.drop_on_side(payload, true),
-            Zone::Chip(tag, origin) => self.drop_on_chip(payload, tag, origin),
+            Zone::SideTypeTab => {
+                if let Some(types) = extract_cut_types(&payload) {
+                    self.side.add_cut_types(types);
+                }
+                Ok(())
+            }
+            Zone::SideFinder => {
+                if let Some(query) = side_filter_drop_target(&payload, &zone) {
+                    self.side.apply_finder_filter(&query);
+                }
+                Ok(())
+            }
+            Zone::Chip(tag, origin) => {
+                let (tag, origin) = (tag.clone(), *origin);
+                self.drop_on_chip(payload, tag, origin)
+            }
+        };
+        if outcome.is_ok() {
+            if let Some(id) = staged_id {
+                if should_auto_demote_stage_drop(&zone) {
+                    self.staged.demote_by_id(id);
+                }
+            }
+            if let Some(id) = cut_id {
+                self.side.remove_cut_type(id);
+            }
+            if should_auto_clear_finder_drop(&zone) {
+                self.side.clear_finder_if_unpinned();
+            }
         }
+        outcome
     }
 }
 
@@ -390,9 +488,13 @@ fn gtk_label(text: &str) -> relm4::gtk::Label {
 mod tests {
     use ttfm::types::ItemId;
 
-    use super::{payload_query_with, side_tag_drop_action, SideTagAction};
+    use super::{
+        cut_type_payload_id, payload_query_with, should_auto_demote_stage_drop,
+        side_filter_drop_target, side_tag_drop_action, staged_payload_id,
+        SideTagAction,
+    };
     use crate::model::tags::parse_tag;
-    use crate::ui::dnd::{Origin, Payload};
+    use crate::ui::dnd::{Origin, Payload, Zone};
 
     #[test]
     fn side_tag_drop_action_distinguishes_attach_untag_and_same_area() {
@@ -513,5 +615,164 @@ mod tests {
                 .as_deref(),
             Some("tag:*")
         );
+    }
+
+    #[test]
+    fn side_filter_drop_target_maps_tab_and_finder_payloads() {
+        let todo = parse_tag("status:todo").unwrap();
+        let proj = parse_tag("project:selector").unwrap();
+        let tag_lib = Payload::Tag(todo.clone(), Origin::Library);
+        let tag_ins = Payload::Tag(todo.clone(), Origin::Inspector);
+        let tags_many = Payload::Tags(vec![todo, proj], Origin::Library);
+        let status_ty = ttfm::TagType::from("status");
+        let proj_ty = ttfm::TagType::from("project");
+        let type_lib = Payload::Type(status_ty.clone(), Origin::Library);
+        let types_many =
+            Payload::Types(vec![status_ty, proj_ty], Origin::Library);
+        let items = Payload::Items(vec![ItemId::Stored(1)]);
+
+        assert_eq!(side_filter_drop_target(&tag_lib, &Zone::SideTypeTab), None);
+        assert_eq!(side_filter_drop_target(&tag_ins, &Zone::SideTypeTab), None);
+        assert_eq!(
+            side_filter_drop_target(&type_lib, &Zone::SideTypeTab),
+            None
+        );
+        assert_eq!(
+            side_filter_drop_target(&tags_many, &Zone::SideTypeTab),
+            None
+        );
+
+        assert_eq!(
+            side_filter_drop_target(&type_lib, &Zone::SideFinder),
+            Some("status:".into())
+        );
+        assert_eq!(
+            side_filter_drop_target(&tag_lib, &Zone::SideFinder),
+            Some("status:todo".into())
+        );
+        assert_eq!(
+            side_filter_drop_target(&tags_many, &Zone::SideFinder),
+            None
+        );
+        assert_eq!(
+            side_filter_drop_target(&types_many, &Zone::SideFinder),
+            None
+        );
+        assert_eq!(side_filter_drop_target(&items, &Zone::SideFinder), None);
+    }
+
+    #[test]
+    fn stage_and_cut_payload_helpers_resolve_ids_and_demote_rules() {
+        let todo = parse_tag("status:todo").unwrap();
+        let proj = parse_tag("project:selector").unwrap();
+        let status_ty = ttfm::TagType::from("status");
+        let proj_ty = ttfm::TagType::from("project");
+
+        assert_eq!(
+            staged_payload_id(&Payload::StagedItems(
+                7,
+                vec![ItemId::Stored(1)]
+            )),
+            Some(7)
+        );
+        assert_eq!(
+            staged_payload_id(&Payload::Tag(todo.clone(), Origin::Staged(8))),
+            Some(8)
+        );
+        assert_eq!(
+            staged_payload_id(&Payload::Tags(
+                vec![todo.clone(), proj.clone()],
+                Origin::Staged(9),
+            )),
+            Some(9)
+        );
+        assert_eq!(
+            staged_payload_id(&Payload::Type(
+                status_ty.clone(),
+                Origin::Staged(10),
+            )),
+            Some(10)
+        );
+        assert_eq!(
+            staged_payload_id(&Payload::Types(
+                vec![status_ty.clone(), proj_ty.clone()],
+                Origin::Staged(11),
+            )),
+            Some(11)
+        );
+        assert_eq!(
+            staged_payload_id(&Payload::Tag(todo.clone(), Origin::Library)),
+            None
+        );
+        assert_eq!(
+            staged_payload_id(&Payload::Type(
+                status_ty.clone(),
+                Origin::CutType(4),
+            )),
+            None
+        );
+
+        assert_eq!(
+            cut_type_payload_id(&Payload::Type(
+                status_ty.clone(),
+                Origin::CutType(4),
+            )),
+            Some(4)
+        );
+        assert_eq!(
+            cut_type_payload_id(&Payload::Types(
+                vec![status_ty, proj_ty],
+                Origin::CutType(5),
+            )),
+            Some(5)
+        );
+        assert_eq!(
+            cut_type_payload_id(&Payload::Tag(todo, Origin::Staged(8))),
+            None
+        );
+
+        assert!(!should_auto_demote_stage_drop(&Zone::Stage));
+        assert!(!should_auto_demote_stage_drop(&Zone::Trash));
+        assert!(should_auto_demote_stage_drop(&Zone::Query));
+        assert!(should_auto_demote_stage_drop(&Zone::Center));
+        assert!(should_auto_demote_stage_drop(&Zone::Item(ItemId::Stored(
+            1
+        ))));
+        assert!(should_auto_demote_stage_drop(&Zone::SideTypeTab));
+        assert!(should_auto_demote_stage_drop(&Zone::SideFinder));
+        assert!(should_auto_demote_stage_drop(&Zone::SideSelected));
+        assert!(should_auto_demote_stage_drop(&Zone::Side));
+        assert!(should_auto_demote_stage_drop(&Zone::Chip(
+            proj,
+            Origin::Inspector,
+        )));
+        assert!(should_auto_demote_stage_drop(&Zone::Home));
+        assert!(should_auto_demote_stage_drop(&Zone::Pinned(None)));
+        assert!(should_auto_demote_stage_drop(&Zone::Favorites));
+    }
+
+    #[test]
+    fn should_auto_clear_finder_drop_excludes_right_pane_zones() {
+        use super::should_auto_clear_finder_drop;
+
+        let tag = parse_tag("status:todo").unwrap();
+        assert!(!should_auto_clear_finder_drop(&Zone::Side));
+        assert!(!should_auto_clear_finder_drop(&Zone::SideSelected));
+        assert!(!should_auto_clear_finder_drop(&Zone::SideTypeTab));
+        assert!(!should_auto_clear_finder_drop(&Zone::SideFinder));
+        assert!(!should_auto_clear_finder_drop(&Zone::Chip(
+            tag,
+            Origin::Library
+        )));
+
+        assert!(should_auto_clear_finder_drop(&Zone::Query));
+        assert!(should_auto_clear_finder_drop(&Zone::Center));
+        assert!(should_auto_clear_finder_drop(&Zone::Item(ItemId::Stored(
+            1
+        ))));
+        assert!(should_auto_clear_finder_drop(&Zone::Stage));
+        assert!(should_auto_clear_finder_drop(&Zone::Trash));
+        assert!(should_auto_clear_finder_drop(&Zone::Favorites));
+        assert!(should_auto_clear_finder_drop(&Zone::Home));
     }
 }

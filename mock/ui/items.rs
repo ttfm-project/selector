@@ -17,8 +17,10 @@ use super::{
 };
 use crate::app::Msg;
 use crate::model::tags::{
-    display_name, focus_actions_for, format_tag_display, format_tag_label,
-    icon_name, item_path, item_title, parentdir, parse_tag_title, FocusAction,
+    display_name, focus_actions_for, focus_type_for_definition,
+    format_tag_display, format_tag_label, icon_name, item_path, item_title,
+    meta_wildcard_hint, parentdir, parse_tag_title, type_property_badges,
+    FocusAction,
 };
 
 const HANDLE: &str = "item-drag-handle";
@@ -183,6 +185,9 @@ fn setup_cell(
     });
     let (of, targets) = (list_item.clone(), shared.clone());
     context_menu(&cell, &shared.ctx, move |panel, tx| {
+        if dnd::is_drag_blocked() {
+            return None;
+        }
         let item = current(&of)?;
         let ids = targets.drag_targets(item.id);
         if ids.len() == 1 && item.item_kind == ItemKind::Tag {
@@ -334,12 +339,16 @@ pub struct Items {
     grid: gtk::GridView,
     column: gtk::ColumnView,
     stack: gtk::Stack,
+    preview_bar: gtk::Box,
+    preview_confirm: gtk::Button,
+    preview_detail: gtk::Label,
+    preview_active: Cell<bool>,
     create: gtk::Button,
     missing: Rc<RefCell<Option<TypedTag>>>,
     pill: gtk::Box,
     dimmer: gtk::Box,
     card: gtk::Box,
-    focused: RefCell<(Vec<Item>, Option<bool>)>,
+    focused: RefCell<(Vec<Item>, Option<bool>, Vec<String>, bool)>,
     can_page: Rc<Cell<bool>>,
 }
 
@@ -511,6 +520,25 @@ impl Items {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 6);
         root.set_hexpand(true);
         root.set_margin_top(6);
+        let preview_bar = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        preview_bar.set_widget_name("delete-preview-bar");
+        preview_bar.add_css_class("delete-preview-bar");
+        preview_bar.set_margin_start(6);
+        preview_bar.set_margin_end(8);
+        preview_bar.set_visible(false);
+        let preview_confirm = button("", tx, Msg::ConfirmDeletePreview);
+        preview_confirm.set_widget_name("delete-preview-confirm");
+        preview_confirm.add_css_class("destructive-action");
+        let preview_detail = gtk::Label::new(None);
+        preview_detail.set_widget_name("delete-preview-detail");
+        preview_detail.set_hexpand(true);
+        preview_detail.set_halign(gtk::Align::Start);
+        preview_detail.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        let preview_cancel = button("キャンセル", tx, Msg::CancelDeletePreview);
+        preview_cancel.set_widget_name("delete-preview-cancel");
+        preview_bar.append(&preview_confirm);
+        preview_bar.append(&preview_detail);
+        preview_bar.append(&preview_cancel);
         let create = gtk::Button::new();
         let missing = Rc::new(RefCell::new(None::<TypedTag>));
         let (creating, wanted) = (tx.clone(), missing.clone());
@@ -519,6 +547,7 @@ impl Items {
                 creating.emit(Msg::CreateTag(tag));
             }
         });
+        root.append(&preview_bar);
         root.append(&create);
         root.append(&overlay);
         let items = Self {
@@ -527,6 +556,10 @@ impl Items {
             grid,
             column,
             stack,
+            preview_bar,
+            preview_confirm,
+            preview_detail,
+            preview_active: Cell::new(false),
             create,
             missing,
             pill,
@@ -629,8 +662,28 @@ impl Items {
         self.pill.append(&button("選択解除 (Esc)", tx, Msg::Escape));
     }
 
+    pub fn show_delete_preview(&self, banner: Option<(&str, &str)>) {
+        self.preview_active.set(banner.is_some());
+        self.preview_bar.set_visible(banner.is_some());
+        if let Some((confirm_label, detail)) = banner {
+            self.preview_confirm.set_label(confirm_label);
+            self.preview_detail.set_text(detail);
+        }
+    }
+
     fn show_focus(&self, focused: &[Item], stage_pin: Option<bool>) {
-        let state = (focused.to_vec(), stage_pin);
+        let preview = self.preview_active.get();
+        let prop_badges = match focused {
+            [only] => focus_type_for_definition(only)
+                .map(|tag_type| {
+                    type_property_badges(
+                        &self.shared.ctx.db.type_properties(&tag_type),
+                    )
+                })
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let state = (focused.to_vec(), stage_pin, prop_badges.clone(), preview);
         if *self.focused.borrow() == state {
             return;
         }
@@ -674,6 +727,27 @@ impl Items {
             (!paths.is_empty()).then(|| (title.clone(), dnd::files(&paths)))
         });
         self.card.append(&header);
+        if !prop_badges.is_empty() {
+            let props = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            props.set_widget_name("focus-type-props");
+            props.add_css_class("focus-props");
+            props.set_halign(gtk::Align::Center);
+            for badge_text in &prop_badges {
+                let badge = gtk::Label::new(Some(badge_text));
+                badge.add_css_class("focus-prop-badge");
+                props.append(&badge);
+            }
+            self.card.append(&props);
+        }
+        if focused.len() == 1 {
+            if let Some(hint) = meta_wildcard_hint(first) {
+                let lbl = gtk::Label::new(Some(hint));
+                lbl.set_widget_name("focus-meta-hint");
+                lbl.add_css_class("dim-label");
+                lbl.set_halign(gtk::Align::Center);
+                self.card.append(&lbl);
+            }
+        }
         if is_stack {
             let list = gtk::Box::new(gtk::Orientation::Vertical, 8);
             for item in focused {
@@ -692,6 +766,9 @@ impl Items {
         let actions = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         actions.set_halign(gtk::Align::Center);
         for action in focus_actions_for(focused) {
+            if preview && !matches!(action, FocusAction::OpenExternal) {
+                continue;
+            }
             let btn = match action {
                 FocusAction::QueryReplace(q) => {
                     let b = button("↑ 検索", tx, Msg::SetQuery(q));
@@ -723,7 +800,7 @@ impl Items {
             };
             actions.append(&btn);
         }
-        if let Some(pinned) = stage_pin {
+        if let Some(pinned) = stage_pin.filter(|_| !preview) {
             let (label, tip) = if pinned {
                 ("仮置き解除", "一時配置へ戻す")
             } else {
@@ -837,6 +914,211 @@ mod tests {
             items.show(false, false, &[], None, None);
             assert!(items.stack.can_target());
             assert!(!items.dimmer.is_visible());
+        });
+    }
+
+    #[test]
+    fn show_focus_renders_properties_only_for_single_tag_or_type() {
+        crate::on_gtk_thread(|| {
+            use relm4::gtk;
+            use relm4::gtk::prelude::*;
+            use ttfm::TagType;
+
+            use super::Items;
+            use crate::app::Msg;
+            use crate::model::db::Db;
+            use crate::model::tags::{
+                parse_tag, virtual_tag_item, virtual_type_item,
+            };
+            use crate::ui::overlay::Panel;
+            use crate::ui::Ctx;
+
+            let db = Db::shared_samples();
+            let (tx, _rx) = relm4::channel::<Msg>();
+            let overlay = gtk::Overlay::new();
+            let ctx = Ctx {
+                tx,
+                db,
+                panel: Panel::new(&overlay),
+            };
+            let items = Items::new(&ctx);
+
+            let find_props = || -> Vec<String> {
+                let mut cur = items.card.first_child();
+                while let Some(child) = cur {
+                    if child.widget_name() == "focus-type-props" {
+                        let mut out = Vec::new();
+                        let mut inner = child.first_child();
+                        while let Some(badge) = inner {
+                            if let Some(lbl) =
+                                badge.downcast_ref::<gtk::Label>()
+                            {
+                                out.push(lbl.label().to_string());
+                            }
+                            inner = badge.next_sibling();
+                        }
+                        return out;
+                    }
+                    cur = child.next_sibling();
+                }
+                Vec::new()
+            };
+
+            let tag = virtual_tag_item(&parse_tag("status:todo").unwrap());
+            items.show(false, false, &[tag], None, None);
+            assert_eq!(
+                find_props(),
+                vec!["戦略: Append", "区分: ユーザー定義", "型: string"]
+            );
+
+            let builtin = virtual_type_item(&TagType::from("size"));
+            items.show(false, false, &[builtin], None, None);
+            assert_eq!(
+                find_props(),
+                vec!["戦略: 編集不可", "区分: 組み込み", "型: integer"]
+            );
+
+            items.show(false, false, &[sample_item(1)], None, None);
+            assert!(find_props().is_empty());
+
+            let stack = vec![
+                virtual_type_item(&TagType::from("size")),
+                virtual_type_item(&TagType::from("name")),
+            ];
+            items.show(false, false, &stack, None, None);
+            assert!(find_props().is_empty());
+
+            let tag_all =
+                ttfm::TypedTag::new(ttfm::types::SType::TypedTag, "*");
+            items.show(false, false, &[virtual_tag_item(&tag_all)], None, None);
+            assert!(find_props().is_empty());
+            let mut has_hint = false;
+            let mut cur = items.card.first_child();
+            while let Some(child) = cur {
+                if child.widget_name() == "focus-meta-hint" {
+                    has_hint = true;
+                }
+                cur = child.next_sibling();
+            }
+            assert!(has_hint);
+        });
+    }
+
+    #[test]
+    fn show_delete_preview_toggles_bar_and_focus_readonly_actions() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        use relm4::gtk;
+        use relm4::gtk::prelude::*;
+
+        use super::Items;
+        use crate::app::Msg;
+        use crate::model::db::Db;
+        use crate::ui::overlay::Panel;
+        use crate::ui::Ctx;
+
+        crate::on_gtk_thread(|| {
+            let db = Db::shared_samples();
+            let (tx, rx) = relm4::channel::<Msg>();
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            let sink = seen.clone();
+            glib::MainContext::default().spawn_local(async move {
+                while let Some(msg) = rx.recv().await {
+                    sink.borrow_mut().push(msg);
+                }
+            });
+            let overlay = gtk::Overlay::new();
+            let ctx = Ctx {
+                tx,
+                db,
+                panel: Panel::new(&overlay),
+            };
+            let items = Items::new(&ctx);
+            overlay.set_child(Some(&items.root));
+            let _win = crate::test_window(640, 480, &overlay);
+
+            let bar = items.preview_bar.clone();
+            assert!(!bar.is_visible());
+            assert!(bar.margin_start() >= 6);
+            assert!(bar.margin_end() >= 8);
+
+            items.show_delete_preview(Some((
+                "以下のアイテムから work:a を取り除く",
+                "対象アイテム: 2 件 / 定義削除: 1 件",
+            )));
+            items.show(false, false, &[sample_item(1)], Some(false), None);
+            assert!(bar.is_visible());
+
+            let confirm = bar
+                .first_child()
+                .and_downcast::<gtk::Button>()
+                .expect("confirm button");
+            let detail = confirm
+                .next_sibling()
+                .and_downcast::<gtk::Label>()
+                .expect("detail label");
+            let cancel = detail
+                .next_sibling()
+                .and_downcast::<gtk::Button>()
+                .expect("cancel button");
+            assert!(confirm.has_css_class("destructive-action"));
+            assert_eq!(detail.text(), "対象アイテム: 2 件 / 定義削除: 1 件");
+
+            items.show_delete_preview(Some(("更新後ラベル", "更新後詳細")));
+            assert_eq!(
+                confirm.parent().as_ref(),
+                Some(bar.upcast_ref::<gtk::Widget>())
+            );
+            assert_eq!(
+                cancel.parent().as_ref(),
+                Some(bar.upcast_ref::<gtk::Widget>())
+            );
+            assert_eq!(confirm.label().as_deref(), Some("更新後ラベル"));
+            assert_eq!(detail.text(), "更新後詳細");
+
+            let card_buttons = || -> Vec<String> {
+                let mut names = Vec::new();
+                let mut stack =
+                    vec![items.card.clone().upcast::<gtk::Widget>()];
+                while let Some(w) = stack.pop() {
+                    if let Some(b) = w.downcast_ref::<gtk::Button>() {
+                        if let Some(l) = b.label() {
+                            names.push(l.to_string());
+                        }
+                    }
+                    let mut child = w.first_child();
+                    while let Some(c) = child {
+                        stack.push(c.clone());
+                        child = c.next_sibling();
+                    }
+                }
+                names
+            };
+            let ro_btns = card_buttons();
+            assert!(ro_btns.iter().any(|l| l == "開く (Enter)"));
+            assert!(ro_btns.iter().any(|l| l == "閉じる (Esc)"));
+            assert!(!ro_btns.iter().any(|l| l == "削除"));
+            assert!(!ro_btns.iter().any(|l| l == "仮置きへ固定"));
+
+            confirm.emit_clicked();
+            cancel.emit_clicked();
+            let ctx_main = glib::MainContext::default();
+            while ctx_main.iteration(false) {}
+            let emitted = seen.borrow().clone();
+            assert!(emitted
+                .iter()
+                .any(|m| matches!(m, Msg::ConfirmDeletePreview)));
+            assert!(emitted
+                .iter()
+                .any(|m| matches!(m, Msg::CancelDeletePreview)));
+
+            items.show_delete_preview(None);
+            items.show(false, false, &[sample_item(1)], Some(false), None);
+            assert!(!bar.is_visible());
+            let rw_btns = card_buttons();
+            assert!(rw_btns.iter().any(|l| l == "削除"));
+            assert!(rw_btns.iter().any(|l| l == "仮置きへ固定"));
         });
     }
 }

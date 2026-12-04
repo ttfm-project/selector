@@ -25,7 +25,9 @@ use self::dnd::{Origin, Payload, Zone};
 use self::overlay::Panel;
 use crate::app::Msg;
 use crate::model::db::Db;
-use crate::model::tags::{tag_definition_query, type_definition_query};
+use crate::model::tags::{
+    is_meta_wildcard_tag, tag_definition_query, type_definition_query,
+};
 
 pub type Tx = relm4::Sender<Msg>;
 
@@ -113,8 +115,23 @@ pub fn tag_menu(
     removable: bool,
 ) {
     context_menu(widget, ctx, move |panel, tx| {
+        if dnd::is_drag_blocked() {
+            return Some(build_tag_menu_readonly(panel, tx, tag.clone()));
+        }
         Some(build_tag_menu(panel, tx, tag.clone(), origin, removable))
     });
+}
+
+/// Build the read-only menu for tag chips during Delete Preview Mode.
+pub fn build_tag_menu_readonly(
+    panel: &Panel,
+    tx: &Tx,
+    tag: TypedTag,
+) -> gtk::Box {
+    let menu = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    menu.append(&panel.button("フォーカス", tx, Msg::FocusTag(tag.clone())));
+    menu.append(&panel.button("コピー", tx, Msg::CopyText(tag.to_string())));
+    menu
 }
 
 /// Build the vertical menu box for tag actions (`Replace`, `Append`, `Stage`,
@@ -134,11 +151,13 @@ pub fn build_tag_menu(
         Msg::Dropped(Payload::Tag(tag.clone(), origin), Zone::Stage),
         Msg::FocusTag(tag.clone()),
     );
-    menu.append(&panel.button(
-        "アイテムとして表示",
-        tx,
-        Msg::SetQuery(tag_definition_query(&tag)),
-    ));
+    if !is_meta_wildcard_tag(&tag) {
+        menu.append(&panel.button(
+            "アイテムとして表示",
+            tx,
+            Msg::SetQuery(tag_definition_query(&tag)),
+        ));
+    }
     menu.append(&panel.button("コピー", tx, Msg::CopyText(tag.to_string())));
     if removable {
         let remove = Msg::Dropped(Payload::Tag(tag, origin), Zone::Trash);
@@ -168,9 +187,23 @@ pub fn build_type_menu(panel: &Panel, tx: &Tx, tag_type: TagType) -> gtk::Box {
     menu
 }
 
+/// Build the read-only menu for Type chips during Delete Preview Mode.
+pub fn build_type_menu_readonly(
+    panel: &Panel,
+    tx: &Tx,
+    tag_type: TagType,
+) -> gtk::Box {
+    let menu = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    menu.append(&panel.button("フォーカス", tx, Msg::FocusType(tag_type)));
+    menu
+}
+
 /// Attach the shared right-click context menu for type chips.
 pub fn type_menu(widget: &impl IsA<gtk::Widget>, ctx: &Ctx, tag_type: TagType) {
     context_menu(widget, ctx, move |panel, tx| {
+        if dnd::is_drag_blocked() {
+            return Some(build_type_menu_readonly(panel, tx, tag_type.clone()));
+        }
         Some(build_type_menu(panel, tx, tag_type.clone()))
     });
 }
@@ -250,4 +283,87 @@ pub fn stack_icon_widget(size: i32) -> gtk::DrawingArea {
         draw_stack_icon(cr, area.color(), w, h)
     });
     area
+}
+
+#[cfg(test)]
+mod tests {
+    use relm4::gtk;
+    use relm4::gtk::prelude::*;
+    use ttfm::types::SType;
+    use ttfm::{TagType, TypedTag};
+
+    use super::dnd::Origin;
+    use super::overlay::Panel;
+    use super::{
+        build_tag_menu, build_tag_menu_readonly, build_type_menu_readonly,
+    };
+    use crate::app::Msg;
+    use crate::model::tags::parse_tag;
+
+    #[test]
+    fn build_tag_menu_omits_show_as_item_for_meta_wildcards() {
+        crate::on_gtk_thread(|| {
+            let (tx, _rx) = relm4::channel::<Msg>();
+            let overlay = gtk::Overlay::new();
+            let panel = Panel::new(&overlay);
+
+            let labels = |menu: &gtk::Box| -> Vec<String> {
+                let mut out = Vec::new();
+                let mut child = menu.first_child();
+                while let Some(w) = child {
+                    if let Some(btn) = w.downcast_ref::<gtk::Button>() {
+                        out.push(btn.label().unwrap_or_default().to_string());
+                    }
+                    child = w.next_sibling();
+                }
+                out
+            };
+
+            let tag_all = TypedTag::new(SType::TypedTag, "*");
+            let type_all = TypedTag::new(SType::Type, "*");
+            let regular = parse_tag("status:todo").unwrap();
+
+            assert!(!labels(&build_tag_menu(
+                &panel,
+                &tx,
+                tag_all,
+                Origin::Library,
+                false
+            ))
+            .iter()
+            .any(|l| l == "アイテムとして表示"));
+            assert!(!labels(&build_tag_menu(
+                &panel,
+                &tx,
+                type_all,
+                Origin::Library,
+                false
+            ))
+            .iter()
+            .any(|l| l == "アイテムとして表示"));
+            assert!(labels(&build_tag_menu(
+                &panel,
+                &tx,
+                regular,
+                Origin::Library,
+                false
+            ))
+            .iter()
+            .any(|l| l == "アイテムとして表示"));
+
+            let ro_tag = labels(&build_tag_menu_readonly(
+                &panel,
+                &tx,
+                parse_tag("project:a").unwrap(),
+            ));
+            assert_eq!(ro_tag, vec!["フォーカス", "コピー"]);
+
+            let ro_type = labels(&build_type_menu_readonly(
+                &panel,
+                &tx,
+                TagType::from("project"),
+            ));
+            assert_eq!(ro_type, vec!["フォーカス"]);
+        });
+    }
 }

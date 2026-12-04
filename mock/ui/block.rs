@@ -182,6 +182,7 @@ impl BlockView {
 pub fn block(ctx: &Ctx, index: usize, token: &str) -> BlockView {
     let root = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     root.add_css_class("query-block");
+    root.add_css_class("query-chip");
     root.add_css_class(if is_paren(token) {
         "paren-chip"
     } else if is_operator(token) {
@@ -262,5 +263,113 @@ pub fn block(ctx: &Ctx, index: usize, token: &str) -> BlockView {
         label_widget,
         icon_widget,
         slot,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use relm4::gtk;
+    use relm4::gtk::prelude::*;
+
+    use super::{block, BlockView};
+    use crate::app::Msg;
+    use crate::model::db::Db;
+    use crate::ui::overlay::Panel;
+    use crate::ui::style::MOCK_CSS;
+    use crate::ui::Ctx;
+
+    struct MockCss(gtk::CssProvider);
+
+    impl MockCss {
+        fn load() -> Self {
+            let provider = gtk::CssProvider::new();
+            provider.load_from_string(MOCK_CSS);
+            gtk::style_context_add_provider_for_display(
+                &gtk::gdk::Display::default().expect("display"),
+                &provider,
+                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
+            Self(provider)
+        }
+    }
+
+    impl Drop for MockCss {
+        fn drop(&mut self) {
+            gtk::style_context_remove_provider_for_display(
+                &gtk::gdk::Display::default().expect("display"),
+                &self.0,
+            );
+        }
+    }
+
+    fn edge_points(
+        container: &gtk::Widget,
+        root: &gtk::Widget,
+    ) -> [(f32, f32); 4] {
+        let rect = root.compute_bounds(container).expect("bounds");
+        let (x, y) = (rect.x(), rect.y());
+        let (w, h) = (rect.width(), rect.height());
+        [
+            (x + 0.5, y + h / 2.0),
+            (x + w - 0.5, y + h / 2.0),
+            (x + w / 2.0, y + 0.5),
+            (x + w / 2.0, y + h - 0.5),
+        ]
+    }
+
+    fn part_button_at(
+        container: &gtk::Widget,
+        root: &gtk::Widget,
+        (x, y): (f32, f32),
+    ) -> Option<gtk::Widget> {
+        let flags = gtk::PickFlags::DEFAULT;
+        let hit = container.pick(x as f64, y as f64, flags)?;
+        std::iter::successors(Some(hit), |widget| widget.parent()).find(|w| {
+            w.is::<gtk::Button>() && w.parent().as_ref() == Some(root)
+        })
+    }
+
+    fn run_block_edges_hit_part_buttons() {
+        let _css = MockCss::load();
+        let overlay = gtk::Overlay::new();
+        let (tx, _rx) = relm4::channel::<Msg>();
+        let ctx = Ctx {
+            tx,
+            db: Db::shared_samples(),
+            panel: Panel::new(&overlay),
+        };
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        row.set_valign(gtk::Align::Center);
+        let tokens = ["status:todo", "&", "(", ")", "status:todo"];
+        let views: Vec<BlockView> = tokens
+            .iter()
+            .enumerate()
+            .map(|(index, token)| block(&ctx, index, token))
+            .collect();
+        for view in &views {
+            row.append(&view.root);
+        }
+        views[4].root.add_css_class("tag-chip-error");
+        overlay.set_child(Some(&row));
+        let _win = crate::test_window(600, 120, &overlay);
+        crate::pump_until(Duration::from_millis(200), || {
+            views.iter().all(|view| view.root.width() > 0)
+        });
+
+        let container = overlay.upcast_ref::<gtk::Widget>();
+        for (token, view) in tokens.iter().zip(&views) {
+            let root = view.root.upcast_ref::<gtk::Widget>();
+            for point in edge_points(container, root) {
+                let part = part_button_at(container, root, point);
+                assert!(part.is_some(), "{token} {point:?} misses a part");
+            }
+        }
+    }
+
+    #[test]
+    fn block_edges_hit_part_buttons() {
+        crate::on_gtk_thread(run_block_edges_hit_part_buttons);
     }
 }

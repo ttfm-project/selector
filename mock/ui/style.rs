@@ -25,29 +25,22 @@ paned.horizontal > separator:dir(ltr) {
 .tag-chip {
     padding: 3px 9px;
     border-radius: 999px;
-    background-color: rgba(53, 132, 228, 0.16);
-    border: 1px solid rgba(53, 132, 228, 0.35);
+    background-color: alpha(@theme_selected_bg_color, 0.10);
+    border: 1px solid alpha(@theme_selected_bg_color, 0.45);
     font-size: 13px;
 }
 .tag-chip:hover {
-    background-color: rgba(53, 132, 228, 0.26);
-}
-.tag-chip-selected {
-    padding: 2px 8px;
-    border-radius: 5px;
-    border: 2px solid #3584e4;
-    background-color: rgba(53, 132, 228, 0.22);
-    font-size: 13px;
+    background-color: alpha(@theme_selected_bg_color, 0.18);
 }
 .stack-chip {
     padding: 3px 9px;
     border-radius: 8px;
-    background-color: rgba(53, 132, 228, 0.18);
-    border: 1px solid rgba(53, 132, 228, 0.55);
+    background-color: alpha(@theme_selected_bg_color, 0.12);
+    border: 1px solid alpha(@theme_selected_bg_color, 0.55);
     font-size: 13px;
 }
 .stack-chip:hover {
-    background-color: rgba(53, 132, 228, 0.30);
+    background-color: alpha(@theme_selected_bg_color, 0.20);
 }
 .tag-chip-forbidden {
     padding: 3px 9px;
@@ -56,6 +49,19 @@ paned.horizontal > separator:dir(ltr) {
     background-color: rgba(120, 120, 120, 0.20);
     border: 1px solid rgba(120, 120, 120, 0.35);
     font-size: 13px;
+}
+.tag-chip-indirect {
+    opacity: 0.58;
+    background-color: alpha(currentColor, 0.04);
+    border: 1px dashed alpha(currentColor, 0.25);
+}
+.tag-chip-exact {
+    font-weight: bold;
+    background-color: alpha(@warning_color, 0.10);
+    border: 2px solid alpha(@warning_color, 0.85);
+}
+.tag-chip-exact:hover {
+    background-color: alpha(@warning_color, 0.16);
 }
 .tag-chip-query-and {
     border: 1px dashed rgba(104, 158, 132, 0.55);
@@ -70,6 +76,13 @@ paned.horizontal > separator:dir(ltr) {
 }
 .tag-chip-query-not:hover {
     background-color: rgba(176, 104, 108, 0.14);
+}
+.tag-chip-selected {
+    padding: 2px 8px;
+    border-radius: 5px;
+    border: 2px solid @theme_selected_bg_color;
+    background-color: alpha(@theme_selected_bg_color, 0.16);
+    font-size: 13px;
 }
 .tag-chip-error {
     border: 2px solid #e01b24;
@@ -136,10 +149,67 @@ paned.horizontal > separator:dir(ltr) {
 .finder-entry {
     min-height: 30px;
 }
+.finder-box.finder-active {
+    border: 1.5px solid alpha(@success_color, 0.85);
+    background-color: alpha(@success_color, 0.08);
+}
+.finder-pin {
+    min-width: 24px;
+    min-height: 24px;
+    padding: 2px;
+}
+.finder-pin.finder-pinned {
+    color: @success_color;
+    background-color: alpha(@success_color, 0.16);
+    border: 1px solid alpha(@success_color, 0.55);
+}
+.filter-results-frame {
+    border: 2px dashed alpha(@success_color, 0.70);
+    border-radius: 8px;
+    padding: 6px;
+    background-color: alpha(@success_color, 0.04);
+}
+.filter-results-heading {
+    font-size: 12px;
+    font-weight: bold;
+    color: @success_color;
+}
+.side-type-toggle {
+    min-height: 24px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: bold;
+    border: 1px solid alpha(currentColor, 0.28);
+    background-color: alpha(currentColor, 0.05);
+}
+.side-type-toggle.side-type-active {
+    border: 1.5px solid @theme_selected_bg_color;
+    background-color: alpha(@theme_selected_bg_color, 0.16);
+}
+.side-type-toggle.side-type-scissors {
+    border: 1.5px solid alpha(@warning_color, 0.85);
+    background-color: alpha(@warning_color, 0.16);
+}
 .selected-tags-frame {
     border: 2px dashed rgba(53, 132, 228, 0.85);
     border-radius: 8px;
     padding: 6px;
+}
+.cut-types-frame {
+    border: 2px dashed alpha(@warning_color, 0.70);
+    border-radius: 8px;
+    padding: 6px;
+}
+.focus-props {
+    margin-top: 2px;
+}
+.focus-prop-badge {
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 12px;
+    background-color: alpha(currentColor, 0.08);
+    border: 1px solid alpha(currentColor, 0.22);
 }
 .adder-faint {
     opacity: 0.55;
@@ -194,6 +264,58 @@ columnview > listview > row > cell {
 .block-selected {
     outline: 2px solid #3584e4;
     outline-offset: 1px;
+}
+/* Chip paint lives on part buttons: box border/padding ignore clicks */
+.query-block.query-chip,
+.query-block.query-chip:hover {
+    padding: 0;
+    border: none;
+    background-color: transparent;
+    background-image: none;
+}
+.query-chip.tag-chip > button {
+    background-color: alpha(@theme_selected_bg_color, 0.10);
+    border: 1px solid alpha(@theme_selected_bg_color, 0.45);
+    border-radius: 999px;
+}
+.query-chip.tag-chip:hover > button {
+    background-color: alpha(@theme_selected_bg_color, 0.18);
+}
+.query-chip.op-chip > button {
+    background-color: rgba(245, 194, 17, 0.22);
+    border: 1px solid rgba(245, 194, 17, 0.45);
+    border-radius: 6px;
+}
+.query-chip.op-chip:hover > button {
+    background-color: rgba(245, 194, 17, 0.32);
+}
+.query-chip.paren-chip > button {
+    background-color: rgba(145, 65, 172, 0.22);
+    border: 1px solid rgba(145, 65, 172, 0.5);
+    border-radius: 6px;
+}
+.query-chip.tag-chip-error > button {
+    background-color: rgba(224, 27, 36, 0.20);
+    border: 2px solid #e01b24;
+}
+.query-chip > button:first-child {
+    padding-left: 4px;
+}
+.query-chip > button:last-child {
+    padding-right: 4px;
+}
+.query-chip > button:not(:first-child) {
+    border-left-width: 0;
+    border-top-left-radius: 0;
+    border-bottom-left-radius: 0;
+}
+.query-chip > button:not(:last-child) {
+    border-right-width: 0;
+    border-top-right-radius: 0;
+    border-bottom-right-radius: 0;
+}
+.query-chip.paren-chip > button {
+    padding: 5px 17px;
 }
 .drag-badge {
     padding: 4px 10px;
@@ -294,21 +416,21 @@ box.focus-card {
 }
 .stage-pinned {
     font-weight: bold;
-    border: 2px solid #3584e4;
-    background-color: rgba(53, 132, 228, 0.24);
+    border: 2px solid @theme_selected_bg_color;
+    background-color: alpha(@theme_selected_bg_color, 0.16);
     padding: 2px 8px;
 }
 .stage-pinned:hover {
-    background-color: rgba(53, 132, 228, 0.34);
+    background-color: alpha(@theme_selected_bg_color, 0.24);
 }
 .stage-pane.stage-hover-muted .tag-chip:hover {
-    background-color: rgba(53, 132, 228, 0.16);
+    background-color: alpha(@theme_selected_bg_color, 0.10);
 }
 .stage-pane.stage-hover-muted .stack-chip:hover {
-    background-color: rgba(53, 132, 228, 0.18);
+    background-color: alpha(@theme_selected_bg_color, 0.12);
 }
 .stage-pane.stage-hover-muted .stage-pinned:hover {
-    background-color: rgba(53, 132, 228, 0.24);
+    background-color: alpha(@theme_selected_bg_color, 0.16);
 }
 .stage-section-label {
     font-size: 11px;
@@ -338,6 +460,28 @@ box.focus-card {
     border: 2px solid #e01b24;
     background-color: rgba(224, 27, 36, 0.18);
     color: #e01b24;
+}
+.side-trash-button.trash-drop-ready {
+    border: 1.5px solid rgba(224, 27, 36, 0.55);
+    background-color: rgba(224, 27, 36, 0.10);
+    color: #f66151;
+}
+.side-trash-button.trash-drop-ready:drop(active) {
+    border: 2px solid #e01b24;
+    background-color: rgba(224, 27, 36, 0.24);
+    color: #ff7b63;
+}
+.side-trash-button.trash-drop-forbidden .trash-base-icon {
+    opacity: 0.32;
+}
+.trash-forbidden-icon {
+    color: rgba(255, 255, 255, 0.90);
+}
+.delete-preview-bar {
+    padding: 8px 12px;
+    border-radius: 8px;
+    border: 1.5px solid rgba(224, 27, 36, 0.70);
+    background-color: rgba(224, 27, 36, 0.12);
 }
 .left-pane-toggle,
 .left-pane-icon-btn {
@@ -541,6 +685,39 @@ mod tests {
         assert!(MOCK_CSS.contains(".left-pane-header-entry"));
         assert!(!MOCK_CSS.contains(".left-pane-sep-near"));
         assert!(MOCK_CSS.contains(".tag-chip-selected"));
+        let tag_chip = rule_body(MOCK_CSS, ".tag-chip");
+        assert!(
+            tag_chip.contains("alpha(@theme_selected_bg_color, 0.10)"),
+            "{tag_chip}"
+        );
+        assert!(
+            tag_chip.contains("alpha(@theme_selected_bg_color, 0.45)"),
+            "{tag_chip}"
+        );
+        let tag_selected = rule_body(MOCK_CSS, ".tag-chip-selected");
+        assert!(
+            tag_selected.contains("2px solid @theme_selected_bg_color"),
+            "{tag_selected}"
+        );
+        assert!(
+            tag_selected.contains("alpha(@theme_selected_bg_color, 0.16)"),
+            "{tag_selected}"
+        );
+        let tag_exact = rule_body(MOCK_CSS, ".tag-chip-exact");
+        assert!(tag_exact.contains("font-weight: bold"), "{tag_exact}");
+        assert!(
+            tag_exact.contains("alpha(@warning_color, 0.10)"),
+            "{tag_exact}"
+        );
+        assert!(
+            tag_exact.contains("2px solid alpha(@warning_color, 0.85)"),
+            "{tag_exact}"
+        );
+        let cut_frame = rule_body(MOCK_CSS, ".cut-types-frame");
+        assert!(
+            cut_frame.contains("2px dashed alpha(@warning_color, 0.70)"),
+            "{cut_frame}"
+        );
         let query_and = rule_body(MOCK_CSS, ".tag-chip-query-and");
         assert!(
             query_and.contains("1px dashed rgba(104, 158, 132, 0.55)"),
@@ -592,14 +769,21 @@ mod tests {
         assert!(MOCK_CSS.contains(".stage-pin-icon"));
         let pinned = rule_body(MOCK_CSS, ".stage-pinned");
         assert!(pinned.contains("font-weight: bold"), "{pinned}");
-        assert!(pinned.contains("border: 2px solid #3584e4"), "{pinned}");
+        assert!(
+            pinned.contains("border: 2px solid @theme_selected_bg_color"),
+            "{pinned}"
+        );
+        assert!(
+            pinned.contains("alpha(@theme_selected_bg_color, 0.16)"),
+            "{pinned}"
+        );
         assert!(MOCK_CSS.contains(".stage-pinned:hover"));
         let muted_tag = rule_body(
             MOCK_CSS,
             ".stage-pane.stage-hover-muted .tag-chip:hover",
         );
         assert!(
-            muted_tag.contains("background-color: rgba(53, 132, 228, 0.16)"),
+            muted_tag.contains("alpha(@theme_selected_bg_color, 0.10)"),
             "{muted_tag}"
         );
         let muted_stack = rule_body(
@@ -607,7 +791,7 @@ mod tests {
             ".stage-pane.stage-hover-muted .stack-chip:hover",
         );
         assert!(
-            muted_stack.contains("background-color: rgba(53, 132, 228, 0.18)"),
+            muted_stack.contains("alpha(@theme_selected_bg_color, 0.12)"),
             "{muted_stack}"
         );
         let muted_pin = rule_body(
@@ -615,7 +799,7 @@ mod tests {
             ".stage-pane.stage-hover-muted .stage-pinned:hover",
         );
         assert!(
-            muted_pin.contains("background-color: rgba(53, 132, 228, 0.24)"),
+            muted_pin.contains("alpha(@theme_selected_bg_color, 0.16)"),
             "{muted_pin}"
         );
         assert!(MOCK_CSS.contains(".stage-section-label"));
@@ -639,6 +823,77 @@ mod tests {
         assert!(
             paned_sep.contains("background-position: center"),
             "{paned_sep}"
+        );
+        let finder_active = rule_body(MOCK_CSS, ".finder-box.finder-active");
+        assert!(
+            finder_active.contains("alpha(@success_color, 0.08)"),
+            "{finder_active}"
+        );
+        assert!(MOCK_CSS.contains(".finder-pin"));
+        let finder_pinned = rule_body(MOCK_CSS, ".finder-pin.finder-pinned");
+        assert!(
+            finder_pinned.contains("color: @success_color"),
+            "{finder_pinned}"
+        );
+        let filter_frame = rule_body(MOCK_CSS, ".filter-results-frame");
+        assert!(filter_frame.contains("2px dashed"), "{filter_frame}");
+        assert!(MOCK_CSS.contains(".filter-results-heading"));
+        assert!(MOCK_CSS.contains(".focus-props"));
+        let badge = rule_body(MOCK_CSS, ".focus-prop-badge");
+        assert!(badge.contains("alpha(currentColor, 0.08)"), "{badge}");
+        let indirect = rule_body(MOCK_CSS, ".tag-chip-indirect");
+        assert!(indirect.contains("opacity: 0.58"), "{indirect}");
+        assert!(MOCK_CSS.contains(".side-type-toggle"));
+        let type_active =
+            rule_body(MOCK_CSS, ".side-type-toggle.side-type-active");
+        assert!(
+            type_active.contains("alpha(@theme_selected_bg_color, 0.16)"),
+            "{type_active}"
+        );
+        let type_scissors =
+            rule_body(MOCK_CSS, ".side-type-toggle.side-type-scissors");
+        assert!(
+            type_scissors.contains("alpha(@warning_color, 0.16)"),
+            "{type_scissors}"
+        );
+        let trash_ready =
+            rule_body(MOCK_CSS, ".side-trash-button.trash-drop-ready");
+        assert!(trash_ready.contains("color: #f66151"), "{trash_ready}");
+        assert!(
+            trash_ready.contains("rgba(224, 27, 36, 0.10)"),
+            "{trash_ready}"
+        );
+        assert!(
+            trash_ready.contains("rgba(224, 27, 36, 0.55)"),
+            "{trash_ready}"
+        );
+        let trash_hover = rule_body(
+            MOCK_CSS,
+            ".side-trash-button.trash-drop-ready:drop(active)",
+        );
+        assert!(trash_hover.contains("2px solid #e01b24"), "{trash_hover}");
+        assert!(
+            trash_hover.contains("rgba(224, 27, 36, 0.24)"),
+            "{trash_hover}"
+        );
+        let trash_forbid = rule_body(
+            MOCK_CSS,
+            ".side-trash-button.trash-drop-forbidden .trash-base-icon",
+        );
+        assert!(trash_forbid.contains("opacity: 0.32"), "{trash_forbid}");
+        let forbid_icon = rule_body(MOCK_CSS, ".trash-forbidden-icon");
+        assert!(
+            forbid_icon.contains("rgba(255, 255, 255, 0.90)"),
+            "{forbid_icon}"
+        );
+        let preview_bar = rule_body(MOCK_CSS, ".delete-preview-bar");
+        assert!(
+            preview_bar.contains("rgba(224, 27, 36, 0.70)"),
+            "{preview_bar}"
+        );
+        assert!(
+            preview_bar.contains("rgba(224, 27, 36, 0.12)"),
+            "{preview_bar}"
         );
         crate::on_gtk_thread(assert_css_parses);
     }

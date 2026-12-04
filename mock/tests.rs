@@ -447,7 +447,10 @@ mod side_pane_dictionary_search {
         let started = Instant::now();
         side.show_inspector(0, Vec::new(), 1);
         side.load_more(TagList::System);
-        side.load_more(TagList::Types);
+        side.show_types_tab();
+        side.load_more(TagList::User);
+        side.load_more(TagList::System);
+        side.show_tags_tab();
 
         let all_user =
             collect_tags(|at| db.user_tag_page(&TagFilter::default(), at));
@@ -522,34 +525,20 @@ mod right_pane_unified_tabs {
             .unwrap_or_else(|| panic!("widget {name} must exist"))
     }
 
-    fn tab_buttons(inspector: &gtk::Box) -> Vec<gtk::ToggleButton> {
-        let switcher = descendants(inspector.upcast_ref())
-            .into_iter()
-            .find(|w| w.is::<gtk::StackSwitcher>())
-            .expect("StackSwitcher must exist");
-        descendants(&switcher)
-            .into_iter()
-            .filter_map(|w| w.downcast::<gtk::ToggleButton>().ok())
-            .collect()
+    fn type_toggle_button(inspector: &gtk::Box) -> gtk::ToggleButton {
+        named(inspector, "side-type-toggle")
+            .downcast::<gtk::ToggleButton>()
+            .expect("side-type-toggle must be ToggleButton")
     }
 
-    fn tab_label(button: &gtk::ToggleButton) -> String {
-        descendants(button.upcast_ref())
-            .into_iter()
-            .filter_map(|w| w.downcast::<gtk::Label>().ok())
-            .map(|l| l.label().to_string())
-            .next()
-            .unwrap_or_default()
-    }
-
-    fn finder_entries(inspector: &gtk::Box) -> (gtk::Entry, gtk::Entry) {
+    fn finder_entries(inspector: &gtk::Box) -> gtk::Entry {
         let entries: Vec<gtk::Entry> = descendants(inspector.upcast_ref())
             .into_iter()
             .filter(|w| w.has_css_class("finder-entry"))
             .filter_map(|w| w.downcast::<gtk::Entry>().ok())
             .collect();
-        assert_eq!(entries.len(), 2);
-        (entries[0].clone(), entries[1].clone())
+        assert_eq!(entries.len(), 1);
+        entries[0].clone()
     }
 
     fn tag_chips_matching(root: &gtk::Widget, text: &str) -> Vec<gtk::Widget> {
@@ -609,20 +598,15 @@ mod right_pane_unified_tabs {
         };
         let side = Side::new(&ctx);
 
-        let buttons = tab_buttons(&side.inspector);
-        let labels: Vec<String> = buttons.iter().map(tab_label).collect();
-        assert_eq!(labels, vec!["Tag", "Type"]);
-        let (tags_btn, types_btn) = (&buttons[0], &buttons[1]);
+        let type_toggle = type_toggle_button(&side.inspector);
+        assert!(!type_toggle.is_active());
         assert_eq!(side.tab(), SideTab::Tags);
 
         let tags_frame = named(&side.inspector, "selected-tags-frame");
-        let types_frame = named(&side.inspector, "selected-types-frame");
         assert!(tags_frame.has_css_class("selected-tags-frame"));
-        assert!(types_frame.has_css_class("selected-tags-frame"));
 
         side.show_inspector(0, Vec::new(), 1);
         assert!(!tags_frame.is_visible());
-        assert!(!types_frame.is_visible());
 
         let album = parse_tag("album:holiday").unwrap();
         let todo = parse_tag("status:todo").unwrap();
@@ -647,7 +631,7 @@ mod right_pane_unified_tabs {
             1
         );
 
-        let (kind_entry, label_entry) = finder_entries(&side.inspector);
+        let finder_entry = finder_entries(&side.inspector);
         let add_attach = named(&tags_frame, "side-add-attach")
             .downcast::<gtk::Button>()
             .unwrap();
@@ -656,8 +640,7 @@ mod right_pane_unified_tabs {
             .unwrap();
         assert!(!add_tag.is_ancestor(&tags_frame));
 
-        kind_entry.set_text("project");
-        label_entry.set_text("brandnew");
+        finder_entry.set_text("project:brandnew");
         side.show_inspector(1, attached.clone(), 1);
         assert!(add_attach.is_visible());
         assert!(add_tag.is_visible());
@@ -676,45 +659,43 @@ mod right_pane_unified_tabs {
             Msg::SideAdd(SideAddKind::CreateTag, t) if t == "project:brandnew"
         )));
 
-        kind_entry.set_text("project");
-        label_entry.set_text("selector");
+        finder_entry.set_text("project:selector");
         side.show_inspector(1, attached.clone(), 1);
         assert!(add_attach.is_visible());
         assert!(!add_tag.is_visible());
 
-        kind_entry.set_text("");
-        label_entry.set_text("");
-        types_btn.emit_clicked();
+        finder_entry.set_text("");
+        type_toggle.set_active(true);
         side.show_inspector(1, attached.clone(), 1);
         assert_eq!(side.tab(), SideTab::Types);
-        assert!(types_frame.is_visible());
-        assert_eq!(type_chips_matching(&types_frame, "album (").len(), 1);
-        assert_eq!(type_chips_matching(&types_frame, "status (").len(), 1);
-        assert_eq!(type_chips_matching(&types_frame, "item_kind (").len(), 1);
+        assert!(tags_frame.is_visible());
+        assert_eq!(type_chips_matching(&tags_frame, "album:").len(), 1);
+        assert_eq!(type_chips_matching(&tags_frame, "status:").len(), 1);
+        assert_eq!(type_chips_matching(&tags_frame, "item_kind:").len(), 1);
         assert_eq!(
-            type_chips_matching(side.inspector.upcast_ref(), "album (").len(),
+            type_chips_matching(side.inspector.upcast_ref(), "album:").len(),
             1
         );
         assert_eq!(
-            type_chips_matching(side.inspector.upcast_ref(), "status (").len(),
+            type_chips_matching(side.inspector.upcast_ref(), "status:").len(),
             1
         );
         assert_eq!(
-            type_chips_matching(side.inspector.upcast_ref(), "item_kind (")
+            type_chips_matching(side.inspector.upcast_ref(), "item_kind:")
                 .len(),
             1
         );
-        assert!(type_chips_matching(&types_frame, "project (").is_empty());
+        assert!(type_chips_matching(&tags_frame, "project:").is_empty());
         assert_eq!(
-            type_chips_matching(side.inspector.upcast_ref(), "project (").len(),
+            type_chips_matching(side.inspector.upcast_ref(), "project:").len(),
             1
         );
 
         let add_type = named(&side.inspector, "side-add-type")
             .downcast::<gtk::Button>()
             .unwrap();
-        assert!(!add_type.is_ancestor(&types_frame));
-        kind_entry.set_text("brandnewtype");
+        assert!(!add_type.is_ancestor(&tags_frame));
+        finder_entry.set_text("brandnewtype");
         side.show_inspector(1, attached, 1);
         assert!(add_type.is_visible());
         assert_eq!(add_type.label().as_deref(), Some("+ (brandnewtype)"));
@@ -725,28 +706,28 @@ mod right_pane_unified_tabs {
             m,
             Msg::SideAdd(SideAddKind::CreateType, t) if t == "brandnewtype"
         )));
-        kind_entry.set_text("");
+        finder_entry.set_text("");
 
         side.show_inspector(0, Vec::new(), 1);
         assert_eq!(side.tab(), SideTab::Types);
         assert!(!tags_frame.is_visible());
-        assert!(!types_frame.is_visible());
         assert_eq!(
-            type_chips_matching(side.inspector.upcast_ref(), "item_kind (")
+            type_chips_matching(side.inspector.upcast_ref(), "item_kind:")
                 .len(),
             1
         );
-        side.load_more(TagList::Types);
+        side.load_more(TagList::User);
+        side.load_more(TagList::System);
         assert_eq!(
-            type_chips_matching(side.inspector.upcast_ref(), "album (").len(),
+            type_chips_matching(side.inspector.upcast_ref(), "album:").len(),
             1
         );
         assert_eq!(
-            type_chips_matching(side.inspector.upcast_ref(), "status (").len(),
+            type_chips_matching(side.inspector.upcast_ref(), "status:").len(),
             1
         );
 
-        tags_btn.emit_clicked();
+        type_toggle.set_active(false);
         side.show_inspector(0, Vec::new(), 1);
         assert_eq!(side.tab(), SideTab::Tags);
         assert_eq!(
@@ -3419,24 +3400,31 @@ mod stage_stack_and_tag_selection {
     use ttfm::{Item, SearchOptions, TagType, TypedTag};
 
     use crate::app::{
-        blocked_by_focus, inspector_targets_for, key_action,
-        resolve_focused_items, KeyAction, Msg, StageClickOutcome, StageShelf,
-        Staged,
+        blocked_by_delete_preview, blocked_by_focus, inspector_targets_for,
+        is_click_inside_preview_area, key_action, resolve_focused_items,
+        KeyAction, Msg, StageClickOutcome, StageShelf, Staged,
     };
-    use crate::drops::{side_tag_drop_action, SideTagAction};
-    use crate::model::db::{Db, TagCursor};
+    use crate::drops::{
+        should_auto_demote_stage_drop, side_filter_drop_target,
+        side_tag_drop_action, staged_payload_id, SideTagAction,
+    };
+    use crate::model::db::{Db, TagCursor, TagFilter, TAG_PAGE};
     use crate::model::query::{analyze_query_chips, QueryBar, STAR_QUERY};
     use crate::model::tags::{
-        display_name, format_tag_display, parse_tag, virtual_tag_item,
-        virtual_type_item,
+        display_name, format_tag_display, item_all_tags, parse_tag,
+        virtual_tag_item, virtual_type_item,
     };
     use crate::model::ui_prefs::UiPrefsStore;
     use crate::test_support::TempHome;
     use crate::ui::bar::Bar;
-    use crate::ui::dnd::{Origin, Payload, Zone};
+    use crate::ui::dnd::{
+        active_drag, can_accept_drop, extract_cut_types, is_drag_blocked,
+        is_focus_active, preview_type_tab_hover, set_active_badge,
+        set_active_drag, set_focus_active, Origin, Payload, Zone,
+    };
     use crate::ui::items::Items;
     use crate::ui::overlay::Panel;
-    use crate::ui::side::Side;
+    use crate::ui::side::{Side, SideTab, TagList};
     use crate::ui::style::MOCK_CSS;
     use crate::ui::Ctx;
 
@@ -4059,17 +4047,15 @@ mod stage_stack_and_tag_selection {
         let type_0 = TagType::from(
             type_chips[0]
                 .label()
-                .split(" (")
-                .next()
-                .unwrap()
+                .strip_suffix(':')
+                .expect("type chip must end with ':'")
                 .to_string(),
         );
         let type_1 = TagType::from(
             type_chips[1]
                 .label()
-                .split(" (")
-                .next()
-                .unwrap()
+                .strip_suffix(':')
+                .expect("type chip must end with ':'")
                 .to_string(),
         );
         drain(&seen);
@@ -4122,12 +4108,7 @@ mod stage_stack_and_tag_selection {
             "{msgs:?}"
         );
 
-        let tag_tab = switcher_tab_button(&side.inspector, "Tag");
-        tag_tab
-            .downcast::<gtk::ToggleButton>()
-            .unwrap()
-            .emit_clicked();
-        side.show_inspector(0, Vec::new(), 1);
+        side.show_tags_tab();
         pump(Duration::from_millis(30));
         let chip_a2 = find_tag_chip(&side.inspector, "project:selector");
         drain(&seen);
@@ -4661,15 +4642,20 @@ mod stage_stack_and_tag_selection {
         assert!(!labels.iter().any(|l| l == "タグを外す"), "{labels:?}");
         ctx.panel.close();
 
-        // 3. Right pane: Type tab click replaces query + mouse-down + menu.
+        // 3. Right pane: Type mode click replaces query + mouse-down + menu.
         let target_type = ctx
             .db
-            .type_page("", TagCursor::default())
+            .type_entry_page(
+                true,
+                &crate::model::db::TagFilter::default(),
+                TagCursor::default(),
+            )
             .entries
             .into_iter()
             .next()
-            .expect("page 1 must contain at least one type");
-        let type_prefix = format!("{target_type} (");
+            .expect("page 1 must contain at least one type")
+            .tag_type;
+        let type_text = format!("{target_type}:");
         side.show_types_tab();
         pump(Duration::from_millis(30));
         let kind_chip = descendants(side.inspector.upcast_ref())
@@ -4677,7 +4663,7 @@ mod stage_stack_and_tag_selection {
             .find(|w| {
                 w.has_css_class("tag-chip")
                     && w.downcast_ref::<gtk::Label>()
-                        .is_some_and(|l| l.label().starts_with(&type_prefix))
+                        .is_some_and(|l| l.label() == type_text)
             })
             .expect("first page type chip must exist");
         press_chip(&kind_chip);
@@ -5501,35 +5487,6 @@ mod stage_stack_and_tag_selection {
         crate::on_gtk_thread(run_type_stack_and_tab_gestures);
     }
 
-    fn switcher_tab_button(
-        inspector: &gtk::Box,
-        label_text: &str,
-    ) -> gtk::Widget {
-        let switcher = descendants(inspector.upcast_ref())
-            .into_iter()
-            .find(|w| w.is::<gtk::StackSwitcher>())
-            .expect("StackSwitcher must exist");
-        descendants(&switcher)
-            .into_iter()
-            .find(|w| {
-                w.is::<gtk::ToggleButton>()
-                    && descendants(w).into_iter().any(|c| {
-                        c.downcast_ref::<gtk::Label>()
-                            .is_some_and(|l| l.label() == label_text)
-                    })
-            })
-            .unwrap_or_else(|| panic!("tab button '{label_text}' must exist"))
-    }
-
-    fn trigger_tab_long_press(tab: &gtk::Widget) {
-        let controllers = tab.observe_controllers();
-        let long_press = (0..controllers.n_items())
-            .filter_map(|i| controllers.item(i))
-            .find_map(|obj| obj.downcast::<gtk::GestureLongPress>().ok())
-            .expect("tab must have GestureLongPress");
-        long_press.emit_by_name::<()>("pressed", &[&4.0f64, &4.0f64]);
-    }
-
     fn prepare_drag_value(widget: &gtk::Widget) -> glib::Value {
         let controllers = widget.observe_controllers();
         let source = (0..controllers.n_items())
@@ -5754,31 +5711,61 @@ mod stage_stack_and_tag_selection {
             .iter()
             .any(|m| matches!(m, Msg::SetQuery(q) if q == "type:mood")));
 
-        // 4. Tab long-press replaces query; dragging tab to QueryBar appends.
-        let tags_tab = switcher_tab_button(&side.inspector, "Tag");
-        let types_tab = switcher_tab_button(&side.inspector, "Type");
-        trigger_tab_long_press(&tags_tab);
-        trigger_tab_long_press(&types_tab);
-        let msgs = drain(&seen);
-        assert!(msgs
-            .iter()
-            .any(|m| matches!(m, Msg::SetQuery(q) if q == "tag:*")));
-        assert!(msgs
-            .iter()
-            .any(|m| matches!(m, Msg::SetQuery(q) if q == "type:*")));
+        // 4. Meta wildcards (tag:* / type:*) appear in System, omit
+        // "アイテムとして表示", and drag cleanly to QueryBar.
+        let tag_star = parse_tag("tag:*").unwrap();
+        let type_star = parse_tag("type:*").unwrap();
+        side.show_tags_tab();
+        side.apply_finder_filter("tag:*");
+        pump(Duration::from_millis(20));
+        let tag_star_chip = find_tag_chip(&side.inspector, "tag:*");
+        right_click_widget(&tag_star_chip);
+        pump(Duration::from_millis(20));
+        assert_eq!(
+            panel_button_labels(&overlay),
+            vec![
+                "クエリ入れ替え (↑)",
+                "クエリへ & 追加",
+                "下ペインへ仮置き",
+                "詳細を表示",
+                "コピー",
+            ]
+        );
+        ctx.panel.close();
 
-        let tag_drag = prepare_drag_value(&tags_tab);
+        drain(&seen);
+        click_chip(&tag_star_chip);
+        let msgs = drain(&seen);
+        assert!(msgs.iter().any(|m| matches!(
+            m,
+            Msg::ReplaceQueryTags(tags) if tags == &[tag_star.clone()]
+        )));
+
+        let tag_drag = prepare_drag_value(&tag_star_chip);
         drop_value_on_query_bar(&bar, &tag_drag);
-        let type_drag = prepare_drag_value(&types_tab);
+
+        side.apply_finder_filter("type:*");
+        pump(Duration::from_millis(20));
+        let type_star_chip = find_tag_chip(&side.inspector, "type:*");
+        right_click_widget(&type_star_chip);
+        pump(Duration::from_millis(20));
+        assert!(!panel_button_labels(&overlay)
+            .iter()
+            .any(|l| l == "アイテムとして表示"));
+        ctx.panel.close();
+
+        let type_drag = prepare_drag_value(&type_star_chip);
         drop_value_on_query_bar(&bar, &type_drag);
         let msgs = drain(&seen);
         assert!(msgs.iter().any(|m| matches!(
             m,
-            Msg::Dropped(Payload::Operand(q), Zone::Query) if q == "tag:*"
+            Msg::Dropped(Payload::Tag(t, Origin::Library), Zone::Query)
+                if *t == tag_star
         )));
         assert!(msgs.iter().any(|m| matches!(
             m,
-            Msg::Dropped(Payload::Operand(q), Zone::Query) if q == "type:*"
+            Msg::Dropped(Payload::Tag(t, Origin::Library), Zone::Query)
+                if *t == type_star
         )));
     }
 
@@ -6165,15 +6152,13 @@ mod stage_stack_and_tag_selection {
         assert_eq!(type_chips.len(), 2);
         let type_0 = type_chips[0]
             .label()
-            .split(" (")
-            .next()
-            .unwrap()
+            .strip_suffix(':')
+            .expect("type chip must end with ':'")
             .to_string();
         let type_1 = type_chips[1]
             .label()
-            .split(" (")
-            .next()
-            .unwrap()
+            .strip_suffix(':')
+            .expect("type chip must end with ':'")
             .to_string();
         let t0_chip: gtk::Widget = type_chips[0].clone().upcast();
         let t1_chip: gtk::Widget = type_chips[1].clone().upcast();
@@ -6513,13 +6498,13 @@ mod stage_stack_and_tag_selection {
             .expect("attached status:todo chip must exist");
         assert!(!attached_todo.is_mapped());
 
-        let entries: Vec<gtk::Entry> = descendants(side.inspector.upcast_ref())
+        let finder_entry = descendants(side.inspector.upcast_ref())
             .into_iter()
+            .filter(|w| w.has_css_class("finder-entry"))
             .filter_map(|w| w.downcast::<gtk::Entry>().ok())
-            .collect();
-        let (kind_entry, label_entry) = (&entries[0], &entries[1]);
-        kind_entry.set_text("project");
-        label_entry.set_text("brandnew");
+            .next()
+            .expect("single finder-entry must exist");
+        finder_entry.set_text("project:brandnew");
         side.show_inspector(1, attached.clone(), 1);
         pump(Duration::from_millis(20));
         let add_attach = named_widget(&tags_frame, "side-add-attach");
@@ -6528,8 +6513,7 @@ mod stage_stack_and_tag_selection {
         assert!(!add_attach.is_ancestor(&exp_body));
 
         // 4. Drag over visible tags skips collapsed attached chips.
-        kind_entry.set_text("");
-        label_entry.set_text("");
+        finder_entry.set_text("");
         side.show_inspector(1, attached.clone(), 1);
         pump(Duration::from_millis(20));
         let attached_todo = descendants(&exp_body)
@@ -6566,25 +6550,21 @@ mod stage_stack_and_tag_selection {
         assert!(lib_chip.has_css_class("tag-chip-selected"));
         assert!(!attached_todo.has_css_class("tag-chip-selected"));
 
-        // 5. Type tab selected-types-expander starts expanded & collapses.
+        // 5. Type mode reuses #selected-tags-expander and keeps heading.
+        tags_exp.set_expanded(true);
         side.show_types_tab();
         side.show_inspector(1, attached, 1);
         pump(Duration::from_millis(20));
-        let types_frame = named_widget(&side.inspector, "selected-types-frame");
-        let types_exp = named_widget(&types_frame, "selected-types-expander")
-            .downcast::<gtk::Expander>()
-            .expect("selected types expander must exist");
-        assert!(types_exp.is_expanded());
-        let types_lbl = types_exp.label().unwrap_or_default();
+        assert!(tags_exp.is_expanded());
+        let types_lbl = tags_exp.label().unwrap_or_default();
         assert!(types_lbl.contains("1 件") && types_lbl.contains("3"));
-        types_exp.set_expanded(false);
+        tags_exp.set_expanded(false);
         pump(Duration::from_millis(10));
-        assert!(!types_exp.is_expanded());
+        assert!(!tags_exp.is_expanded());
 
-        // 6. Exiting focus resets both expanders to expanded.
+        // 6. Exiting focus resets the selected expander to expanded.
         side.set_focused(false);
         assert!(tags_exp.is_expanded());
-        assert!(types_exp.is_expanded());
 
         // 7. Inspector targets exist only while focused.
         let id1 = ItemId::Stored(10);
@@ -6745,5 +6725,1515 @@ mod stage_stack_and_tag_selection {
             side_tag_drop_action(&ins_p, true),
             Some(SideTagAction::Ignore)
         );
+    }
+
+    #[test]
+    fn fixed_and_intrinsic_attributes_appear_in_selected_frame_and_system_list()
+    {
+        crate::on_gtk_thread(run_fixed_intrinsic_attributes);
+    }
+
+    fn run_fixed_intrinsic_attributes() {
+        use std::path::Path;
+        use ttfm::edit::confirm::{
+            ConfirmPrompt, ConfirmSummary, ConflictChoice, HardlinkChoice,
+            ReplaceChoice, TargetConflict,
+        };
+        use ttfm::edit::{FsMove, QueryType};
+        use ttfm::types::Label;
+
+        struct Yes;
+        impl ConfirmPrompt for Yes {
+            fn ask_confirmation(
+                &mut self,
+                _: &ConfirmSummary,
+            ) -> anyhow::Result<bool> {
+                Ok(true)
+            }
+            fn ask_replace_resolution(
+                &mut self,
+                _: &ItemId,
+                _: &TagType,
+                c: &[Label],
+            ) -> anyhow::Result<ReplaceChoice> {
+                Ok(ReplaceChoice {
+                    label: c[0].clone(),
+                    for_all: true,
+                })
+            }
+            fn ask_conflict_resolution(
+                &mut self,
+                _: &ItemId,
+                _: &Path,
+                _: TargetConflict,
+            ) -> anyhow::Result<ConflictChoice> {
+                Ok(ConflictChoice::Skip)
+            }
+            fn ask_hardlink_resolution(
+                &mut self,
+                _: &ItemId,
+                _: &[FsMove],
+            ) -> anyhow::Result<HardlinkChoice> {
+                Ok(HardlinkChoice::All)
+            }
+            fn ask_mkdir_confirmation(
+                &mut self,
+                _: &Path,
+            ) -> anyhow::Result<bool> {
+                Ok(true)
+            }
+        }
+
+        let (ctx, overlay, _seen) = setup_mutable();
+        let side = Side::new(&ctx);
+        overlay.set_child(Some(&side.inspector));
+        let _win = crate::test_window(360, 680, &overlay);
+
+        let item = ctx.db.items("name:main.rs").unwrap()[0].clone();
+        let all_tags = item_all_tags(&item);
+        let has_type =
+            |t: &str| all_tags.iter().any(|tag| tag.tag_type().as_str() == t);
+        for req in ["item_id", "item_kind", "origin", "rank", "size", "mtime"] {
+            assert!(has_type(req), "missing {req} in {all_tags:?}");
+        }
+        let mut texts: Vec<String> =
+            all_tags.iter().map(|t| t.to_string()).collect();
+        texts.sort();
+        let mut dedup = texts.clone();
+        dedup.dedup();
+        assert_eq!(texts.len(), dedup.len(), "duplicate tags in item_all_tags");
+
+        let counts: Vec<(TypedTag, usize)> =
+            all_tags.iter().cloned().map(|t| (t, 1)).collect();
+        side.set_focused(true);
+        side.show_inspector(1, counts, 1);
+        pump(Duration::from_millis(30));
+
+        let tags_frame = named_widget(&side.inspector, "selected-tags-frame");
+        let chip_by_prefix = |prefix: &str| -> gtk::Widget {
+            descendants(&tags_frame)
+                .into_iter()
+                .find(|w| {
+                    (w.has_css_class("tag-chip")
+                        || w.has_css_class("tag-chip-forbidden"))
+                        && w.tooltip_text()
+                            .is_some_and(|t| t.starts_with(prefix))
+                })
+                .unwrap_or_else(|| panic!("missing chip {prefix}"))
+        };
+
+        for prefix in [
+            "item_id:",
+            "item_kind:",
+            "origin:",
+            "size:",
+            "mtime:",
+            "path:",
+        ] {
+            let chip = chip_by_prefix(prefix);
+            assert!(
+                chip.has_css_class("tag-chip-forbidden"),
+                "{prefix} must have tag-chip-forbidden"
+            );
+            right_click_widget(&chip);
+            pump(Duration::from_millis(15));
+            let labels = panel_button_labels(&overlay);
+            assert!(
+                !labels.contains(&"タグを外す".to_string()),
+                "{prefix} menu must omit untag: {labels:?}"
+            );
+            ctx.panel.close();
+        }
+        let rank_chip = chip_by_prefix("rank:");
+        assert!(rank_chip.has_css_class("tag-chip"));
+        assert!(!rank_chip.has_css_class("tag-chip-forbidden"));
+
+        side.show_types_tab();
+        side.show_inspector(
+            1,
+            all_tags.iter().cloned().map(|t| (t, 1)).collect(),
+            1,
+        );
+        pump(Duration::from_millis(20));
+        let types_frame = named_widget(&side.inspector, "selected-tags-frame");
+        let type_labels = visible_label_texts(&types_frame);
+        for req in ["item_id", "item_kind", "origin", "rank", "size", "mtime"] {
+            assert!(
+                type_labels.iter().any(|l| l.starts_with(req)),
+                "missing type {req} in {type_labels:?}"
+            );
+        }
+
+        let mut sys_texts = Vec::new();
+        let mut cursor = Some(TagCursor::default());
+        while let Some(at) = cursor {
+            let page = ctx.db.system_tag_page(&TagFilter::default(), at);
+            sys_texts.extend(page.entries.iter().map(|t| t.to_string()));
+            cursor = page.next;
+        }
+        assert!(sys_texts.contains(&"item_kind:file".to_string()));
+        assert!(sys_texts.contains(&"origin:file".to_string()));
+        assert!(sys_texts.contains(&"rank:0".to_string()));
+        assert!(sys_texts.iter().any(|s| s.starts_with("item_id:")));
+        assert!(sys_texts.iter().any(|s| s.starts_with("size:")));
+        assert!(sys_texts.iter().any(|s| s.starts_with("mtime:")));
+
+        let mut yes = Yes;
+        ctx.db
+            .edit("name:main.rs", Some("rank:5"), QueryType::Tag, &mut yes)
+            .unwrap();
+        let rank_page = ctx
+            .db
+            .system_tag_page(&TagFilter::new("rank", ""), TagCursor::default());
+        let ranks: Vec<String> =
+            rank_page.entries.iter().map(|t| t.to_string()).collect();
+        assert!(ranks.contains(&"rank:0".to_string()), "{ranks:?}");
+        assert!(ranks.contains(&"rank:5".to_string()), "{ranks:?}");
+    }
+
+    #[test]
+    fn drop_targets_reject_disallowed_payloads_before_drop() {
+        crate::on_gtk_thread(run_drop_targets_pre_accept);
+    }
+
+    fn run_drop_targets_pre_accept() {
+        let (ctx, overlay, _seen) = setup();
+        let side = Side::new(&ctx);
+        overlay.set_child(Some(&side.inspector));
+        let _win = crate::test_window(360, 680, &overlay);
+
+        side.set_focused(true);
+        assert!(is_focus_active());
+        side.set_focused(false);
+        assert!(!is_focus_active());
+        set_focus_active(true);
+        assert!(is_focus_active());
+        set_focus_active(false);
+        assert!(!is_focus_active());
+
+        let todo = parse_tag("status:todo").unwrap();
+        let proj = parse_tag("project:selector").unwrap();
+        let path_tag = parse_tag("path:/tmp/a").unwrap();
+        let item_id_tag = parse_tag("item_id:1").unwrap();
+        let size_tag = parse_tag("size:100").unwrap();
+        let item_p = Payload::Items(vec![ItemId::Stored(1)]);
+        let lib_todo = Payload::Tag(todo.clone(), Origin::Library);
+        let ins_todo = Payload::Tag(todo.clone(), Origin::Inspector);
+        let ins_path = Payload::Tag(path_tag, Origin::Inspector);
+        let ins_id = Payload::Tag(item_id_tag.clone(), Origin::Inspector);
+        let lib_size = Payload::Tag(size_tag.clone(), Origin::Library);
+        let type_p = Payload::Type(TagType::from("status"), Origin::Library);
+        let sys_type_p = Payload::Type(TagType::from("size"), Origin::Library);
+        let query_p = Payload::Query("status:todo".into());
+        let staged_p = Payload::StagedItems(1, vec![ItemId::Stored(1)]);
+
+        set_active_drag(Some(lib_todo.clone()));
+        assert_eq!(active_drag().as_ref(), Some(&lib_todo));
+
+        // Tag-on-tag chip rejects Tag, accepts Items when editable.
+        let edit_chip = Zone::Chip(proj, Origin::Inspector);
+        let ro_chip = Zone::Chip(size_tag, Origin::Inspector);
+        assert!(can_accept_drop(&item_p, &edit_chip, true));
+        assert!(can_accept_drop(&staged_p, &edit_chip, false));
+        assert!(!can_accept_drop(&lib_todo, &edit_chip, true));
+        assert!(!can_accept_drop(&ins_todo, &edit_chip, true));
+        assert!(!can_accept_drop(&item_p, &ro_chip, true));
+
+        // Selected frame & unselected area rules.
+        assert!(can_accept_drop(&lib_todo, &Zone::SideSelected, true));
+        assert!(!can_accept_drop(&lib_todo, &Zone::SideSelected, false));
+        assert!(!can_accept_drop(&ins_todo, &Zone::SideSelected, true));
+        assert!(!can_accept_drop(&lib_size, &Zone::SideSelected, true));
+        assert!(!can_accept_drop(&type_p, &Zone::SideSelected, true));
+
+        assert!(can_accept_drop(&ins_todo, &Zone::Side, true));
+        assert!(!can_accept_drop(&ins_todo, &Zone::Side, false));
+        assert!(!can_accept_drop(&ins_path, &Zone::Side, true));
+        assert!(!can_accept_drop(&ins_id, &Zone::Side, true));
+        assert!(!can_accept_drop(&lib_todo, &Zone::Side, true));
+
+        // Trash, Center, Stage, and locked Query.
+        assert!(can_accept_drop(&item_p, &Zone::Trash, false));
+        assert!(can_accept_drop(&ins_todo, &Zone::Trash, true));
+        assert!(!can_accept_drop(&ins_path, &Zone::Trash, true));
+        assert!(!can_accept_drop(&ins_id, &Zone::Trash, true));
+        assert!(can_accept_drop(&lib_todo, &Zone::Trash, false));
+        assert!(!can_accept_drop(&lib_size, &Zone::Trash, false));
+        assert!(can_accept_drop(&type_p, &Zone::Trash, false));
+        assert!(!can_accept_drop(&sys_type_p, &Zone::Trash, false));
+        assert!(!can_accept_drop(&query_p, &Zone::Trash, false));
+
+        assert!(can_accept_drop(&lib_todo, &Zone::Center, false));
+        assert!(!can_accept_drop(&type_p, &Zone::Center, false));
+        assert!(!can_accept_drop(&lib_size, &Zone::Center, false));
+
+        assert!(can_accept_drop(&lib_todo, &Zone::Stage, false));
+        assert!(can_accept_drop(&type_p, &Zone::Stage, false));
+        assert!(!can_accept_drop(&query_p, &Zone::Stage, false));
+
+        assert!(can_accept_drop(&lib_todo, &Zone::Query, false));
+        assert!(!can_accept_drop(&lib_todo, &Zone::Query, true));
+
+        set_active_drag(None);
+        assert!(active_drag().is_none());
+    }
+
+    #[test]
+    fn type_chips_use_colon_and_tab_finder_dnd_filters_with_exact_highlight() {
+        crate::on_gtk_thread(run_type_chips_and_tab_finder_dnd);
+    }
+
+    fn run_type_chips_and_tab_finder_dnd() {
+        use relm4::gtk::glib::translate::ToGlibPtr;
+
+        let emit_drop = |widget: &gtk::Widget, payload: Payload| {
+            let provider = crate::ui::dnd::provider(payload, &[]);
+            let ty = *provider
+                .formats()
+                .types()
+                .iter()
+                .find(|t| t.name() == "SelectorPayload")
+                .expect("provider must contain SelectorPayload");
+            let val = provider.value(ty).expect("provider value");
+            let ctrls = widget.observe_controllers();
+            let target = (0..ctrls.n_items())
+                .filter_map(|i| ctrls.item(i))
+                .find_map(|o| o.downcast::<gtk::DropTarget>().ok())
+                .expect("widget must have DropTarget");
+            let gval: *const glib::gobject_ffi::GValue = val.to_glib_none().0;
+            let mut accepted: glib::ffi::gboolean = 0;
+            unsafe {
+                glib::gobject_ffi::g_signal_emit_by_name(
+                    target.as_ptr().cast(),
+                    c"drop".as_ptr(),
+                    gval,
+                    4.0_f64,
+                    4.0_f64,
+                    &mut accepted,
+                );
+            }
+            assert_ne!(accepted, 0);
+        };
+
+        let (ctx, overlay, seen) = setup_mutable();
+        let todo_extra = parse_tag("status:todo_extra").unwrap();
+        assert!(ctx.db.create_tag(&todo_extra).unwrap());
+        let side = Side::new(&ctx);
+        overlay.set_child(Some(&side.inspector));
+        let _win = crate::test_window(360, 680, &overlay);
+
+        side.show_inspector(0, Vec::new(), 1);
+        pump(Duration::from_millis(25));
+
+        // 1. Type chips render with trailing colon and without strategy hints.
+        side.show_types_tab();
+        pump(Duration::from_millis(25));
+        let type_labels: Vec<gtk::Label> =
+            descendants(side.inspector.upcast_ref())
+                .into_iter()
+                .filter(|w| w.is_visible() && w.has_css_class("tag-chip"))
+                .filter_map(|w| w.downcast::<gtk::Label>().ok())
+                .collect();
+        assert!(!type_labels.is_empty());
+        for lbl in &type_labels {
+            let text = lbl.label();
+            assert!(text.ends_with(':'), "unexpected type chip label: {text}");
+            assert!(!text.contains(" ("), "unexpected strategy suffix: {text}");
+        }
+
+        let type_toggle = named_widget(&side.inspector, "side-type-toggle");
+        let finder_box = descendants(side.inspector.upcast_ref())
+            .into_iter()
+            .find(|w| w.has_css_class("finder-box"))
+            .expect("finder box must exist");
+        let entries: Vec<gtk::Entry> = descendants(&finder_box)
+            .into_iter()
+            .filter(|w| w.has_css_class("finder-entry"))
+            .filter_map(|w| w.downcast::<gtk::Entry>().ok())
+            .collect();
+        assert_eq!(entries.len(), 1);
+        let finder_entry = &entries[0];
+
+        let name_tag = parse_tag("name:README.md").unwrap();
+        let todo = parse_tag("status:todo").unwrap();
+        let proj = parse_tag("project:selector").unwrap();
+        let done = parse_tag("status:done").unwrap();
+        let many_tags = Payload::Tags(
+            vec![todo.clone(), proj, done, todo_extra],
+            Origin::Library,
+        );
+        let empty_tags = Payload::Tags(Vec::new(), Origin::Library);
+        let name_type = TagType::from("name");
+        let many_types = Payload::Types(
+            vec![name_type.clone(), TagType::from("status")],
+            Origin::Library,
+        );
+        let items = Payload::Items(vec![ItemId::Stored(1)]);
+
+        // 2. Type toggle & finder pre-accept rules.
+        let tag_lib = Payload::Tag(name_tag.clone(), Origin::Library);
+        let tag_ins = Payload::Tag(todo.clone(), Origin::Inspector);
+        let type_name_p = Payload::Type(name_type, Origin::Library);
+        let type_status_p =
+            Payload::Type(TagType::from("status"), Origin::Library);
+        assert!(can_accept_drop(&tag_lib, &Zone::SideTypeTab, false));
+        assert!(can_accept_drop(&tag_ins, &Zone::SideTypeTab, true));
+        assert!(can_accept_drop(&many_tags, &Zone::SideTypeTab, false));
+        assert!(!can_accept_drop(&empty_tags, &Zone::SideTypeTab, false));
+        assert!(!can_accept_drop(&type_name_p, &Zone::SideTypeTab, false));
+        assert!(!can_accept_drop(&items, &Zone::SideTypeTab, false));
+
+        assert!(can_accept_drop(&tag_lib, &Zone::SideFinder, false));
+        assert!(can_accept_drop(&type_name_p, &Zone::SideFinder, false));
+        assert!(!can_accept_drop(&many_tags, &Zone::SideFinder, false));
+        assert!(!can_accept_drop(&many_types, &Zone::SideFinder, false));
+        assert!(!can_accept_drop(&items, &Zone::SideFinder, false));
+
+        let cut_frame = named_widget(&side.inspector, "cut-types-frame");
+        assert!(!cut_frame.is_visible());
+
+        // 3. Tag / Tags -> Type toggle adds Type chip(s) without toggling mode
+        // or changing Finder.
+        side.show_tags_tab();
+        pump(Duration::from_millis(20));
+        drain(&seen);
+        emit_drop(&type_toggle, tag_lib.clone());
+        let msgs = drain(&seen);
+        assert!(msgs.iter().any(|m| matches!(
+            m,
+            Msg::Dropped(p, Zone::SideTypeTab) if *p == tag_lib
+        )));
+        let cut_single = extract_cut_types(&tag_lib).unwrap();
+        let cut_id_1 = side.add_cut_types(cut_single).unwrap();
+        pump(Duration::from_millis(25));
+        assert_eq!(side.tab(), SideTab::Tags);
+        assert_eq!(finder_entry.text(), "");
+        assert!(cut_frame.is_visible());
+        let single_cut_lbl = descendants(&cut_frame)
+            .into_iter()
+            .filter(|w| w.has_css_class("tag-chip"))
+            .filter_map(|w| w.downcast::<gtk::Label>().ok())
+            .next()
+            .expect("single cut type chip must exist");
+        assert_eq!(single_cut_lbl.label(), "name:");
+
+        // Multi-tag drop deduplicates types into a Type stack chip.
+        emit_drop(&type_toggle, many_tags.clone());
+        let msgs = drain(&seen);
+        assert!(msgs.iter().any(|m| matches!(
+            m,
+            Msg::Dropped(p, Zone::SideTypeTab) if *p == many_tags
+        )));
+        let cut_stack = extract_cut_types(&many_tags).unwrap();
+        assert_eq!(
+            cut_stack,
+            vec![TagType::from("status"), TagType::from("project")]
+        );
+        let cut_id_2 = side.add_cut_types(cut_stack).unwrap();
+        pump(Duration::from_millis(25));
+        let stack_chip = descendants(&cut_frame)
+            .into_iter()
+            .find(|w| w.has_css_class("stack-chip"))
+            .expect("cut Type stack chip must exist");
+        assert!(
+            descendants(&stack_chip)
+                .into_iter()
+                .filter_map(|w| w.downcast::<gtk::Label>().ok())
+                .any(|l| l.label() == "status: (+1)"),
+            "expected 'status: (+1)' inside cut stack chip"
+        );
+        assert_eq!(
+            descendants(&cut_frame)
+                .into_iter()
+                .filter(|w| w.has_css_class("tag-chip"))
+                .count(),
+            1
+        );
+
+        // Clicking cut chip stages temp types, applies query, and removes it.
+        drain(&seen);
+        press_chip(single_cut_lbl.upcast_ref());
+        click_chip(single_cut_lbl.upcast_ref());
+        let msgs = drain(&seen);
+        assert!(msgs.iter().any(|m| matches!(
+            m,
+            Msg::StageTempTypes(ts) if *ts == [TagType::from("name")]
+        )));
+        assert!(msgs.iter().any(|m| matches!(
+            m,
+            Msg::ReplaceQueryTypes(ts) if *ts == [TagType::from("name")]
+        )));
+        assert!(msgs
+            .iter()
+            .any(|m| matches!(m, Msg::RemoveCutType(id) if *id == cut_id_1)));
+        assert!(side.remove_cut_type(cut_id_1));
+        assert!(cut_frame.is_visible());
+        assert!(side.remove_cut_type(cut_id_2));
+        assert!(!cut_frame.is_visible());
+
+        // Type mode manual Finder uses 3-tier ranking: Exact, Direct, Indirect.
+        side.show_types_tab();
+        finder_entry.set_text("name");
+        side.show_inspector(0, Vec::new(), 1);
+        pump(Duration::from_millis(25));
+        let filtered_types: Vec<gtk::Label> =
+            descendants(side.inspector.upcast_ref())
+                .into_iter()
+                .filter(|w| w.is_visible() && w.has_css_class("tag-chip"))
+                .filter_map(|w| w.downcast::<gtk::Label>().ok())
+                .collect();
+        assert_eq!(filtered_types[0].label(), "name:");
+        assert!(filtered_types[0].has_css_class("tag-chip-exact"));
+        let filename_chip = filtered_types
+            .iter()
+            .find(|l| l.label() == "filename:")
+            .expect("filename: partial match must appear");
+        assert!(!filename_chip.has_css_class("tag-chip-exact"));
+        assert!(!filename_chip.has_css_class("tag-chip-indirect"));
+
+        finder_entry.set_text("todo");
+        side.show_inspector(0, Vec::new(), 1);
+        pump(Duration::from_millis(25));
+        let indirect_status = descendants(side.inspector.upcast_ref())
+            .into_iter()
+            .filter(|w| w.is_visible() && w.has_css_class("tag-chip"))
+            .filter_map(|w| w.downcast::<gtk::Label>().ok())
+            .find(|l| l.label() == "status:")
+            .expect("status: must appear via status:todo label match");
+        assert!(indirect_status.has_css_class("tag-chip-indirect"));
+        finder_entry.set_text("");
+
+        // 4. Focused Inspector tag -> Type toggle routes to SideTypeTab.
+        side.set_focused(true);
+        drain(&seen);
+        emit_drop(&type_toggle, tag_ins.clone());
+        let msgs = drain(&seen);
+        assert!(msgs.iter().any(|m| matches!(
+            m,
+            Msg::Dropped(p, Zone::SideTypeTab) if *p == tag_ins
+        )));
+        side.set_focused(false);
+
+        // 5. Type -> Finder sets "status:" and stays in current mode.
+        side.show_tags_tab();
+        drain(&seen);
+        emit_drop(&finder_box, type_status_p.clone());
+        let msgs = drain(&seen);
+        assert!(msgs.iter().any(|m| matches!(
+            m,
+            Msg::Dropped(p, Zone::SideFinder) if *p == type_status_p
+        )));
+        let query =
+            side_filter_drop_target(&type_status_p, &Zone::SideFinder).unwrap();
+        side.apply_finder_filter(&query);
+        pump(Duration::from_millis(25));
+        assert_eq!(side.tab(), SideTab::Tags);
+        assert_eq!(finder_entry.text(), "status:");
+
+        // 6. Tag -> Finder sets "status:todo", keeps current mode, and
+        // highlights exact matches first.
+        side.show_types_tab();
+        let todo_p = Payload::Tag(todo.clone(), Origin::Library);
+        drain(&seen);
+        emit_drop(&finder_box, todo_p.clone());
+        let msgs = drain(&seen);
+        assert!(msgs.iter().any(|m| matches!(
+            m,
+            Msg::Dropped(p, Zone::SideFinder) if *p == todo_p
+        )));
+        let query =
+            side_filter_drop_target(&todo_p, &Zone::SideFinder).unwrap();
+        side.apply_finder_filter(&query);
+        pump(Duration::from_millis(25));
+        assert_eq!(side.tab(), SideTab::Types);
+        assert_eq!(finder_entry.text(), "status:todo");
+
+        side.show_tags_tab();
+        pump(Duration::from_millis(25));
+        let exact_todo = find_tag_chip(&side.inspector, "status:todo");
+        let extra_todo = find_tag_chip(&side.inspector, "status:todo_extra");
+        assert!(exact_todo.has_css_class("tag-chip-exact"));
+        assert!(!extra_todo.has_css_class("tag-chip-exact"));
+        let tag_widgets: Vec<gtk::Widget> =
+            descendants(side.inspector.upcast_ref())
+                .into_iter()
+                .filter(|w| w.is_visible() && w.has_css_class("tag-chip"))
+                .collect();
+        assert_eq!(
+            tag_widgets[0].tooltip_text().as_deref(),
+            Some("status:todo")
+        );
+
+        // Focused attached tag in #selected-tags-frame also gets exact class.
+        side.set_focused(true);
+        side.show_inspector(1, vec![(todo, 1)], 2);
+        pump(Duration::from_millis(25));
+        let frame = named_widget(&side.inspector, "selected-tags-frame");
+        let frame_todo = find_tag_chip(&side.inspector, "status:todo");
+        assert!(frame_todo.is_ancestor(&frame));
+        assert!(frame_todo.has_css_class("tag-chip-exact"));
+    }
+
+    #[test]
+    fn type_tab_scissors_icon_and_badge_preview_follow_tag_drags() {
+        crate::on_gtk_thread(run_type_tab_scissors_and_preview);
+    }
+
+    fn run_type_tab_scissors_and_preview() {
+        let (ctx, overlay, _seen) = setup();
+        let side = Side::new(&ctx);
+        overlay.set_child(Some(&side.inspector));
+        let _win = crate::test_window(360, 680, &overlay);
+        pump(Duration::from_millis(25));
+
+        let type_toggle = named_widget(&side.inspector, "side-type-toggle");
+        let stack = descendants(&type_toggle)
+            .into_iter()
+            .find_map(|w| w.downcast::<gtk::Stack>().ok())
+            .expect("type toggle stack must exist");
+        assert_eq!(stack.visible_child_name().as_deref(), Some("label"));
+        assert!(!type_toggle.has_css_class("side-type-scissors"));
+
+        let before = type_toggle.compute_bounds(&side.inspector).unwrap();
+
+        let todo = parse_tag("status:todo").unwrap();
+        let badge = gtk::Label::new(Some("status:todo"));
+        set_active_badge(Some((badge.clone(), "status:todo".into())));
+        set_active_drag(Some(Payload::Tag(todo.clone(), Origin::Library)));
+        assert_eq!(stack.visible_child_name().as_deref(), Some("scissors"));
+        assert!(type_toggle.has_css_class("side-type-scissors"));
+        pump(Duration::from_millis(10));
+        let during_single =
+            type_toggle.compute_bounds(&side.inspector).unwrap();
+        assert!(
+            (during_single.x() - before.x()).abs() < 0.5
+                && (during_single.width() - before.width()).abs() < 0.5,
+            "Type toggle shifted: before={before:?}, during={during_single:?}"
+        );
+
+        preview_type_tab_hover(true);
+        assert_eq!(badge.label(), "status:");
+        preview_type_tab_hover(false);
+        assert_eq!(badge.label(), "status:todo");
+
+        // Stacked tag drag also shows scissors without moving toggle.
+        let proj = parse_tag("project:selector").unwrap();
+        let stack_badge = gtk::Label::new(Some("2 件のタグ"));
+        set_active_badge(Some((stack_badge.clone(), "2 件のタグ".into())));
+        set_active_drag(Some(Payload::Tags(
+            vec![todo.clone(), proj],
+            Origin::Library,
+        )));
+        assert_eq!(stack.visible_child_name().as_deref(), Some("scissors"));
+        assert!(type_toggle.has_css_class("side-type-scissors"));
+        pump(Duration::from_millis(10));
+        let during_multi = type_toggle.compute_bounds(&side.inspector).unwrap();
+        assert!((during_multi.x() - before.x()).abs() < 0.5);
+        preview_type_tab_hover(true);
+        assert_eq!(stack_badge.label(), "status: (+1)");
+        preview_type_tab_hover(false);
+        assert_eq!(stack_badge.label(), "2 件のタグ");
+
+        // Same-type tags collapse to single type preview.
+        let done = parse_tag("status:done").unwrap();
+        set_active_badge(Some((stack_badge.clone(), "2 件のタグ".into())));
+        set_active_drag(Some(Payload::Tags(vec![todo, done], Origin::Library)));
+        assert_eq!(stack.visible_child_name().as_deref(), Some("scissors"));
+        preview_type_tab_hover(true);
+        assert_eq!(stack_badge.label(), "status:");
+
+        set_active_drag(Some(Payload::Type(
+            TagType::from("status"),
+            Origin::Library,
+        )));
+        assert_eq!(stack.visible_child_name().as_deref(), Some("label"));
+        assert!(!type_toggle.has_css_class("side-type-scissors"));
+
+        set_active_drag(Some(Payload::Items(vec![ItemId::Stored(1)])));
+        assert_eq!(stack.visible_child_name().as_deref(), Some("label"));
+
+        set_active_drag(None);
+        assert_eq!(stack.visible_child_name().as_deref(), Some("label"));
+    }
+
+    #[test]
+    fn stage_pinned_items_auto_demote_on_drop_and_query_apply() {
+        crate::on_gtk_thread(run_stage_pinned_auto_demote);
+    }
+
+    fn run_stage_pinned_auto_demote() {
+        let (ctx, overlay, seen) = setup();
+        let side = Side::new(&ctx);
+        overlay.set_child(Some(&side.stage));
+        let _win = crate::test_window(900, 220, &overlay);
+
+        let mut shelf = StageShelf::default();
+        let tag = parse_tag("project:selector").unwrap();
+        let pin_id = shelf
+            .push_explicit(Staged::single_tag(tag.clone()))
+            .unwrap();
+        shelf.record_temp(Staged::single_type(TagType::from("status")));
+        side.show_stage(&shelf, false);
+        pump(Duration::from_millis(25));
+
+        let chips = stage_chip_buttons(&side.stage);
+        assert_eq!(chips.len(), 2);
+
+        // Pinned chip "アイテムとして表示" emits SetQuery + DemoteStage.
+        right_click_widget(chips[0].upcast_ref());
+        pump(Duration::from_millis(20));
+        assert_eq!(
+            panel_button_labels(&overlay),
+            vec!["固定解除", "アイテムとして表示", "コピー"]
+        );
+        drain(&seen);
+        click_panel_button(&overlay, "アイテムとして表示");
+        let msgs = drain(&seen);
+        assert!(msgs.iter().any(|m| matches!(
+            m,
+            Msg::SetQuery(q) if q == "tag:\"project:selector\""
+        )));
+        assert!(msgs
+            .iter()
+            .any(|m| matches!(m, Msg::DemoteStage(id) if *id == pin_id)));
+
+        // Temp chip "アイテムとして表示" does not emit DemoteStage.
+        right_click_widget(chips[1].upcast_ref());
+        pump(Duration::from_millis(20));
+        drain(&seen);
+        click_panel_button(&overlay, "アイテムとして表示");
+        let msgs = drain(&seen);
+        assert!(msgs
+            .iter()
+            .any(|m| matches!(m, Msg::SetQuery(q) if q == "type:status")));
+        assert!(!msgs.iter().any(|m| matches!(m, Msg::DemoteStage(_))));
+
+        // Drop helpers keep Stage/Trash and auto-demote all other zones.
+        let p = Payload::Tag(tag.clone(), Origin::Staged(pin_id));
+        assert_eq!(staged_payload_id(&p), Some(pin_id));
+        assert!(!should_auto_demote_stage_drop(&Zone::Stage));
+        assert!(!should_auto_demote_stage_drop(&Zone::Trash));
+        assert!(should_auto_demote_stage_drop(&Zone::Query));
+        assert!(should_auto_demote_stage_drop(&Zone::Center));
+        assert!(should_auto_demote_stage_drop(&Zone::SideTypeTab));
+        assert!(shelf.demote_staged(&Staged::single_tag(tag)));
+        assert!(!shelf.is_explicit(pin_id));
+        assert_eq!(shelf.temp()[0].id, pin_id);
+        assert_eq!(shelf.temp()[0].rank, 15);
+    }
+
+    #[test]
+    fn focus_card_shows_type_properties_only_for_tag_and_type_definitions() {
+        crate::on_gtk_thread(run_focus_card_type_properties);
+    }
+
+    fn run_focus_card_type_properties() {
+        use std::path::Path;
+        use ttfm::edit::confirm::{
+            ConfirmPrompt, ConfirmSummary, ConflictChoice, HardlinkChoice,
+            ReplaceChoice, TargetConflict,
+        };
+        use ttfm::edit::{FsMove, QueryType};
+        use ttfm::types::Label;
+
+        struct Yes;
+        impl ConfirmPrompt for Yes {
+            fn ask_confirmation(
+                &mut self,
+                _: &ConfirmSummary,
+            ) -> anyhow::Result<bool> {
+                Ok(true)
+            }
+            fn ask_replace_resolution(
+                &mut self,
+                _: &ItemId,
+                _: &TagType,
+                c: &[Label],
+            ) -> anyhow::Result<ReplaceChoice> {
+                Ok(ReplaceChoice {
+                    label: c[0].clone(),
+                    for_all: true,
+                })
+            }
+            fn ask_conflict_resolution(
+                &mut self,
+                _: &ItemId,
+                _: &Path,
+                _: TargetConflict,
+            ) -> anyhow::Result<ConflictChoice> {
+                Ok(ConflictChoice::Skip)
+            }
+            fn ask_hardlink_resolution(
+                &mut self,
+                _: &ItemId,
+                _: &[FsMove],
+            ) -> anyhow::Result<HardlinkChoice> {
+                Ok(HardlinkChoice::All)
+            }
+            fn ask_mkdir_confirmation(
+                &mut self,
+                _: &Path,
+            ) -> anyhow::Result<bool> {
+                Ok(true)
+            }
+        }
+
+        let (ctx, overlay, _seen) = setup_mutable();
+        let items_ui = Items::new(&ctx);
+        overlay.set_child(Some(&items_ui.root));
+        let _win = crate::test_window(900, 600, &overlay);
+
+        let prop_badges = || -> Option<Vec<String>> {
+            let props = descendants(items_ui.root.upcast_ref())
+                .into_iter()
+                .find(|w| w.widget_name() == "focus-type-props")?;
+            let labels = descendants(&props)
+                .into_iter()
+                .filter_map(|w| w.downcast::<gtk::Label>().ok())
+                .map(|l| l.label().to_string())
+                .collect();
+            Some(labels)
+        };
+
+        let size_item = virtual_type_item(&TagType::from("size"));
+        items_ui.show(false, false, &[size_item], None, None);
+        pump(Duration::from_millis(20));
+        assert_eq!(
+            prop_badges().as_deref(),
+            Some(
+                [
+                    "戦略: 編集不可".to_string(),
+                    "区分: 組み込み".to_string(),
+                    "型: integer".to_string(),
+                ]
+                .as_slice()
+            )
+        );
+
+        let filename_item = virtual_type_item(&TagType::from("filename"));
+        items_ui.show(false, false, &[filename_item], None, None);
+        pump(Duration::from_millis(20));
+        assert_eq!(
+            prop_badges().as_deref(),
+            Some(
+                [
+                    "戦略: Relocate".to_string(),
+                    "区分: 組み込み".to_string(),
+                    "型: string".to_string(),
+                ]
+                .as_slice()
+            )
+        );
+
+        let proj_item = virtual_type_item(&TagType::from("project"));
+        items_ui.show(
+            false,
+            false,
+            std::slice::from_ref(&proj_item),
+            None,
+            None,
+        );
+        pump(Duration::from_millis(20));
+        assert_eq!(
+            prop_badges().as_deref(),
+            Some(
+                [
+                    "戦略: Append".to_string(),
+                    "区分: ユーザー定義".to_string(),
+                    "型: string".to_string(),
+                ]
+                .as_slice()
+            )
+        );
+
+        let mut yes = Yes;
+        ctx.db
+            .edit(
+                "type:project",
+                Some("strategy:replace"),
+                QueryType::Tag,
+                &mut yes,
+            )
+            .unwrap();
+        let proj_updated = ctx
+            .db
+            .find_type_item(&TagType::from("project"))
+            .unwrap_or(proj_item);
+        items_ui.show(false, false, &[proj_updated], None, None);
+        pump(Duration::from_millis(20));
+        let updated_badges = prop_badges().unwrap();
+        assert!(updated_badges.contains(&"戦略: Replace".to_string()));
+        assert!(updated_badges.contains(&"区分: ユーザー定義".to_string()));
+
+        let tag_item = virtual_tag_item(&parse_tag("status:todo").unwrap());
+        items_ui.show(false, false, &[tag_item], None, None);
+        pump(Duration::from_millis(20));
+        let tag_badges = prop_badges().unwrap();
+        assert!(tag_badges.contains(&"戦略: Append".to_string()));
+        assert!(tag_badges.contains(&"区分: ユーザー定義".to_string()));
+
+        let file_item = ctx.db.items("name:main.rs").unwrap()[0].clone();
+        items_ui.show(false, false, &[file_item], None, None);
+        pump(Duration::from_millis(20));
+        assert_eq!(prop_badges(), None);
+
+        let type_stack = vec![
+            virtual_type_item(&TagType::from("project")),
+            virtual_type_item(&TagType::from("status")),
+        ];
+        items_ui.show(false, false, &type_stack, None, None);
+        pump(Duration::from_millis(20));
+        assert_eq!(prop_badges(), None);
+    }
+
+    #[test]
+    fn right_pane_finder_shows_filter_frame_pin_ghost_and_auto_clears() {
+        crate::on_gtk_thread(run_right_pane_finder_ux);
+    }
+
+    fn run_right_pane_finder_ux() {
+        let (ctx, overlay, _seen) = setup();
+        let side = Side::new(&ctx);
+        overlay.set_child(Some(&side.inspector));
+        let _win = crate::test_window(360, 680, &overlay);
+
+        let finder_box = descendants(side.inspector.upcast_ref())
+            .into_iter()
+            .find(|w| w.has_css_class("finder-box"))
+            .expect("finder box must exist");
+        let pin_btn = named_widget(&finder_box, "finder-pin")
+            .downcast::<gtk::ToggleButton>()
+            .expect("finder pin toggle must exist");
+        assert_eq!(pin_btn.icon_name().as_deref(), Some("view-pin-symbolic"));
+        assert_eq!(pin_btn.tooltip_text().as_deref(), Some("絞り込みを固定"));
+        let entries: Vec<gtk::Entry> = descendants(&finder_box)
+            .into_iter()
+            .filter(|w| w.has_css_class("finder-entry"))
+            .filter_map(|w| w.downcast::<gtk::Entry>().ok())
+            .collect();
+        assert_eq!(entries.len(), 1);
+        let finder_entry = &entries[0];
+        assert!(!descendants(&finder_box).into_iter().any(|w| {
+            w.downcast::<gtk::Button>().ok().is_some_and(|b| {
+                b.icon_name().as_deref() == Some("edit-clear-symbolic")
+            })
+        }));
+
+        let filter_frame = named_widget(&side.inspector, "side-filter-frame");
+        let filter_heading =
+            named_widget(&side.inspector, "side-filter-heading")
+                .downcast::<gtk::Label>()
+                .unwrap();
+        let type_toggle = named_widget(&side.inspector, "side-type-toggle");
+        let trash_btn = named_widget(&side.inspector, "side-trash-button");
+        let header_row = filter_frame
+            .first_child()
+            .and_downcast::<gtk::Box>()
+            .expect("filter_frame first child must be header row");
+        assert_eq!(header_row.first_child().as_ref(), Some(&type_toggle));
+        assert_eq!(header_row.last_child().as_ref(), Some(&trash_btn));
+        assert!(!descendants(side.stage.upcast_ref())
+            .into_iter()
+            .any(|w| w.widget_name() == "side-trash-button"));
+        let cut_frame = named_widget(&side.inspector, "cut-types-frame");
+
+        assert!(!finder_box.has_css_class("finder-active"));
+        assert!(!filter_frame.has_css_class("filter-results-frame"));
+        assert!(!filter_heading.is_visible());
+
+        let attached = vec![
+            (parse_tag("status:todo").unwrap(), 1),
+            (parse_tag("status:done").unwrap(), 1),
+            (parse_tag("project:selector").unwrap(), 1),
+        ];
+        side.apply_finder_filter("status:todo");
+        side.show_inspector(1, attached.clone(), 1);
+        pump(Duration::from_millis(20));
+
+        assert!(finder_box.has_css_class("finder-active"));
+        assert!(filter_frame.has_css_class("filter-results-frame"));
+        assert!(filter_heading.is_visible());
+        assert_eq!(filter_heading.label(), "絞り込み中: status:todo");
+        let exp = named_widget(&side.inspector, "selected-tags-expander")
+            .downcast::<gtk::Expander>()
+            .unwrap();
+        let exp_lbl = exp.label().unwrap_or_default();
+        assert!(exp_lbl.contains("1/3"), "{exp_lbl}");
+        assert!(exp_lbl.contains("絞込中"), "{exp_lbl}");
+
+        side.show_types_tab();
+        side.apply_finder_filter("status:");
+        side.add_cut_types(vec![TagType::from("project")]).unwrap();
+        side.show_inspector(1, attached, 1);
+        pump(Duration::from_millis(20));
+
+        assert!(filter_frame.has_css_class("filter-results-frame"));
+        assert!(filter_heading.is_visible());
+        assert_eq!(filter_heading.label(), "絞り込み中: status:");
+        assert!(!cut_frame.is_ancestor(&filter_frame));
+
+        // Ghost re-entry uses EventControllerFocus and blank-click unfocus.
+        let ctrls = finder_entry.observe_controllers();
+        let has_focus_ctrl = (0..ctrls.n_items())
+            .filter_map(|i| ctrls.item(i))
+            .any(|c| c.is::<gtk::EventControllerFocus>());
+        assert!(has_focus_ctrl);
+
+        let click_blank_in_inspector = || {
+            let ctrls = side.inspector.observe_controllers();
+            let click = (0..ctrls.n_items())
+                .filter_map(|i| ctrls.item(i))
+                .filter_map(|c| c.downcast::<gtk::GestureClick>().ok())
+                .find(|c| {
+                    c.button() == 0
+                        && c.propagation_phase()
+                            == gtk::PropagationPhase::Capture
+                })
+                .expect("inspector must have capture unfocus GestureClick");
+            let pt = filter_frame
+                .compute_point(
+                    &side.inspector,
+                    &gtk::graphene::Point::new(
+                        12.0,
+                        (filter_frame.height() - 12).max(40) as f32,
+                    ),
+                )
+                .unwrap();
+            click.emit_by_name::<()>(
+                "pressed",
+                &[&1i32, &f64::from(pt.x()), &f64::from(pt.y())],
+            );
+        };
+
+        assert!(!crate::ui::focused_within(finder_entry));
+        assert!(finder_entry.grab_focus());
+        assert!(crate::pump_until(Duration::from_millis(120), || {
+            crate::ui::focused_within(finder_entry)
+        }));
+        assert_eq!(finder_entry.text(), "");
+        assert_eq!(finder_entry.placeholder_text().as_deref(), Some("status:"));
+        assert!(side.has_finder_filter());
+        assert!(filter_frame.has_css_class("filter-results-frame"));
+
+        click_blank_in_inspector();
+        assert!(crate::pump_until(Duration::from_millis(120), || {
+            !crate::ui::focused_within(finder_entry)
+        }));
+        assert_eq!(finder_entry.text(), "status:");
+        assert_eq!(finder_entry.placeholder_text().as_deref(), Some("*"));
+
+        assert!(!crate::ui::focused_within(finder_entry));
+        assert!(finder_entry.grab_focus());
+        assert!(crate::pump_until(Duration::from_millis(120), || {
+            crate::ui::focused_within(finder_entry)
+        }));
+        assert_eq!(finder_entry.placeholder_text().as_deref(), Some("status:"));
+        finder_entry.set_text("proj");
+        assert_eq!(finder_entry.placeholder_text().as_deref(), Some("*"));
+        pump(Duration::from_millis(280));
+        side.show_inspector(1, Vec::new(), 1);
+        assert_eq!(filter_heading.label(), "絞り込み中: proj");
+
+        click_blank_in_inspector();
+        assert!(crate::pump_until(Duration::from_millis(120), || {
+            !crate::ui::focused_within(finder_entry)
+        }));
+        assert!(!crate::ui::focused_within(finder_entry));
+        assert!(finder_entry.grab_focus());
+        assert!(crate::pump_until(Duration::from_millis(120), || {
+            crate::ui::focused_within(finder_entry)
+        }));
+        assert!(side.backspace_finder_kind_ghost_for_test());
+        side.show_inspector(0, Vec::new(), 1);
+        assert!(!side.has_finder_filter());
+        assert!(!finder_box.has_css_class("finder-active"));
+        assert!(!filter_frame.has_css_class("filter-results-frame"));
+
+        // Unpinned auto-clears; pinned stays; unpinning clears immediately.
+        side.show_tags_tab();
+        side.apply_finder_filter("status:todo");
+        side.show_inspector(0, Vec::new(), 1);
+        assert!(!side.is_finder_pinned());
+        assert!(side.clear_finder_if_unpinned());
+        side.show_inspector(0, Vec::new(), 1);
+        assert!(!side.has_finder_filter());
+        assert!(!filter_frame.has_css_class("filter-results-frame"));
+
+        side.apply_finder_filter("status:todo");
+        side.show_inspector(0, Vec::new(), 1);
+        pin_btn.set_active(true);
+        assert!(side.is_finder_pinned());
+        assert!(pin_btn.has_css_class("finder-pinned"));
+        assert_eq!(pin_btn.icon_name().as_deref(), Some("edit-clear-symbolic"));
+        assert_eq!(
+            pin_btn.tooltip_text().as_deref(),
+            Some("固定を解除してクリア")
+        );
+        assert!(!side.clear_finder_if_unpinned());
+        assert!(side.has_finder_filter());
+
+        pin_btn.set_active(false);
+        side.show_inspector(0, Vec::new(), 1);
+        assert!(!side.is_finder_pinned());
+        assert!(!side.has_finder_filter());
+        assert_eq!(pin_btn.icon_name().as_deref(), Some("view-pin-symbolic"));
+        assert_eq!(pin_btn.tooltip_text().as_deref(), Some("絞り込みを固定"));
+        assert_eq!(finder_entry.text(), "");
+    }
+
+    #[test]
+    fn right_pane_type_mode_reuses_filtered_results_and_paginates_over_twenty()
+    {
+        crate::on_gtk_thread(run_right_pane_type_pagination);
+    }
+
+    fn run_right_pane_type_pagination() {
+        let (ctx, overlay, _seen) = setup_mutable();
+        for index in 0..25 {
+            let tag = parse_tag(&format!("p{index:02}:hit")).unwrap();
+            assert!(ctx.db.create_tag(&tag).unwrap());
+        }
+        let side = Side::new(&ctx);
+        overlay.set_child(Some(&side.inspector));
+        let _win = crate::test_window(360, 680, &overlay);
+
+        side.apply_finder_filter("hit");
+        side.show_inspector(0, Vec::new(), 1);
+        pump(Duration::from_millis(25));
+
+        let filter_frame = named_widget(&side.inspector, "side-filter-frame");
+        let sys_exp = named_widget(&side.inspector, "system-tags-expander");
+        let user_type_labels = || {
+            descendants(&filter_frame)
+                .into_iter()
+                .filter(|w| {
+                    w.is_visible()
+                        && w.has_css_class("tag-chip")
+                        && !w.is_ancestor(&sys_exp)
+                })
+                .filter_map(|w| {
+                    w.downcast_ref::<gtk::Label>().cloned().or_else(|| {
+                        w.downcast_ref::<gtk::Box>().and_then(|b| {
+                            b.first_child()
+                                .and_then(|c| c.downcast::<gtk::Label>().ok())
+                        })
+                    })
+                })
+                .map(|l| l.label().to_string())
+                .collect::<Vec<_>>()
+        };
+        let user_more_btn = || {
+            descendants(&filter_frame)
+                .into_iter()
+                .filter(|w| !w.is_ancestor(&sys_exp))
+                .filter_map(|w| w.downcast::<gtk::Button>().ok())
+                .find(|b| b.label().as_deref() == Some("さらに表示"))
+                .expect("user さらに表示 button must exist")
+        };
+
+        side.show_types_tab();
+        pump(Duration::from_millis(25));
+
+        assert_eq!(user_type_labels().len(), TAG_PAGE);
+        assert!(user_more_btn().is_visible());
+
+        side.load_more(TagList::User);
+        pump(Duration::from_millis(25));
+
+        let loaded = user_type_labels();
+        assert_eq!(loaded.len(), 25, "{loaded:?}");
+        assert!(!user_more_btn().is_visible());
+
+        side.show_tags_tab();
+        pump(Duration::from_millis(25));
+
+        let tag_labels = user_type_labels();
+        assert_eq!(tag_labels.len(), TAG_PAGE);
+        assert!(
+            tag_labels.iter().all(|l| l.ends_with(":hit")),
+            "{tag_labels:?}"
+        );
+    }
+
+    #[test]
+    fn right_pane_trash_drag_feedback_and_library_deletion() {
+        crate::on_gtk_thread(run_trash_drag_feedback_and_library_deletion);
+    }
+
+    fn run_trash_drag_feedback_and_library_deletion() {
+        use std::path::Path;
+        use ttfm::edit::confirm::{
+            ConfirmPrompt, ConfirmSummary, ConflictChoice, HardlinkChoice,
+            ReplaceChoice, TargetConflict,
+        };
+        use ttfm::edit::{FsMove, QueryType};
+        use ttfm::types::Label;
+
+        struct Yes;
+        impl ConfirmPrompt for Yes {
+            fn ask_confirmation(
+                &mut self,
+                _: &ConfirmSummary,
+            ) -> anyhow::Result<bool> {
+                Ok(true)
+            }
+            fn ask_replace_resolution(
+                &mut self,
+                _: &ItemId,
+                _: &TagType,
+                c: &[Label],
+            ) -> anyhow::Result<ReplaceChoice> {
+                Ok(ReplaceChoice {
+                    label: c[0].clone(),
+                    for_all: true,
+                })
+            }
+            fn ask_conflict_resolution(
+                &mut self,
+                _: &ItemId,
+                _: &Path,
+                _: TargetConflict,
+            ) -> anyhow::Result<ConflictChoice> {
+                Ok(ConflictChoice::Skip)
+            }
+            fn ask_hardlink_resolution(
+                &mut self,
+                _: &ItemId,
+                _: &[FsMove],
+            ) -> anyhow::Result<HardlinkChoice> {
+                Ok(HardlinkChoice::All)
+            }
+            fn ask_mkdir_confirmation(
+                &mut self,
+                _: &Path,
+            ) -> anyhow::Result<bool> {
+                Ok(true)
+            }
+        }
+
+        let (ctx, overlay, _seen) = setup_mutable();
+        let side = Side::new(&ctx);
+        overlay.set_child(Some(&side.inspector));
+        let _win = crate::test_window(360, 680, &overlay);
+
+        let trash_btn = named_widget(&side.inspector, "side-trash-button");
+        let forbidden = named_widget(&trash_btn, "trash-forbidden-icon");
+
+        assert!(!trash_btn.has_css_class("trash-drop-ready"));
+        assert!(!trash_btn.has_css_class("trash-drop-forbidden"));
+        assert!(!forbidden.is_visible());
+
+        side.show_stage(&StageShelf::default(), true);
+        assert!(trash_btn.has_css_class("trash-active"));
+
+        set_focus_active(true);
+        let ready = [
+            Payload::Items(vec![ItemId::Stored(1)]),
+            Payload::Tag(
+                parse_tag("project:selector").unwrap(),
+                Origin::Library,
+            ),
+            Payload::Type(TagType::from("project"), Origin::Library),
+            Payload::StagedItems(1, vec![ItemId::Stored(1)]),
+            Payload::Tag(parse_tag("status:todo").unwrap(), Origin::Inspector),
+        ];
+        for payload in ready {
+            set_active_drag(Some(payload.clone()));
+            assert!(trash_btn.has_css_class("trash-drop-ready"), "{payload:?}");
+            assert!(
+                !trash_btn.has_css_class("trash-drop-forbidden"),
+                "{payload:?}"
+            );
+            assert!(!forbidden.is_visible(), "{payload:?}");
+        }
+
+        let blocked = [
+            Payload::Tag(parse_tag("size:10").unwrap(), Origin::Library),
+            Payload::Tag(parse_tag("name:foo").unwrap(), Origin::Library),
+            Payload::Tag(parse_tag("tag:*").unwrap(), Origin::Library),
+            Payload::Type(TagType::from("size"), Origin::Library),
+            Payload::Type(TagType::from("name"), Origin::Library),
+            Payload::Tag(parse_tag("path:/tmp/a").unwrap(), Origin::Inspector),
+            Payload::Query("status:todo".into()),
+            Payload::Favorite(0),
+        ];
+        for payload in blocked {
+            set_active_drag(Some(payload.clone()));
+            assert!(
+                trash_btn.has_css_class("trash-drop-forbidden"),
+                "{payload:?}"
+            );
+            assert!(
+                !trash_btn.has_css_class("trash-drop-ready"),
+                "{payload:?}"
+            );
+            assert!(forbidden.is_visible(), "{payload:?}");
+        }
+
+        set_active_drag(None);
+        set_focus_active(false);
+        assert!(!trash_btn.has_css_class("trash-drop-ready"));
+        assert!(!trash_btn.has_css_class("trash-drop-forbidden"));
+        assert!(!forbidden.is_visible());
+        assert!(trash_btn.has_css_class("trash-active"));
+
+        // End-to-end Library Tag & Type deletion on Db.
+        let del_tag = parse_tag("deltag:alpha").unwrap();
+        assert!(ctx.db.create_tag(&del_tag).unwrap());
+        let first_item = ctx
+            .db
+            .items("item_kind:file")
+            .unwrap()
+            .into_iter()
+            .next()
+            .expect("sample item");
+        ctx.db
+            .edit(
+                &format!("item_id:{}", first_item.id.as_i64()),
+                Some("deltag:alpha"),
+                QueryType::Tag,
+                &mut Yes,
+            )
+            .unwrap();
+        let sum = ctx.db.plan_delete_tags(&[del_tag.clone()]).unwrap();
+        assert_eq!(sum.affected_items, 1);
+        assert_eq!(sum.stored_tag_defs, 1);
+        ctx.db.delete_library_tags(&[del_tag.clone()]).unwrap();
+        assert!(ctx.db.items("deltag:alpha").unwrap().is_empty());
+        assert!(ctx.db.find_tag_item(&del_tag).is_none());
+        let user_tags = ctx
+            .db
+            .user_tag_page(
+                &TagFilter::parse("deltag:alpha"),
+                TagCursor::default(),
+            )
+            .entries;
+        assert!(user_tags.is_empty());
+
+        let del_type = TagType::from("delkind");
+        let tk1 = parse_tag("delkind:one").unwrap();
+        let tk2 = parse_tag("delkind:two").unwrap();
+        assert!(ctx.db.create_type(&del_type).unwrap());
+        assert!(ctx.db.create_tag(&tk2).unwrap());
+        ctx.db
+            .edit(
+                &format!("item_id:{}", first_item.id.as_i64()),
+                Some("delkind:one"),
+                QueryType::Tag,
+                &mut Yes,
+            )
+            .unwrap();
+        let tsum = ctx.db.plan_delete_types(&[del_type.clone()]).unwrap();
+        assert_eq!(tsum.affected_items, 1);
+        assert_eq!(tsum.stored_tag_defs, 1);
+        assert_eq!(tsum.stored_type_defs, 1);
+        ctx.db.delete_library_types(&[del_type.clone()]).unwrap();
+        assert!(ctx.db.items("delkind:*").unwrap().is_empty());
+        assert!(!ctx.db.knows_type(&del_type));
+        let kind_tags = ctx
+            .db
+            .user_tag_page(&TagFilter::parse("delkind:"), TagCursor::default())
+            .entries;
+        assert!(kind_tags.is_empty());
+        let kind_types = ctx
+            .db
+            .type_entry_page(
+                true,
+                &TagFilter::parse("delkind"),
+                TagCursor::default(),
+            )
+            .entries;
+        assert!(kind_types.is_empty());
+        assert!(ctx.db.find_tag_item(&tk1).is_none());
+        assert!(ctx.db.find_tag_item(&tk2).is_none());
+    }
+
+    #[test]
+    fn delete_preview_mode_shows_top_bar_locks_right_pane_and_cancels_outside()
+    {
+        crate::on_gtk_thread(run_delete_preview_mode_ux);
+    }
+
+    fn run_delete_preview_mode_ux() {
+        let (ctx, overlay, seen) = setup();
+        let items = Items::new(&ctx);
+        let side = Side::new(&ctx);
+        let root = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let outside = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let outside_btn = gtk::Button::with_label("outside");
+        outside.append(&outside_btn);
+        let center = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        center.append(&items.root);
+        center.append(&side.stage);
+        root.append(&outside);
+        root.append(&center);
+        root.append(&side.inspector);
+        overlay.set_child(Some(&root));
+        let _win = crate::test_window(960, 680, &overlay);
+
+        let sample = ctx.db.items("item_kind:file").unwrap()[0].clone();
+        items.show_delete_preview(Some((
+            "以下のアイテムから project:selector を取り除く",
+            "対象アイテム: 4 件 / 定義削除: 0 件",
+        )));
+        items.show(false, false, &[sample.clone()], Some(false), None);
+        pump(Duration::from_millis(20));
+
+        let bar = named_widget(&items.root, "delete-preview-bar");
+        assert!(bar.is_visible());
+        assert!(bar.margin_end() >= 8);
+        assert_eq!(items.root.first_child().as_ref(), Some(&bar));
+        let confirm = named_widget(&bar, "delete-preview-confirm")
+            .downcast::<gtk::Button>()
+            .unwrap();
+        let cancel = named_widget(&bar, "delete-preview-cancel")
+            .downcast::<gtk::Button>()
+            .unwrap();
+        assert!(confirm.has_css_class("destructive-action"));
+
+        items.show_delete_preview(Some((
+            "以下のアイテムから project:selector を取り除く",
+            "対象アイテム: 4 件 / 定義削除: 0 件",
+        )));
+        assert_eq!(confirm.parent().as_ref(), Some(&bar));
+        assert_eq!(cancel.parent().as_ref(), Some(&bar));
+
+        let focus_card = descendants(&items.root.clone().upcast())
+            .into_iter()
+            .find(|w| w.has_css_class("focus-card"))
+            .expect("focus card must exist");
+        let card_labels: Vec<String> = descendants(&focus_card)
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::Button>().ok())
+            .filter_map(|b| b.label().map(|s| s.to_string()))
+            .collect();
+        assert!(card_labels.iter().any(|l| l == "開く (Enter)"));
+        assert!(card_labels.iter().any(|l| l == "閉じる (Esc)"));
+        assert!(!card_labels.iter().any(|l| l == "削除"));
+        assert!(descendants(&focus_card)
+            .into_iter()
+            .all(|w| w.widget_name() != "focus-stage-pin"));
+
+        drain(&seen);
+        confirm.emit_clicked();
+        cancel.emit_clicked();
+        let msgs = drain(&seen);
+        assert!(msgs.iter().any(|m| matches!(m, Msg::ConfirmDeletePreview)));
+        assert!(msgs.iter().any(|m| matches!(m, Msg::CancelDeletePreview)));
+
+        // Right-pane read-only preview state keeps search/view & blocks edits.
+        side.apply_finder_filter("newtag:demo");
+        side.set_preview_readonly(true);
+        assert!(is_drag_blocked());
+        side.show_inspector(0, Vec::new(), 1);
+        side.show_stage(&StageShelf::default(), true);
+        pump(Duration::from_millis(20));
+        let trash_btn = named_widget(&side.inspector, "side-trash-button");
+        assert!(trash_btn.has_css_class("trash-active"));
+        assert!(!named_widget(&side.inspector, "side-add-tag").is_visible());
+        assert!(!named_widget(&side.inspector, "side-add-type").is_visible());
+        assert!(!named_widget(&side.inspector, "side-add-attach").is_visible());
+
+        side.show_types_tab();
+        pump(Duration::from_millis(20));
+        assert_eq!(side.tab(), SideTab::Types);
+        side.show_tags_tab();
+        side.apply_finder_filter("status:todo");
+        pump(Duration::from_millis(20));
+        assert_eq!(side.tab(), SideTab::Tags);
+
+        let user_chip =
+            descendants(&named_widget(&side.inspector, "side-filter-frame"))
+                .into_iter()
+                .find(|w| {
+                    w.has_css_class("tag-chip")
+                        && w.is_visible()
+                        && !w.is::<gtk::Button>()
+                })
+                .expect("visible library chip must exist");
+        right_click_widget(&user_chip);
+        pump(Duration::from_millis(20));
+        let panel = floating_panel(&overlay);
+        let menu_labels: Vec<String> = descendants(panel.upcast_ref())
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::Button>().ok())
+            .filter_map(|b| b.label().map(|s| s.to_string()))
+            .collect();
+        assert_eq!(menu_labels, vec!["フォーカス", "コピー"]);
+        ctx.panel.close();
+
+        // Preview outside-click area check.
+        assert!(is_click_inside_preview_area(
+            Some(items.root.upcast_ref()),
+            &items.root,
+            &side.inspector,
+            &ctx.panel,
+        ));
+        assert!(is_click_inside_preview_area(
+            Some(user_chip.upcast_ref()),
+            &items.root,
+            &side.inspector,
+            &ctx.panel,
+        ));
+        let panel_btn = gtk::Button::with_label("panel");
+        ctx.panel.open(&side.inspector, 0.0, 0.0, &panel_btn);
+        assert!(is_click_inside_preview_area(
+            Some(panel_btn.upcast_ref()),
+            &items.root,
+            &side.inspector,
+            &ctx.panel,
+        ));
+        ctx.panel.close();
+        assert!(!is_click_inside_preview_area(
+            Some(outside_btn.upcast_ref()),
+            &items.root,
+            &side.inspector,
+            &ctx.panel,
+        ));
+        assert!(!is_click_inside_preview_area(
+            Some(side.stage.upcast_ref()),
+            &items.root,
+            &side.inspector,
+            &ctx.panel,
+        ));
+        assert!(!is_click_inside_preview_area(
+            None,
+            &items.root,
+            &side.inspector,
+            &ctx.panel,
+        ));
+
+        // Cleanup & preview restore.
+        items.show_delete_preview(None);
+        items.show(false, false, &[sample], Some(false), None);
+        side.set_preview_readonly(false);
+        assert!(!is_drag_blocked());
+        assert!(!bar.is_visible());
+
+        // Allowed vs blocked messages during preview.
+        let todo = parse_tag("status:todo").unwrap();
+        assert!(!blocked_by_delete_preview(&Msg::ConfirmDeletePreview, true));
+        assert!(!blocked_by_delete_preview(&Msg::CancelDeletePreview, true));
+        assert!(!blocked_by_delete_preview(&Msg::ToggleTrash, true));
+        assert!(!blocked_by_delete_preview(&Msg::Escape, true));
+        assert!(!blocked_by_delete_preview(
+            &Msg::FocusTag(todo.clone()),
+            true
+        ));
+        assert!(blocked_by_delete_preview(
+            &Msg::SetQuery("a:1".into()),
+            true
+        ));
+        assert!(blocked_by_delete_preview(&Msg::DeleteFocused, true));
+        assert!(blocked_by_delete_preview(&Msg::DeleteSelected, true));
+        assert!(blocked_by_delete_preview(&Msg::CreateTag(todo), true));
+        assert!(blocked_by_delete_preview(
+            &Msg::Dropped(Payload::Items(vec![]), Zone::Trash),
+            true,
+        ));
+        assert!(!blocked_by_delete_preview(
+            &Msg::SetQuery("a:1".into()),
+            false
+        ));
     }
 }

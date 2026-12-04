@@ -583,14 +583,21 @@ impl StageShelf {
         self.promote_by_id(id).then_some(true)
     }
 
-    pub fn toggle_pin_staged(&mut self, staged: Staged) -> bool {
-        if let Some(id) = self
+    /// Demote the pinned entry matching `staged` to temp top (rank 15).
+    pub fn demote_staged(&mut self, staged: &Staged) -> bool {
+        let Some(id) = self
             .explicit
             .iter()
-            .find(|entry| entry.staged == staged)
+            .find(|entry| entry.staged == *staged)
             .map(|entry| entry.id)
-        {
-            self.demote_by_id(id);
+        else {
+            return false;
+        };
+        self.demote_by_id(id)
+    }
+
+    pub fn toggle_pin_staged(&mut self, staged: Staged) -> bool {
+        if self.demote_staged(&staged) {
             return false;
         }
         self.push_explicit(staged).is_some()
@@ -1144,6 +1151,24 @@ mod tests {
         assert!(!shelf.is_staged_explicit(&tag_b));
         assert!(shelf.toggle_pin_staged(tag_b.clone()));
         assert!(shelf.is_staged_explicit(&tag_b));
+    }
+
+    #[test]
+    fn stage_shelf_demote_staged_moves_matching_explicit_to_temp_top() {
+        let mut shelf = StageShelf::default();
+        let staged_tag = Staged::single_tag(tag("project:selector"));
+        let staged_type = Staged::single_type(TagType::from("status"));
+        let id = shelf.push_explicit(staged_tag.clone()).unwrap();
+        shelf.record_temp(staged_type.clone());
+
+        assert!(shelf.demote_staged(&staged_tag));
+        assert!(!shelf.is_explicit(id));
+        assert_eq!(shelf.temp()[0].id, id);
+        assert_eq!(shelf.temp()[0].rank, STAGE_RANK_MAX);
+
+        assert!(!shelf.demote_staged(&staged_tag));
+        assert!(!shelf.demote_staged(&staged_type));
+        assert!(!shelf.demote_staged(&Staged::single_tag(tag("missing:1"))));
     }
 
     #[test]

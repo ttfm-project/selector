@@ -7,7 +7,6 @@ use relm4::gtk::gdk;
 use relm4::gtk::glib;
 use relm4::gtk::graphene;
 use relm4::gtk::prelude::*;
-use ttfm::edit::EditStrategy;
 use ttfm::{TagType, TypedTag};
 
 use super::dnd::{self, Origin, Payload, Zone};
@@ -17,7 +16,7 @@ use super::{
     stack_icon_widget, tag_menu, type_menu, Ctx, Tx,
 };
 use crate::app::Msg;
-use crate::model::db::{TagCursor, TagFilter, TAG_PAGE};
+use crate::model::db::{TagCursor, TagFilter, TypeEntry, TypeMatch, TAG_PAGE};
 use crate::model::identicon::{
     is_always_icon_type, plan_label_compaction, should_compact_single,
     CompactSlot,
@@ -30,13 +29,11 @@ use crate::model::stage::{
 };
 use crate::model::tags::{
     can_untag, definable_tag, definable_type, format_tag_display,
-    format_tag_label, format_tags_for_clipboard, is_editable, strategy_of,
+    format_tag_label, format_tags_for_clipboard, is_editable,
     tags_definition_query, types_definition_query,
 };
 
-const TAGS: &str = "tags";
-const TYPES: &str = "types";
-
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SideTab {
     Tags,
@@ -54,7 +51,6 @@ pub enum SideAddKind {
 pub enum TagList {
     User,
     System,
-    Types,
     Bottom,
     SystemOpened,
 }
@@ -71,8 +67,9 @@ struct Listing {
     more: gtk::Button,
     next: Cell<Option<TagCursor>>,
     started: Cell<bool>,
-    loaded_for: RefCell<Option<(u64, TagFilter)>>,
+    loaded_for: RefCell<Option<(u64, bool, TagFilter)>>,
     chips: RefCell<Vec<ChipEntry>>,
+    type_chips: RefCell<Vec<TypeChipEntry>>,
 }
 
 impl Listing {
@@ -87,6 +84,7 @@ impl Listing {
             started: Cell::new(false),
             loaded_for: RefCell::new(None),
             chips: RefCell::new(Vec::new()),
+            type_chips: RefCell::new(Vec::new()),
         }
     }
 
@@ -96,13 +94,14 @@ impl Listing {
         self.next.set(None);
         self.started.set(false);
         self.chips.borrow_mut().clear();
+        self.type_chips.borrow_mut().clear();
     }
 
-    fn is_stale(&self, key: &(u64, TagFilter)) -> bool {
+    fn is_stale(&self, key: &(u64, bool, TagFilter)) -> bool {
         self.loaded_for.borrow().as_ref() != Some(key)
     }
 
-    fn renew(&self, key: (u64, TagFilter)) {
+    fn renew(&self, key: (u64, bool, TagFilter)) {
         self.reset();
         self.loaded_for.replace(Some(key));
     }
@@ -126,99 +125,344 @@ impl Listing {
 }
 
 #[derive(Clone)]
+struct GhostEntry {
+    entry: gtk::Entry,
+    ghost: Rc<RefCell<Option<String>>>,
+    focused: Rc<Cell<bool>>,
+    suppress_change: Rc<Cell<bool>>,
+    pending: Rc<RefCell<Option<glib::SourceId>>>,
+    tx: Tx,
+}
+
+#[derive(Clone)]
 struct Finder {
     root: gtk::Box,
-    kind: gtk::Entry,
-    label: gtk::Entry,
-    clear: gtk::Button,
+    input: GhostEntry,
+    pin: gtk::ToggleButton,
+    pending: Rc<RefCell<Option<glib::SourceId>>>,
+    tx: Tx,
 }
 
-const TYPING_PAUSE: Duration = Duration::from_millis(100);
+const TYPING_PAUSE: Duration = Duration::from_millis(250);
 
-fn finder_entry(
-    tx: &Tx,
-    pending: &Rc<RefCell<Option<glib::SourceId>>>,
-) -> gtk::Entry {
-    let entry = gtk::Entry::new();
-    entry.set_placeholder_text(Some("*"));
-    entry.set_hexpand(true);
-    entry.add_css_class("finder-entry");
-    let (typed, pending) = (tx.clone(), pending.clone());
-    entry.connect_changed(move |_| {
-        if let Some(waiting) = pending.take() {
-            waiting.remove();
-        }
-        let (typed, done) = (typed.clone(), pending.clone());
-        let waiting = glib::timeout_add_local_once(TYPING_PAUSE, move || {
-            done.take();
-            typed.emit(Msg::Refresh);
-        });
-        pending.replace(Some(waiting));
-    });
-    entry
-}
-
-fn typed_text(entry: &gtk::Entry) -> String {
-    match entry.text().trim() {
-        "*" => String::new(),
-        text => text.to_string(),
+fn cancel_pending(pending: &Rc<RefCell<Option<glib::SourceId>>>) {
+    if let Some(waiting) = pending.take() {
+        waiting.remove();
     }
+}
+
+fn schedule_refresh(tx: &Tx, pending: &Rc<RefCell<Option<glib::SourceId>>>) {
+    cancel_pending(pending);
+    let (typed, done) = (tx.clone(), pending.clone());
+    let waiting = glib::timeout_add_local_once(TYPING_PAUSE, move || {
+        done.take();
+        typed.emit(Msg::Refresh);
+    });
+    pending.replace(Some(waiting));
+}
+
+impl GhostEntry {
+    fn new(
+        tx: &Tx,
+        pending: &Rc<RefCell<Option<glib::SourceId>>>,
+        tooltip: &str,
+    ) -> Self {
+        let entry = gtk::Entry::new();
+        entry.set_placeholder_text(Some("*"));
+        entry.set_hexpand(true);
+        entry.add_css_class("finder-entry");
+        entry.set_tooltip_text(Some(tooltip));
+        let ge = Self {
+            entry: entry.clone(),
+            ghost: Rc::default(),
+            focused: Rc::new(Cell::new(false)),
+            suppress_change: Rc::new(Cell::new(false)),
+            pending: pending.clone(),
+            tx: tx.clone(),
+        };
+
+        let changed_ge = ge.clone();
+        entry.connect_changed(move |e| {
+            if changed_ge.suppress_change.get() {
+                return;
+            }
+            if !e.text().is_empty() {
+                changed_ge.ghost.borrow_mut().take();
+                e.set_placeholder_text(Some("*"));
+            }
+            schedule_refresh(&changed_ge.tx, &changed_ge.pending);
+        });
+
+        let state_ge = ge.clone();
+        entry.connect_state_flags_changed(move |e, _| {
+            if super::focused_within(e) {
+                state_ge.on_focus_in();
+            } else {
+                state_ge.on_focus_out();
+            }
+        });
+
+        let focus = gtk::EventControllerFocus::new();
+        let enter_ge = ge.clone();
+        focus.connect_enter(move |_| enter_ge.on_focus_in());
+        let leave_ge = ge.clone();
+        focus.connect_leave(move |_| leave_ge.on_focus_out());
+        entry.add_controller(focus);
+
+        let act_ge = ge.clone();
+        entry.connect_activate(move |e| {
+            cancel_pending(&act_ge.pending);
+            act_ge.tx.emit(Msg::Refresh);
+            clear_window_focus(e);
+        });
+
+        let keys = gtk::EventControllerKey::new();
+        let key_ge = ge.clone();
+        keys.connect_key_pressed(move |_, key, _, _| {
+            let erase = matches!(key, gdk::Key::BackSpace | gdk::Key::Delete);
+            if erase && key_ge.clear_ghost_if_empty() {
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        entry.add_controller(keys);
+
+        ge
+    }
+
+    fn on_focus_in(&self) {
+        if self.focused.replace(true) {
+            return;
+        }
+        let cur = self.entry.text().trim().to_string();
+        if cur.is_empty() || cur == "*" {
+            return;
+        }
+        self.ghost.replace(Some(cur.clone()));
+        self.entry.set_placeholder_text(Some(&cur));
+        self.suppress_change.set(true);
+        self.entry.set_text("");
+        self.suppress_change.set(false);
+    }
+
+    fn on_focus_out(&self) {
+        if !self.focused.replace(false) {
+            return;
+        }
+        if !self.entry.text().is_empty() {
+            return;
+        }
+        let Some(prev) = self.ghost.borrow_mut().take() else {
+            return;
+        };
+        self.entry.set_placeholder_text(Some("*"));
+        self.suppress_change.set(true);
+        self.entry.set_text(&prev);
+        self.suppress_change.set(false);
+    }
+
+    fn clear_ghost_if_empty(&self) -> bool {
+        if self.entry.text().is_empty() && self.ghost.borrow().is_some() {
+            self.ghost.borrow_mut().take();
+            self.entry.set_placeholder_text(Some("*"));
+            cancel_pending(&self.pending);
+            self.tx.emit(Msg::Refresh);
+            return true;
+        }
+        false
+    }
+
+    fn set_value(&self, text: &str, immediate: bool) {
+        self.ghost.borrow_mut().take();
+        self.entry.set_placeholder_text(Some("*"));
+        if immediate {
+            cancel_pending(&self.pending);
+            self.suppress_change.set(true);
+            self.entry.set_text(text);
+            self.suppress_change.set(false);
+        } else {
+            self.entry.set_text(text);
+        }
+    }
+
+    fn effective_text(&self) -> String {
+        let raw = if !self.entry.text().is_empty() {
+            self.entry.text().trim().to_string()
+        } else {
+            self.ghost
+                .borrow()
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        };
+        if raw == "*" {
+            String::new()
+        } else {
+            raw
+        }
+    }
+
+    fn has_value(&self) -> bool {
+        !self.effective_text().is_empty()
+    }
+}
+
+fn is_widget_inside(
+    widget: &gtk::Widget,
+    container: &impl IsA<gtk::Widget>,
+) -> bool {
+    *widget == *container.upcast_ref::<gtk::Widget>()
+        || widget.is_ancestor(container)
+}
+
+fn should_clear_finder_focus(
+    picked: Option<&gtk::Widget>,
+    input: &gtk::Entry,
+) -> bool {
+    !picked.is_some_and(|w| is_widget_inside(w, input))
+}
+
+fn clear_window_focus(widget: &impl IsA<gtk::Widget>) {
+    if let Some(window) = widget.root().and_downcast::<gtk::Window>() {
+        gtk::prelude::GtkWindowExt::set_focus(&window, None::<&gtk::Widget>);
+    }
+}
+
+fn finder_has_focus(input: &gtk::Entry) -> bool {
+    super::focused_within(input)
+}
+
+fn finder_pin_visual(pinned: bool) -> (&'static str, &'static str) {
+    if pinned {
+        ("edit-clear-symbolic", "固定を解除してクリア")
+    } else {
+        ("view-pin-symbolic", "絞り込みを固定")
+    }
+}
+
+fn apply_finder_pin_visual(pin: &gtk::ToggleButton, pinned: bool) {
+    let (icon, tooltip) = finder_pin_visual(pinned);
+    pin.set_icon_name(icon);
+    pin.set_tooltip_text(Some(tooltip));
+    set_class(pin, "finder-pinned", pinned);
 }
 
 impl Finder {
     fn new(tx: &Tx) -> Self {
         let root = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         root.add_css_class("finder-box");
-        root.set_tooltip_text(Some("絞り込み (無ければ追加できます)"));
+        root.set_tooltip_text(Some(
+            "絞り込み (無ければ追加できます / タグ・Type ドロップで絞込)",
+        ));
         let lens = gtk::Image::from_icon_name("system-search-symbolic");
         lens.add_css_class("finder-lens");
         let pending = Rc::new(RefCell::new(None));
-        let (kind, label) =
-            (finder_entry(tx, &pending), finder_entry(tx, &pending));
-        kind.set_tooltip_text(Some("Type"));
-        label.set_tooltip_text(Some("Label"));
-        let colon = gtk::Label::new(Some(":"));
-        colon.add_css_class("finder-colon");
-        let clear = gtk::Button::from_icon_name("edit-clear-symbolic");
-        clear.add_css_class("flat");
-        clear.set_tooltip_text(Some("入力を消す"));
-        clear.set_opacity(0.0);
-        clear.set_sensitive(false);
+        let input = GhostEntry::new(
+            tx,
+            &pending,
+            "絞り込み (例: todo / status:todo / status:)",
+        );
+        let pin = gtk::ToggleButton::new();
+        pin.set_widget_name("finder-pin");
+        pin.add_css_class("flat");
+        pin.add_css_class("finder-pin");
+        apply_finder_pin_visual(&pin, false);
+        pin.set_opacity(0.45);
         root.append(&lens);
-        root.append(&kind);
-        root.append(&colon);
-        root.append(&label);
-        root.append(&clear);
+        root.append(&input.entry);
+        root.append(&pin);
+        dnd::drop_target(&root, tx, || Zone::SideFinder);
+
         let finder = Self {
             root,
-            kind,
-            label,
-            clear,
+            input,
+            pin,
+            pending,
+            tx: tx.clone(),
         };
-        let clearing = finder.clone();
-        finder.clear.connect_clicked(move |_| clearing.reset());
+
+        let pin_finder = finder.clone();
+        finder.pin.connect_toggled(move |btn| {
+            let pinned = btn.is_active();
+            apply_finder_pin_visual(btn, pinned);
+            if !pinned {
+                pin_finder.reset_now();
+            } else {
+                btn.set_opacity(1.0);
+            }
+        });
+
+        let esc_finder = finder.clone();
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        keys.connect_key_pressed(move |_, key, _, _| {
+            if key != gdk::Key::Escape {
+                return glib::Propagation::Proceed;
+            }
+            if !esc_finder.is_pinned() && esc_finder.has_any_filter() {
+                esc_finder.reset_now();
+                clear_window_focus(&esc_finder.root);
+                return glib::Propagation::Stop;
+            }
+            if finder_has_focus(&esc_finder.input.entry) {
+                clear_window_focus(&esc_finder.root);
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        finder.root.add_controller(keys);
+
         finder
     }
 
+    fn reset_quiet(&self) {
+        cancel_pending(&self.pending);
+        self.input.set_value("", true);
+        set_class(&self.root, "finder-active", false);
+    }
+
+    fn reset_now(&self) {
+        self.reset_quiet();
+        self.tx.emit(Msg::Refresh);
+    }
+
     fn reset(&self) {
-        self.kind.set_text("");
-        self.label.set_text("");
+        self.reset_quiet();
     }
 
-    fn filter(&self, tab: SideTab) -> TagFilter {
-        let label = match tab {
-            SideTab::Types => String::new(),
-            _ => typed_text(&self.label),
-        };
-        TagFilter::new(&typed_text(&self.kind), &label)
+    fn set_filter(&self, query: &str) {
+        self.input.set_value(query, true);
     }
 
-    fn sync(&self, tab: SideTab) {
-        self.label.set_sensitive(tab != SideTab::Types);
-        let typed =
-            !self.kind.text().is_empty() || !self.label.text().is_empty();
-        self.clear.set_opacity(if typed { 1.0 } else { 0.0 });
-        self.clear.set_sensitive(typed);
+    fn filter(&self) -> TagFilter {
+        TagFilter::parse(&self.input.effective_text())
+    }
+
+    fn raw_text(&self) -> String {
+        self.input.effective_text()
+    }
+
+    fn has_any_filter(&self) -> bool {
+        self.input.has_value()
+    }
+
+    fn is_pinned(&self) -> bool {
+        self.pin.is_active()
+    }
+
+    #[cfg(test)]
+    fn set_pinned(&self, pinned: bool) {
+        self.pin.set_active(pinned);
+    }
+
+    fn sync(&self) {
+        let active = !self.filter().is_empty();
+        let pinned = self.pin.is_active();
+        set_class(&self.root, "finder-active", active);
+        apply_finder_pin_visual(&self.pin, pinned);
+        self.pin
+            .set_opacity(if active || pinned { 1.0 } else { 0.45 });
     }
 }
 
@@ -283,10 +527,12 @@ fn apply_chip_visual(
     widget: &gtk::Widget,
     base_class: &str,
     role: Option<ChipQueryRole>,
+    exact: bool,
 ) {
     let selected = role == Some(ChipQueryRole::Or);
     set_class(widget, "tag-chip-selected", selected);
     set_class(widget, base_class, !selected);
+    set_class(widget, "tag-chip-exact", exact);
     set_class(
         widget,
         "tag-chip-query-and",
@@ -302,7 +548,7 @@ fn apply_chip_visual(
 trait SelectableChip<T> {
     fn key(&self) -> &T;
     fn widget(&self) -> &gtk::Widget;
-    fn set_visual(&self, role: Option<ChipQueryRole>);
+    fn set_visual(&self, role: Option<ChipQueryRole>, exact: bool);
 }
 
 impl SelectableChip<TypedTag> for ChipEntry {
@@ -314,11 +560,12 @@ impl SelectableChip<TypedTag> for ChipEntry {
         self.compact.root.upcast_ref()
     }
 
-    fn set_visual(&self, role: Option<ChipQueryRole>) {
+    fn set_visual(&self, role: Option<ChipQueryRole>, exact: bool) {
         apply_chip_visual(
             self.compact.root.upcast_ref(),
             self.base_class,
             role,
+            exact,
         );
     }
 }
@@ -326,6 +573,7 @@ impl SelectableChip<TypedTag> for ChipEntry {
 #[derive(Clone)]
 struct TypeChipEntry {
     tag_type: TagType,
+    match_kind: TypeMatch,
     widget: gtk::Label,
 }
 
@@ -338,8 +586,19 @@ impl SelectableChip<TagType> for TypeChipEntry {
         self.widget.upcast_ref()
     }
 
-    fn set_visual(&self, role: Option<ChipQueryRole>) {
-        apply_chip_visual(self.widget.upcast_ref(), "tag-chip", role);
+    fn set_visual(&self, role: Option<ChipQueryRole>, exact: bool) {
+        let w = self.widget.upcast_ref();
+        apply_chip_visual(
+            w,
+            "tag-chip",
+            role,
+            exact || self.match_kind == TypeMatch::Exact,
+        );
+        set_class(
+            w,
+            "tag-chip-indirect",
+            self.match_kind == TypeMatch::Indirect,
+        );
     }
 }
 
@@ -348,6 +607,7 @@ fn sync_chip_classes<T: Clone + PartialEq, C: SelectableChip<T>>(
     selection: &ChipSelection<T>,
     focus_active: bool,
     query_role: impl Fn(&T) -> Option<ChipQueryRole>,
+    exact_match: impl Fn(&T) -> bool,
 ) {
     for entry in chips {
         let key = entry.key();
@@ -358,7 +618,7 @@ fn sync_chip_classes<T: Clone + PartialEq, C: SelectableChip<T>>(
         } else {
             None
         };
-        entry.set_visual(role);
+        entry.set_visual(role, exact_match(key));
     }
 }
 
@@ -411,20 +671,45 @@ fn visible_tags(chips: &[ChipEntry]) -> Vec<TypedTag> {
     chips.iter().map(|entry| entry.tag.clone()).collect()
 }
 
-fn attached_types_from_tags(
+fn type_chip_text(tag_type: &TagType) -> String {
+    format!("{tag_type}:")
+}
+
+fn sort_attached_tags_for_filter(
+    tags: &mut [(TypedTag, usize)],
+    filter: &TagFilter,
+) {
+    if !filter.is_empty() {
+        tags.sort_by_key(|(tag, _)| !filter.is_exact_tag(tag));
+    }
+}
+
+fn attached_types_for_filter(
     tags: &[(TypedTag, usize)],
-    type_filter: &str,
-) -> Vec<TagType> {
-    let mut types = Vec::new();
+    filter: &TagFilter,
+) -> Vec<TypeEntry> {
+    let mut types: Vec<TypeEntry> = Vec::new();
     for (tag, _) in tags {
         let kind = tag.tag_type();
-        let name = kind.to_string();
-        if name.eq_ignore_ascii_case("null") || !name.contains(type_filter) {
+        if kind.to_string().eq_ignore_ascii_case("null") {
             continue;
         }
-        if !types.contains(&kind) {
-            types.push(kind);
+        let match_kind = filter.classify_type(&kind);
+        if !filter.is_empty()
+            && match_kind == TypeMatch::Indirect
+            && !filter.admits(tag)
+        {
+            continue;
         }
+        if !types.iter().any(|entry| entry.tag_type == kind) {
+            types.push(TypeEntry {
+                tag_type: kind,
+                match_kind,
+            });
+        }
+    }
+    if !filter.is_empty() {
+        types.sort_by_key(|entry| entry.match_kind);
     }
     types
 }
@@ -463,6 +748,9 @@ fn resolve_drag_origin(
 trait RubberbandTarget: Clone + 'static {
     fn selection_is_empty(&self) -> bool;
     fn clear_selection(&self);
+    fn is_readonly(&self) -> bool {
+        false
+    }
     fn begin_drag(&self, ctrl_mod: bool);
     fn update_drag(&self, rect: Rect, overlay: &gtk::Overlay);
     fn finish_drag(&self);
@@ -476,17 +764,21 @@ struct TagSelectionController {
     chips: Rc<RefCell<Vec<ChipEntry>>>,
     attached_keys: Rc<RefCell<Vec<TypedTag>>>,
     focus_active: Rc<Cell<bool>>,
+    preview_readonly: Rc<Cell<bool>>,
     query_chips: Rc<RefCell<QueryChipStates>>,
+    finder: Finder,
 }
 
 impl TagSelectionController {
     fn sync_styles(&self) {
         let query = self.query_chips.borrow();
+        let filter = self.finder.filter();
         sync_chip_classes(
             &*self.chips.borrow(),
             &self.selection.borrow(),
             self.focus_active.get(),
             |tag| query.tag_role(tag),
+            |tag| filter.is_exact_tag(tag),
         );
     }
 
@@ -533,6 +825,9 @@ impl TagSelectionController {
     }
 
     fn handle_chip_click(&self, tag: TypedTag, ctrl: bool) {
+        if self.preview_readonly.get() {
+            return;
+        }
         if self.selection.borrow().contains(&tag) {
             self.selection.borrow_mut().remove(&tag);
             self.sync_styles();
@@ -556,62 +851,27 @@ impl TagSelectionController {
 }
 
 #[derive(Clone)]
-struct TagRubberband {
-    base: Rc<RefCell<Vec<TypedTag>>>,
-    ctrl: TagSelectionController,
-}
-
-impl RubberbandTarget for TagRubberband {
-    fn selection_is_empty(&self) -> bool {
-        self.ctrl.selection.borrow().is_empty()
-    }
-
-    fn clear_selection(&self) {
-        self.ctrl.clear_selection();
-    }
-
-    fn begin_drag(&self, ctrl_mod: bool) {
-        let base = if ctrl_mod {
-            self.ctrl.selection.borrow().items().to_vec()
-        } else {
-            Vec::new()
-        };
-        *self.base.borrow_mut() = base;
-    }
-
-    fn update_drag(&self, rect: Rect, overlay: &gtk::Overlay) {
-        let hits = drag_hits(&*self.ctrl.chips.borrow(), rect, overlay);
-        self.ctrl
-            .selection
-            .borrow_mut()
-            .set_from_drag(&self.base.borrow(), &hits);
-        self.ctrl.sync_styles();
-    }
-
-    fn finish_drag(&self) {
-        self.ctrl.commit_selection();
-    }
-}
-
-#[derive(Clone)]
 struct TypeSelectionController {
     ctx: Ctx,
     selection: Rc<RefCell<TypeSelection>>,
     last_emitted: Rc<RefCell<Vec<TagType>>>,
-    base: Rc<RefCell<Vec<TagType>>>,
     chips: Rc<RefCell<Vec<TypeChipEntry>>>,
     focus_active: Rc<Cell<bool>>,
+    preview_readonly: Rc<Cell<bool>>,
     query_chips: Rc<RefCell<QueryChipStates>>,
+    finder: Finder,
 }
 
 impl TypeSelectionController {
     fn sync_styles(&self) {
         let query = self.query_chips.borrow();
+        let filter = self.finder.filter();
         sync_chip_classes(
             &*self.chips.borrow(),
             &self.selection.borrow(),
             self.focus_active.get(),
             |tag_type| query.type_role(tag_type),
+            |tag_type| filter.is_exact_type(tag_type),
         );
     }
 
@@ -663,6 +923,9 @@ impl TypeSelectionController {
     }
 
     fn handle_chip_click(&self, tag_type: TagType, ctrl: bool) {
+        if self.preview_readonly.get() {
+            return;
+        }
         if self.selection.borrow().contains(&tag_type) {
             self.selection.borrow_mut().remove(&tag_type);
             self.sync_styles();
@@ -687,41 +950,80 @@ impl TypeSelectionController {
     }
 }
 
-impl RubberbandTarget for TypeSelectionController {
+#[derive(Clone)]
+struct SideRubberband {
+    type_mode: Rc<Cell<bool>>,
+    preview_readonly: Rc<Cell<bool>>,
+    tag_base: Rc<RefCell<Vec<TypedTag>>>,
+    type_base: Rc<RefCell<Vec<TagType>>>,
+    tag_ctrl: TagSelectionController,
+    type_ctrl: TypeSelectionController,
+}
+
+impl RubberbandTarget for SideRubberband {
     fn selection_is_empty(&self) -> bool {
-        self.selection.borrow().is_empty()
+        if self.type_mode.get() {
+            self.type_ctrl.selection.borrow().is_empty()
+        } else {
+            self.tag_ctrl.selection.borrow().is_empty()
+        }
+    }
+
+    fn is_readonly(&self) -> bool {
+        self.preview_readonly.get()
     }
 
     fn clear_selection(&self) {
-        TypeSelectionController::clear_selection(self);
+        if self.type_mode.get() {
+            self.type_ctrl.clear_selection();
+        } else {
+            self.tag_ctrl.clear_selection();
+        }
     }
 
     fn begin_drag(&self, ctrl_mod: bool) {
-        let base = if ctrl_mod {
-            self.selection.borrow().items().to_vec()
+        if self.type_mode.get() {
+            let base = if ctrl_mod {
+                self.type_ctrl.selection.borrow().items().to_vec()
+            } else {
+                Vec::new()
+            };
+            *self.type_base.borrow_mut() = base;
         } else {
-            Vec::new()
-        };
-        *self.base.borrow_mut() = base;
+            let base = if ctrl_mod {
+                self.tag_ctrl.selection.borrow().items().to_vec()
+            } else {
+                Vec::new()
+            };
+            *self.tag_base.borrow_mut() = base;
+        }
     }
 
     fn update_drag(&self, rect: Rect, overlay: &gtk::Overlay) {
-        let hits = drag_hits(&*self.chips.borrow(), rect, overlay);
-        self.selection
-            .borrow_mut()
-            .set_from_drag(&self.base.borrow(), &hits);
-        self.sync_styles();
+        if self.type_mode.get() {
+            let hits =
+                drag_hits(&*self.type_ctrl.chips.borrow(), rect, overlay);
+            self.type_ctrl
+                .selection
+                .borrow_mut()
+                .set_from_drag(&self.type_base.borrow(), &hits);
+            self.type_ctrl.sync_styles();
+        } else {
+            let hits = drag_hits(&*self.tag_ctrl.chips.borrow(), rect, overlay);
+            self.tag_ctrl
+                .selection
+                .borrow_mut()
+                .set_from_drag(&self.tag_base.borrow(), &hits);
+            self.tag_ctrl.sync_styles();
+        }
     }
 
     fn finish_drag(&self) {
-        self.commit_selection();
-    }
-}
-
-fn current_tab(tabs: &gtk::Stack) -> SideTab {
-    match tabs.visible_child_name().as_deref() {
-        Some(TYPES) => SideTab::Types,
-        _ => SideTab::Tags,
+        if self.type_mode.get() {
+            self.type_ctrl.commit_selection();
+        } else {
+            self.tag_ctrl.commit_selection();
+        }
     }
 }
 
@@ -739,6 +1041,7 @@ fn is_interactive_target(
         let on_chip = node.has_css_class("tag-chip")
             || node.has_css_class("tag-chip-selected")
             || node.has_css_class("tag-chip-forbidden")
+            || node.has_css_class("stack-chip")
             || node.is::<gtk::Button>()
             || node.css_name() == "scrollbar";
         if on_chip {
@@ -781,6 +1084,10 @@ fn attach_rubberband<T: RubberbandTarget>(
     let (sc_click, target_click, dragged_flag) =
         (scroller.clone(), target.clone(), just_dragged.clone());
     click.connect_released(move |gesture, _, x, y| {
+        if target_click.is_readonly() {
+            dragged_flag.set(false);
+            return;
+        }
         if dragged_flag.take() {
             return;
         }
@@ -811,6 +1118,10 @@ fn attach_rubberband<T: RubberbandTarget>(
     drag.connect_drag_begin(move |gesture, x, y| {
         just_b.set(false);
         moved_b.set(false);
+        if target_b.is_readonly() {
+            act_b.set(false);
+            return;
+        }
         let Some(widget) = gesture.widget() else {
             act_b.set(false);
             return;
@@ -907,14 +1218,18 @@ fn selectable_tag_chip(
     let click = gtk::GestureClick::new();
     click.set_button(gdk::BUTTON_PRIMARY);
     let mods = Rc::new(Cell::new(gdk::ModifierType::empty()));
-    let (captured, sel_press, tag_press, tx_press) = (
+    let (captured, sel_press, tag_press, tx_press, ro_press) = (
         mods.clone(),
         ctrl.selection.clone(),
         tag.clone(),
         ctrl.ctx.tx.clone(),
+        ctrl.preview_readonly.clone(),
     );
     click.connect_pressed(move |gesture, _, _, _| {
         captured.set(gesture.current_event_state());
+        if ro_press.get() {
+            return;
+        }
         let targets = sel_press.borrow().drag_targets(&tag_press);
         tx_press.emit(Msg::StageTempTags(targets));
     });
@@ -1036,7 +1351,6 @@ struct StagePane {
     search_box: gtk::Box,
     search_entry: gtk::Entry,
     search_clear: gtk::Button,
-    trash: gtk::Button,
     expanded_box: gtk::Box,
     expanded_scroll: gtk::ScrolledWindow,
     expanded_content: gtk::Box,
@@ -1122,16 +1436,9 @@ impl StagePane {
         search_box.append(&search_entry);
         search_box.append(&search_clear);
 
-        let trash = gtk::Button::from_icon_name("user-trash-symbolic");
-        trash.set_valign(gtk::Align::Center);
-        trash.set_tooltip_text(Some("ゴミ箱 (D&Dで削除 / クリックで選択削除)"));
-        on_click(&trash, tx, Msg::ToggleTrash);
-        dnd::drop_target(&trash, tx, || Zone::Trash);
-
         bar.append(&toggle);
         bar.append(&collapsed_scroll);
         bar.append(&search_box);
-        bar.append(&trash);
 
         let expanded_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
         expanded_box.set_widget_name("stage-expanded");
@@ -1165,7 +1472,6 @@ impl StagePane {
             search_box,
             search_entry,
             search_clear,
-            trash,
             expanded_box,
             expanded_scroll,
             expanded_content,
@@ -1539,11 +1845,15 @@ impl StagePane {
                 menu.append(&panel.button("固定解除", tx, unpin));
             }
             if let Some(query) = &show_as_item {
-                menu.append(&panel.button(
+                let btn = panel.button(
                     "アイテムとして表示",
                     tx,
                     Msg::SetQuery(query.clone()),
-                ));
+                );
+                if !is_temp {
+                    on_click(&btn, tx, Msg::DemoteStage(entry_id));
+                }
+                menu.append(&btn);
             }
             if let Some(copy) = &copy_text {
                 menu.append(&panel.button(
@@ -1701,8 +2011,7 @@ impl StagePane {
         });
     }
 
-    fn show(self: &Rc<Self>, shelf: &StageShelf, trash_mode: bool) {
-        set_class(&self.trash, "trash-active", trash_mode);
+    fn show(self: &Rc<Self>, shelf: &StageShelf) {
         if self.dragging.get() {
             return;
         }
@@ -1772,70 +2081,234 @@ impl AddButton {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CutTypeEntry {
+    id: u64,
+    types: Vec<TagType>,
+}
+
+fn cut_type_label(types: &[TagType]) -> String {
+    match types {
+        [] => String::new(),
+        [only] => type_chip_text(only),
+        [first, rest @ ..] => format!("{first}: (+{})", rest.len()),
+    }
+}
+
+fn cut_type_tooltip(types: &[TagType]) -> String {
+    types
+        .iter()
+        .map(type_chip_text)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[derive(PartialEq)]
+enum ShownAttached {
+    Empty,
+    Tags(usize, Vec<(TypedTag, usize)>),
+    Types(usize, Vec<TypeEntry>),
+}
+
+impl Default for ShownAttached {
+    fn default() -> Self {
+        Self::Empty
+    }
+}
+
 pub struct Side {
     pub inspector: gtk::Box,
     pub stage: gtk::Box,
     ctx: Ctx,
-    tabs: gtk::Stack,
+    type_mode: Rc<Cell<bool>>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    type_toggle: gtk::ToggleButton,
+    trash: gtk::Button,
+    cut_type_box: gtk::Box,
+    cut_types_flow: gtk::FlowBox,
+    cut_types: RefCell<Vec<CutTypeEntry>>,
+    next_cut_id: Cell<u64>,
+    filter_box: gtk::Box,
+    filter_heading: gtk::Label,
     selected_tag_box: gtk::Box,
     selected_tag_section: gtk::Expander,
     attached: gtk::FlowBox,
     attached_chips: RefCell<Vec<ChipEntry>>,
     create_attach: AddButton,
-    selected_type_box: gtk::Box,
-    selected_type_section: gtk::Expander,
-    attached_types: gtk::FlowBox,
     attached_type_chips: RefCell<Vec<TypeChipEntry>>,
     attached_type_keys: RefCell<Vec<TagType>>,
-    library_type_chips: RefCell<Vec<TypeChipEntry>>,
     finder: Finder,
     create_tag: AddButton,
     create_type: AddButton,
     tags: Listing,
     system: Listing,
     system_section: gtk::Expander,
-    types: Listing,
-    shown_attached: RefCell<(usize, Vec<(TypedTag, usize)>)>,
-    shown_attached_types: RefCell<(usize, Vec<TagType>)>,
+    shown_attached: RefCell<ShownAttached>,
+    last_inspector: RefCell<(usize, Vec<(TypedTag, usize)>)>,
     epoch: Cell<u64>,
     tags_scroll: gtk::ScrolledWindow,
     tags_width: Rc<Cell<i32>>,
     focus_active: Rc<Cell<bool>>,
+    preview_readonly: Rc<Cell<bool>>,
     query_chips: Rc<RefCell<QueryChipStates>>,
     tag_ctrl: TagSelectionController,
     type_ctrl: TypeSelectionController,
     stage_pane: Rc<StagePane>,
 }
 
-fn wire_tab_query_gestures(
-    tab: &gtk::Widget,
+fn build_type_toggle(
     ctx: &Ctx,
-    query: &'static str,
-    label: &str,
-) {
-    tab.set_tooltip_text(Some(&format!(
-        "{label} (長押しで「{query}」検索 / クエリバーへドラッグで & 追加)"
-    )));
-    let long_press = gtk::GestureLongPress::new();
-    long_press.set_propagation_phase(gtk::PropagationPhase::Capture);
+    type_mode: &Rc<Cell<bool>>,
+    tag_ctrl: &TagSelectionController,
+    type_ctrl: &TypeSelectionController,
+) -> gtk::ToggleButton {
+    let btn = gtk::ToggleButton::new();
+    btn.set_widget_name("side-type-toggle");
+    btn.add_css_class("side-type-toggle");
+    btn.add_css_class("flat");
+    btn.set_tooltip_text(Some(
+        "Type 表示に切り替え (ドラッグ中にドロップで Type 切り取り)",
+    ));
+
+    let stack = gtk::Stack::new();
+    stack.set_hhomogeneous(true);
+    stack.set_vhomogeneous(true);
+    stack.set_transition_type(gtk::StackTransitionType::None);
+
+    let label = gtk::Label::new(Some("Type:"));
+    label.set_widget_name("type-toggle-label");
+    stack.add_named(&label, Some("label"));
+
+    let scissors = gtk::Image::from_icon_name("edit-cut-symbolic");
+    scissors.set_widget_name("type-toggle-scissors");
+    scissors.set_pixel_size(14);
+    stack.add_named(&scissors, Some("scissors"));
+    stack.set_visible_child_name("label");
+    btn.set_child(Some(&stack));
+
+    dnd::drop_target(&btn, &ctx.tx, || Zone::SideTypeTab);
+
+    let weak_btn = btn.downgrade();
+    let weak_stack = stack.downgrade();
+    dnd::on_active_drag_changed(move |payload| {
+        let (Some(b), Some(s)) = (weak_btn.upgrade(), weak_stack.upgrade())
+        else {
+            return false;
+        };
+        let cut = payload.is_some_and(|p| dnd::extract_cut_types(p).is_some());
+        s.set_visible_child_name(if cut { "scissors" } else { "label" });
+        set_class(&b, "side-type-scissors", cut);
+        true
+    });
+
+    let mode = type_mode.clone();
     let tx = ctx.tx.clone();
-    long_press.connect_pressed(move |gesture, _, _| {
-        gesture.set_state(gtk::EventSequenceState::Claimed);
-        tx.emit(Msg::SetQuery(query.to_string()));
+    let t_ctrl = tag_ctrl.clone();
+    let k_ctrl = type_ctrl.clone();
+    btn.connect_toggled(move |b| {
+        let active = b.is_active();
+        if mode.replace(active) == active {
+            return;
+        }
+        set_class(b, "side-type-active", active);
+        if t_ctrl.focus_active.get() {
+            t_ctrl.clear_selection();
+            k_ctrl.clear_selection();
+        }
+        tx.emit(Msg::Refresh);
     });
-    tab.add_controller(long_press);
-    dnd::drag_source(tab, move |_| {
-        let payload = Payload::Operand(query.to_string());
-        Some((query.to_string(), dnd::provider(payload, &[])))
-    });
+
+    btn
 }
 
-fn selected_tags_heading(targets: usize, shown: usize) -> String {
-    format!("対象: {targets} 件・{shown} タグ (灰色は編集不可)")
+fn apply_trash_drag_state(
+    btn: &gtk::Button,
+    forbidden: &gtk::Image,
+    payload: Option<&Payload>,
+    focused: bool,
+) {
+    let accepted =
+        payload.map(|p| dnd::can_accept_drop(p, &Zone::Trash, focused));
+    set_class(btn, "trash-drop-ready", accepted == Some(true));
+    set_class(btn, "trash-drop-forbidden", accepted == Some(false));
+    forbidden.set_visible(accepted == Some(false));
 }
 
-fn selected_types_heading(targets: usize, shown: usize) -> String {
-    format!("対象: {targets} 件・{shown} Type")
+fn build_trash_button(tx: &Tx) -> gtk::Button {
+    let btn = gtk::Button::new();
+    btn.set_widget_name("side-trash-button");
+    btn.add_css_class("side-trash-button");
+    btn.set_valign(gtk::Align::Center);
+    btn.set_tooltip_text(Some("ゴミ箱 (D&Dで削除 / クリックで選択削除)"));
+
+    let icon = gtk::Image::from_icon_name("user-trash-symbolic");
+    icon.set_widget_name("trash-base-icon");
+    icon.add_css_class("trash-base-icon");
+    icon.set_pixel_size(16);
+
+    let forbidden = gtk::Image::from_icon_name("action-unavailable-symbolic");
+    forbidden.set_widget_name("trash-forbidden-icon");
+    forbidden.add_css_class("trash-forbidden-icon");
+    forbidden.set_pixel_size(22);
+    forbidden.set_halign(gtk::Align::Center);
+    forbidden.set_valign(gtk::Align::Center);
+    forbidden.set_can_target(false);
+    forbidden.set_visible(false);
+
+    let overlay = gtk::Overlay::new();
+    overlay.set_child(Some(&icon));
+    overlay.add_overlay(&forbidden);
+    overlay.set_measure_overlay(&forbidden, false);
+    btn.set_child(Some(&overlay));
+
+    on_click(&btn, tx, Msg::ToggleTrash);
+    dnd::drop_target(&btn, tx, || Zone::Trash);
+
+    let weak_btn = btn.downgrade();
+    let weak_forbidden = forbidden.downgrade();
+    dnd::on_active_drag_changed(move |payload| {
+        let (Some(b), Some(f)) = (weak_btn.upgrade(), weak_forbidden.upgrade())
+        else {
+            return false;
+        };
+        apply_trash_drag_state(&b, &f, payload, dnd::is_focus_active());
+        true
+    });
+
+    btn
+}
+
+fn selected_tags_heading(
+    targets: usize,
+    shown: usize,
+    total: usize,
+    filtered: bool,
+) -> String {
+    if filtered {
+        format!("対象: {targets} 件・{shown}/{total} タグ (絞込中)")
+    } else {
+        format!("対象: {targets} 件・{shown} タグ (灰色は編集不可)")
+    }
+}
+
+fn selected_types_heading(
+    targets: usize,
+    shown: usize,
+    total: usize,
+    filtered: bool,
+) -> String {
+    if filtered {
+        format!("対象: {targets} 件・{shown}/{total} Type (絞込中)")
+    } else {
+        format!("対象: {targets} 件・{shown} Type")
+    }
+}
+
+fn filter_heading_text(raw: &str, filter: &TagFilter) -> Option<String> {
+    if filter.is_empty() {
+        return None;
+    }
+    Some(format!("絞り込み中: {}", raw.trim()))
 }
 
 impl Side {
@@ -1861,21 +2334,20 @@ impl Side {
         selected_tag_box.append(&selected_tag_section);
         dnd::drop_target(&selected_tag_box, tx, || Zone::SideSelected);
 
-        let attached_types = chip_flow();
-        attached_types.set_margin_top(6);
-        let selected_type_section = gtk::Expander::new(None);
-        selected_type_section.set_widget_name("selected-types-expander");
-        selected_type_section.set_expanded(true);
-        selected_type_section.set_child(Some(&attached_types));
-        let selected_type_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
-        selected_type_box.set_widget_name("selected-types-frame");
-        selected_type_box.add_css_class("selected-tags-frame");
-        selected_type_box.set_visible(false);
-        selected_type_box.append(&selected_type_section);
+        let cut_types_flow = chip_flow();
+        let cut_heading =
+            gtk::Label::new(Some("切り取り (ドラッグ / クリックで使用)"));
+        cut_heading.add_css_class("stage-section-label");
+        cut_heading.set_halign(gtk::Align::Start);
+        let cut_type_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        cut_type_box.set_widget_name("cut-types-frame");
+        cut_type_box.add_css_class("cut-types-frame");
+        cut_type_box.set_visible(false);
+        cut_type_box.append(&cut_heading);
+        cut_type_box.append(&cut_types_flow);
 
         let tags = Listing::new(ctx, TagList::User);
         let system = Listing::new(ctx, TagList::System);
-        let types = Listing::new(ctx, TagList::Types);
         let system_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
         system_box.append(&system.flow);
         system_box.append(&system.more);
@@ -1904,24 +2376,8 @@ impl Side {
             tx,
         );
 
-        let tabs = gtk::Stack::new();
-        let tags_scroll = page(&[
-            selected_tag_box.upcast_ref(),
-            create_tag.button.upcast_ref(),
-            tags.flow.upcast_ref(),
-            tags.more.upcast_ref(),
-            system_section.upcast_ref(),
-        ]);
-        load_at_bottom(&tags_scroll, ctx, TagList::Bottom);
-        let kinds = page(&[
-            selected_type_box.upcast_ref(),
-            create_type.button.upcast_ref(),
-            types.flow.upcast_ref(),
-            types.more.upcast_ref(),
-        ]);
-        load_at_bottom(&kinds, ctx, TagList::Types);
-
         let focus_active = Rc::new(Cell::new(false));
+        let preview_readonly = Rc::new(Cell::new(false));
         let query_chips = Rc::new(RefCell::new(QueryChipStates::default()));
         let tag_ctrl = TagSelectionController {
             ctx: ctx.clone(),
@@ -1930,26 +2386,67 @@ impl Side {
             chips: Rc::new(RefCell::new(Vec::new())),
             attached_keys: Rc::new(RefCell::new(Vec::new())),
             focus_active: focus_active.clone(),
+            preview_readonly: preview_readonly.clone(),
             query_chips: query_chips.clone(),
+            finder: finder.clone(),
         };
         let type_ctrl = TypeSelectionController {
             ctx: ctx.clone(),
             selection: Rc::new(RefCell::new(TypeSelection::default())),
             last_emitted: Rc::default(),
-            base: Rc::default(),
             chips: Rc::default(),
             focus_active: focus_active.clone(),
+            preview_readonly: preview_readonly.clone(),
             query_chips: query_chips.clone(),
+            finder: finder.clone(),
         };
+        let type_mode = Rc::new(Cell::new(false));
+        let type_toggle =
+            build_type_toggle(ctx, &type_mode, &tag_ctrl, &type_ctrl);
+        type_toggle.set_valign(gtk::Align::Center);
+
+        let trash = build_trash_button(tx);
+
+        let filter_heading = gtk::Label::new(None);
+        filter_heading.set_widget_name("side-filter-heading");
+        filter_heading.add_css_class("filter-results-heading");
+        filter_heading.set_halign(gtk::Align::Start);
+        filter_heading.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        filter_heading.set_visible(false);
+
+        let header_spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        header_spacer.set_hexpand(true);
+        let header_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        header_row.append(&type_toggle);
+        header_row.append(&filter_heading);
+        header_row.append(&header_spacer);
+        header_row.append(&trash);
+
+        let filter_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        filter_box.set_widget_name("side-filter-frame");
+        filter_box.append(&header_row);
+        filter_box.append(&selected_tag_box);
+        filter_box.append(&create_tag.button);
+        filter_box.append(&create_type.button);
+        filter_box.append(&tags.flow);
+        filter_box.append(&tags.more);
+        filter_box.append(&system_section);
+
+        let tags_scroll =
+            page(&[cut_type_box.upcast_ref(), filter_box.upcast_ref()]);
+        load_at_bottom(&tags_scroll, ctx, TagList::Bottom);
 
         let tags_page = attach_rubberband(
             &tags_scroll,
-            TagRubberband {
-                base: Rc::default(),
-                ctrl: tag_ctrl.clone(),
+            SideRubberband {
+                type_mode: type_mode.clone(),
+                preview_readonly: preview_readonly.clone(),
+                tag_base: Rc::default(),
+                type_base: Rc::default(),
+                tag_ctrl: tag_ctrl.clone(),
+                type_ctrl: type_ctrl.clone(),
             },
         );
-        let kinds_page = attach_rubberband(&kinds, type_ctrl.clone());
         let tags_width = Rc::new(Cell::new(0));
         wire_wrap_compaction(&tags_scroll, &tag_ctrl.chips, &tags_width);
         let (sc_exp, ch_exp, lw_exp) = (
@@ -1962,72 +2459,67 @@ impl Side {
                 sync_wrap_compaction(&sc_exp, &ch_exp.borrow(), &lw_exp, true);
             }
         });
-        tabs.add_titled(&tags_page, Some(TAGS), "Tag");
-        tabs.add_titled(&kinds_page, Some(TYPES), "Type");
-        tabs.set_visible_child_name(TAGS);
 
-        let (switched, focus_tab, tab_ctrl, tab_type_ctrl) = (
-            tx.clone(),
-            focus_active.clone(),
-            tag_ctrl.clone(),
-            type_ctrl.clone(),
-        );
-        tabs.connect_visible_child_name_notify(move |_| {
-            if focus_tab.get() {
-                tab_ctrl.clear_selection();
-                tab_type_ctrl.clear_selection();
-            }
-            switched.emit(Msg::Refresh);
-        });
-
-        let switcher = gtk::StackSwitcher::new();
-        switcher.set_stack(Some(&tabs));
-        let tags_tab =
-            switcher.first_child().expect("tags tab button must exist");
-        let types_tab = tags_tab
-            .next_sibling()
-            .expect("types tab button must exist");
-        wire_tab_query_gestures(&tags_tab, ctx, "tag:*", "Tag");
-        wire_tab_query_gestures(&types_tab, ctx, "type:*", "Type");
         let inspector = gtk::Box::new(gtk::Orientation::Vertical, 6);
         inspector.set_size_request(280, -1);
         inspector.set_margin_start(12);
         finder.root.set_margin_top(6);
         inspector.append(&finder.root);
-        inspector.append(&switcher);
-        inspector.append(&tabs);
+        inspector.append(&tags_page);
         dnd::drop_target(&inspector, tx, || Zone::Side);
+
+        let unfocus = gtk::GestureClick::new();
+        unfocus.set_button(0);
+        unfocus.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let (f_input, f_root) =
+            (finder.input.entry.clone(), finder.root.clone());
+        unfocus.connect_pressed(move |gesture, _, x, y| {
+            if !finder_has_focus(&f_input) {
+                return;
+            }
+            let picked = gesture
+                .widget()
+                .and_then(|w| w.pick(x, y, gtk::PickFlags::DEFAULT));
+            if should_clear_finder_focus(picked.as_ref(), &f_input) {
+                clear_window_focus(&f_root);
+            }
+        });
+        inspector.add_controller(unfocus);
 
         let stage_pane = StagePane::new(ctx);
         Self {
             inspector,
             stage: stage_pane.root.clone(),
             ctx: ctx.clone(),
-            tabs,
+            type_mode,
+            type_toggle,
+            trash,
+            cut_type_box,
+            cut_types_flow,
+            cut_types: RefCell::default(),
+            next_cut_id: Cell::new(0),
+            filter_box,
+            filter_heading,
             selected_tag_box,
             selected_tag_section,
             attached,
             attached_chips: RefCell::default(),
             create_attach,
-            selected_type_box,
-            selected_type_section,
-            attached_types,
             attached_type_chips: RefCell::default(),
             attached_type_keys: RefCell::default(),
-            library_type_chips: RefCell::default(),
             finder,
             create_tag,
             create_type,
             tags,
             system,
             system_section,
-            types,
             shown_attached: RefCell::default(),
-            shown_attached_types: RefCell::default(),
+            last_inspector: RefCell::default(),
             epoch: Cell::new(0),
             tags_scroll,
             tags_width,
             focus_active,
+            preview_readonly,
             query_chips,
             tag_ctrl,
             type_ctrl,
@@ -2039,7 +2531,20 @@ impl Side {
         self.focus_active.get()
     }
 
+    pub fn set_preview_readonly(&self, readonly: bool) {
+        dnd::set_drag_blocked(readonly);
+        if self.preview_readonly.replace(readonly) == readonly {
+            return;
+        }
+        if readonly {
+            self.tag_ctrl.clear_focus_selection();
+            self.type_ctrl.clear_focus_selection();
+        }
+        self.refresh_inspector_view();
+    }
+
     pub fn set_focused(&self, focused: bool) {
+        dnd::set_focus_active(focused);
         if self.focus_active.replace(focused) == focused {
             return;
         }
@@ -2048,7 +2553,6 @@ impl Side {
             self.type_ctrl.clear_focus_selection();
         } else {
             self.selected_tag_section.set_expanded(true);
-            self.selected_type_section.set_expanded(true);
             self.tag_ctrl.apply_query_chips();
             self.type_ctrl.apply_query_chips();
         }
@@ -2071,8 +2575,13 @@ impl Side {
         self.stage_pane.expanded.get()
     }
 
+    #[cfg(test)]
     pub fn tab(&self) -> SideTab {
-        current_tab(&self.tabs)
+        if self.type_mode.get() {
+            SideTab::Types
+        } else {
+            SideTab::Tags
+        }
     }
 
     pub fn has_tag_selection(&self) -> bool {
@@ -2095,27 +2604,74 @@ impl Side {
         self.finder.reset();
     }
 
+    #[cfg(test)]
+    pub fn has_finder_filter(&self) -> bool {
+        self.finder.has_any_filter()
+    }
+
+    pub fn is_finder_pinned(&self) -> bool {
+        self.finder.is_pinned()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_finder_pinned(&self, pinned: bool) {
+        self.finder.set_pinned(pinned);
+    }
+
+    pub fn clear_finder_if_unpinned(&self) -> bool {
+        if !self.is_finder_pinned() && self.finder.has_any_filter() {
+            self.finder.reset_quiet();
+            self.refresh_inspector_view();
+            return true;
+        }
+        false
+    }
+
+    fn sync_filter_frames(&self) {
+        let raw = self.finder.raw_text();
+        let heading = filter_heading_text(&raw, &self.finder.filter());
+        set_class(&self.filter_box, "filter-results-frame", heading.is_some());
+        self.filter_heading.set_visible(heading.is_some());
+        if let Some(text) = heading {
+            self.filter_heading.set_text(&text);
+        }
+    }
+
     fn show_create_buttons(
         &self,
         attached: &[(TypedTag, usize)],
         targets: usize,
         epoch: u64,
     ) {
-        let tag_filter = self.finder.filter(SideTab::Tags);
-        let wanted_tag =
-            format!("{}:{}", tag_filter.kind(), tag_filter.label());
-        let can_attach = can_attach_wanted(&wanted_tag, attached, targets);
-        self.create_attach.set_state(&wanted_tag, can_attach);
-        self.create_tag.update(&wanted_tag, epoch, |text| {
-            definable_tag(text).is_ok_and(|tag| !self.ctx.db.knows_tag(&tag))
-        });
-
-        let type_filter = self.finder.filter(SideTab::Types);
-        let wanted_type = type_filter.kind().to_string();
-        self.create_type.update(&wanted_type, epoch, |text| {
-            definable_type(text)
-                .is_ok_and(|kind| !self.ctx.db.knows_type(&kind))
-        });
+        if self.preview_readonly.get() {
+            self.create_attach.set_state("", false);
+            self.create_tag.update("", epoch, |_| false);
+            self.create_type.update("", epoch, |_| false);
+            return;
+        }
+        let raw = self.finder.raw_text();
+        if !self.type_mode.get() {
+            let wanted_tag = if raw.contains(':') { raw.as_str() } else { "" };
+            let can_attach = can_attach_wanted(wanted_tag, attached, targets);
+            self.create_attach.set_state(wanted_tag, can_attach);
+            self.create_tag.update(wanted_tag, epoch, |text| {
+                definable_tag(text)
+                    .is_ok_and(|tag| !self.ctx.db.knows_tag(&tag))
+            });
+            self.create_type.update("", epoch, |_| false);
+        } else {
+            self.create_attach.set_state("", false);
+            self.create_tag.update("", epoch, |_| false);
+            let wanted_type = match raw.split_once(':') {
+                Some((k, l)) if l.trim().is_empty() => k.trim(),
+                Some(_) => "",
+                None => raw.trim(),
+            };
+            self.create_type.update(wanted_type, epoch, |text| {
+                definable_type(text)
+                    .is_ok_and(|kind| !self.ctx.db.knows_type(&kind))
+            });
+        }
     }
 
     fn attached_chip(&self, tag: &TypedTag, count: usize, of: usize) {
@@ -2186,27 +2742,26 @@ impl Side {
     fn type_chip(
         &self,
         flow: &gtk::FlowBox,
-        tag_type: &TagType,
+        entry: &TypeEntry,
     ) -> TypeChipEntry {
-        let strategy = match strategy_of(tag_type) {
-            Some(EditStrategy::Replace) => "set",
-            Some(EditStrategy::Append) => "append",
-            Some(_) => "auto",
-            None => "固定",
-        };
-        let label =
-            tag_chip_label(&format!("{tag_type} ({strategy})"), "tag-chip");
+        let tag_type = &entry.tag_type;
+        let text = type_chip_text(tag_type);
+        let label = tag_chip_label(&text, "tag-chip");
         let click = gtk::GestureClick::new();
         click.set_button(gdk::BUTTON_PRIMARY);
         let mods = Rc::new(Cell::new(gdk::ModifierType::empty()));
-        let (captured, sel_press, tx_press, kind_press) = (
+        let (captured, sel_press, tx_press, kind_press, ro_press) = (
             mods.clone(),
             self.type_ctrl.selection.clone(),
             self.ctx.tx.clone(),
             tag_type.clone(),
+            self.preview_readonly.clone(),
         );
         click.connect_pressed(move |gesture, _, _, _| {
             captured.set(gesture.current_event_state());
+            if ro_press.get() {
+                return;
+            }
             let targets = sel_press.borrow().drag_targets(&kind_press);
             tx_press.emit(Msg::StageTempTypes(targets));
         });
@@ -2236,12 +2791,13 @@ impl Side {
         flow.append(&label);
         TypeChipEntry {
             tag_type: tag_type.clone(),
+            match_kind: entry.match_kind,
             widget: label,
         }
     }
 
     fn load_tags(&self, list: &Listing, system: bool) {
-        let filter = self.finder.filter(SideTab::Tags);
+        let filter = self.finder.filter();
         let excluded = self.tag_ctrl.attached_keys.borrow();
         let mut added = 0usize;
         while added < TAG_PAGE {
@@ -2264,33 +2820,38 @@ impl Side {
         }
     }
 
-    fn load_types(&self) {
-        let filter = self.finder.filter(SideTab::Types);
+    fn load_types(&self, list: &Listing, system: bool) {
+        let filter = self.finder.filter();
         let excluded = self.attached_type_keys.borrow();
         let mut added = 0usize;
         while added < TAG_PAGE {
-            let Some(from) = self.types.cursor() else {
+            let Some(from) = list.cursor() else {
                 return;
             };
-            let page = self.ctx.db.type_page(filter.kind(), from);
-            for kind in page.entries.iter().filter(|k| !excluded.contains(k)) {
-                let entry = self.type_chip(&self.types.flow, kind);
-                self.library_type_chips.borrow_mut().push(entry);
+            let page = self.ctx.db.type_entry_page(!system, &filter, from);
+            let page_len = page.entries.len();
+            for entry in page
+                .entries
+                .iter()
+                .filter(|e| !excluded.contains(&e.tag_type))
+            {
+                let chip = self.type_chip(&list.flow, entry);
+                list.type_chips.borrow_mut().push(chip);
                 added += 1;
             }
-            self.types.loaded(page.next);
-            if page.next.is_none() {
+            list.loaded(page.next);
+            if page.next.is_none() || page_len < TAG_PAGE {
                 break;
             }
         }
     }
 
-    fn key(&self, tab: SideTab) -> (u64, TagFilter) {
-        (self.epoch.get(), self.finder.filter(tab))
+    fn key(&self) -> (u64, bool, TagFilter) {
+        (self.epoch.get(), self.type_mode.get(), self.finder.filter())
     }
 
-    fn fresh(&self, list: &Listing, tab: SideTab) -> bool {
-        let key = self.key(tab);
+    fn fresh(&self, list: &Listing) -> bool {
+        let key = self.key();
         let stale = list.is_stale(&key);
         if stale {
             list.renew(key);
@@ -2310,7 +2871,8 @@ impl Side {
         let mut all = self.type_ctrl.chips.borrow_mut();
         all.clear();
         all.extend(self.attached_type_chips.borrow().iter().cloned());
-        all.extend(self.library_type_chips.borrow().iter().cloned());
+        all.extend(self.tags.type_chips.borrow().iter().cloned());
+        all.extend(self.system.type_chips.borrow().iter().cloned());
     }
 
     fn sync_tag_compaction(&self) {
@@ -2331,74 +2893,140 @@ impl Side {
     }
 
     fn show_lists(&self) {
-        match self.tab() {
-            SideTab::Tags => {
-                let mut rebuilt = false;
-                if self.fresh(&self.tags, SideTab::Tags) {
-                    rebuilt = true;
-                    self.load_tags(&self.tags, false);
-                }
-                let open = self.system_section.is_expanded();
-                if open && self.fresh(&self.system, SideTab::Tags) {
-                    rebuilt = true;
-                    self.load_tags(&self.system, true);
-                }
-                if rebuilt {
-                    self.rebuild_tag_chips();
-                    self.tag_ctrl.retain_visible();
-                    self.sync_tag_compaction();
-                }
+        let type_mode = self.type_mode.get();
+        let mut rebuilt = false;
+        if self.fresh(&self.tags) {
+            rebuilt = true;
+            if type_mode {
+                self.load_types(&self.tags, false);
+            } else {
+                self.load_tags(&self.tags, false);
             }
-            SideTab::Types => {
-                if self.fresh(&self.types, SideTab::Types) {
-                    self.library_type_chips.borrow_mut().clear();
-                    self.load_types();
-                    self.rebuild_type_chips();
-                    self.type_ctrl.retain_visible();
-                }
+        }
+        let open = self.system_section.is_expanded();
+        if open && self.fresh(&self.system) {
+            rebuilt = true;
+            if type_mode {
+                self.load_types(&self.system, true);
+            } else {
+                self.load_tags(&self.system, true);
             }
+        }
+        if type_mode {
+            if rebuilt {
+                self.rebuild_type_chips();
+                self.type_ctrl.retain_visible();
+            } else {
+                self.type_ctrl.sync_styles();
+            }
+        } else if rebuilt {
+            self.rebuild_tag_chips();
+            self.tag_ctrl.retain_visible();
+            self.sync_tag_compaction();
+        } else {
+            self.tag_ctrl.sync_styles();
         }
     }
 
     pub fn load_more(&self, list: TagList) {
         let system_open = self.system_section.is_expanded();
+        let type_mode = self.type_mode.get();
         let mut loaded = false;
         match list {
             TagList::User => {
-                self.load_tags(&self.tags, false);
+                if type_mode {
+                    self.load_types(&self.tags, false);
+                } else {
+                    self.load_tags(&self.tags, false);
+                }
                 loaded = true;
             }
             TagList::System => {
-                self.load_tags(&self.system, true);
+                if type_mode {
+                    self.load_types(&self.system, true);
+                } else {
+                    self.load_tags(&self.system, true);
+                }
                 loaded = true;
             }
-            TagList::Types => {
-                self.load_types();
-                self.rebuild_type_chips();
-                self.type_ctrl.retain_visible();
-            }
             TagList::Bottom if self.tags.cursor().is_some() => {
-                self.load_tags(&self.tags, false);
+                if type_mode {
+                    self.load_types(&self.tags, false);
+                } else {
+                    self.load_tags(&self.tags, false);
+                }
                 loaded = true;
             }
             TagList::Bottom if system_open => {
-                self.load_tags(&self.system, true);
+                if type_mode {
+                    self.load_types(&self.system, true);
+                } else {
+                    self.load_tags(&self.system, true);
+                }
                 loaded = true;
             }
             TagList::SystemOpened => self.show_lists(),
             TagList::Bottom => {}
         }
         if loaded {
-            self.rebuild_tag_chips();
-            self.tag_ctrl.sync_styles();
-            self.sync_tag_compaction();
+            if type_mode {
+                self.rebuild_type_chips();
+                self.type_ctrl.retain_visible();
+            } else {
+                self.rebuild_tag_chips();
+                self.tag_ctrl.sync_styles();
+                self.sync_tag_compaction();
+            }
         }
     }
 
-    fn sync_attached_tags(&self, targets: usize, tags: &[(TypedTag, usize)]) {
+    fn sync_attached(&self, targets: usize, tags: &[(TypedTag, usize)]) {
         self.selected_tag_box.set_visible(targets > 0);
-        let filter = self.finder.filter(SideTab::Tags);
-        let filtered: Vec<(TypedTag, usize)> = if targets == 0 {
+        let filter = self.finder.filter();
+        if self.type_mode.get() {
+            let (filtered, total) = if targets == 0 {
+                (Vec::new(), 0)
+            } else {
+                let total =
+                    attached_types_for_filter(tags, &TagFilter::default())
+                        .len();
+                (attached_types_for_filter(tags, &filter), total)
+            };
+            let heading = selected_types_heading(
+                targets,
+                filtered.len(),
+                total,
+                !filter.is_empty(),
+            );
+            self.selected_tag_section.set_label(Some(&heading));
+            if !replaced(
+                &self.shown_attached,
+                ShownAttached::Types(targets, filtered.clone()),
+            ) {
+                self.type_ctrl.sync_styles();
+                return;
+            }
+            self.attached.remove_all();
+            self.attached_chips.borrow_mut().clear();
+            self.attached_type_chips.borrow_mut().clear();
+            for entry in &filtered {
+                let chip = self.type_chip(&self.attached, entry);
+                self.attached_type_chips.borrow_mut().push(chip);
+            }
+            self.tag_ctrl.attached_keys.borrow_mut().clear();
+            let next_keys: Vec<TagType> =
+                filtered.iter().map(|e| e.tag_type.clone()).collect();
+            if *self.attached_type_keys.borrow() != next_keys {
+                *self.attached_type_keys.borrow_mut() = next_keys;
+                self.tags.invalidate();
+                self.system.invalidate();
+            }
+            self.rebuild_type_chips();
+            self.type_ctrl.retain_visible();
+            return;
+        }
+
+        let mut filtered: Vec<(TypedTag, usize)> = if targets == 0 {
             Vec::new()
         } else {
             tags.iter()
@@ -2406,16 +3034,28 @@ impl Side {
                 .cloned()
                 .collect()
         };
-        let heading = selected_tags_heading(targets, filtered.len());
+        sort_attached_tags_for_filter(&mut filtered, &filter);
+        let heading = selected_tags_heading(
+            targets,
+            filtered.len(),
+            tags.len(),
+            !filter.is_empty(),
+        );
         self.selected_tag_section.set_label(Some(&heading));
-        if !replaced(&self.shown_attached, (targets, filtered.clone())) {
+        if !replaced(
+            &self.shown_attached,
+            ShownAttached::Tags(targets, filtered.clone()),
+        ) {
+            self.tag_ctrl.sync_styles();
             return;
         }
         self.attached.remove_all();
         self.attached_chips.borrow_mut().clear();
+        self.attached_type_chips.borrow_mut().clear();
         for (tag, count) in &filtered {
             self.attached_chip(tag, *count, targets);
         }
+        self.attached_type_keys.borrow_mut().clear();
         let next_keys: Vec<TypedTag> =
             filtered.iter().map(|(tag, _)| tag.clone()).collect();
         if *self.tag_ctrl.attached_keys.borrow() != next_keys {
@@ -2428,31 +3068,16 @@ impl Side {
         self.sync_tag_compaction();
     }
 
-    fn sync_attached_types(&self, targets: usize, tags: &[(TypedTag, usize)]) {
-        self.selected_type_box.set_visible(targets > 0);
-        let filter = self.finder.filter(SideTab::Types);
-        let filtered = if targets == 0 {
-            Vec::new()
-        } else {
-            attached_types_from_tags(tags, filter.kind())
-        };
-        let heading = selected_types_heading(targets, filtered.len());
-        self.selected_type_section.set_label(Some(&heading));
-        if !replaced(&self.shown_attached_types, (targets, filtered.clone())) {
-            return;
-        }
-        self.attached_types.remove_all();
-        self.attached_type_chips.borrow_mut().clear();
-        for kind in &filtered {
-            let entry = self.type_chip(&self.attached_types, kind);
-            self.attached_type_chips.borrow_mut().push(entry);
-        }
-        if *self.attached_type_keys.borrow() != filtered {
-            *self.attached_type_keys.borrow_mut() = filtered;
-            self.types.invalidate();
-        }
-        self.rebuild_type_chips();
-        self.type_ctrl.retain_visible();
+    fn refresh_inspector_view(&self) {
+        let (targets, tags) = self.last_inspector.borrow().clone();
+        let epoch = self.epoch.get();
+        self.finder.sync();
+        self.sync_filter_frames();
+        self.show_create_buttons(&tags, targets, epoch);
+        self.sync_attached(targets, &tags);
+        self.show_lists();
+        self.tag_ctrl.sync_styles();
+        self.type_ctrl.sync_styles();
     }
 
     pub fn show_inspector(
@@ -2461,23 +3086,153 @@ impl Side {
         tags: Vec<(TypedTag, usize)>,
         epoch: u64,
     ) {
-        self.finder.sync(self.tab());
-        self.show_create_buttons(&tags, targets, epoch);
-        self.sync_attached_tags(targets, &tags);
-        self.sync_attached_types(targets, &tags);
+        self.last_inspector.replace((targets, tags));
         self.epoch.set(epoch);
-        self.show_lists();
+        self.refresh_inspector_view();
     }
 
     pub fn show_stage(&self, shelf: &StageShelf, trash_mode: bool) {
-        self.stage_pane.show(shelf, trash_mode);
+        set_class(&self.trash, "trash-active", trash_mode);
+        self.stage_pane.show(shelf);
+    }
+
+    pub fn apply_finder_filter(&self, query: &str) {
+        if finder_has_focus(&self.finder.input.entry) {
+            clear_window_focus(&self.finder.root);
+        }
+        self.finder.set_filter(query);
+        self.refresh_inspector_view();
+    }
+
+    pub fn add_cut_types(&self, types: Vec<TagType>) -> Option<u64> {
+        if types.is_empty() {
+            return None;
+        }
+        let id = self.next_cut_id.get().wrapping_add(1);
+        self.next_cut_id.set(id);
+        self.cut_types.borrow_mut().push(CutTypeEntry { id, types });
+        self.rebuild_cut_type_chips();
+        Some(id)
+    }
+
+    pub fn remove_cut_type(&self, id: u64) -> bool {
+        let mut list = self.cut_types.borrow_mut();
+        let before = list.len();
+        list.retain(|entry| entry.id != id);
+        let removed = list.len() != before;
+        drop(list);
+        if removed {
+            self.rebuild_cut_type_chips();
+        }
+        removed
+    }
+
+    fn rebuild_cut_type_chips(&self) {
+        self.cut_types_flow.remove_all();
+        let entries = self.cut_types.borrow().clone();
+        self.cut_type_box.set_visible(!entries.is_empty());
+        for entry in &entries {
+            let chip = self.cut_type_chip(entry);
+            self.cut_types_flow.append(&chip);
+        }
+    }
+
+    fn cut_type_chip(&self, entry: &CutTypeEntry) -> gtk::Widget {
+        let id = entry.id;
+        let text = cut_type_label(&entry.types);
+        let tooltip = cut_type_tooltip(&entry.types);
+        let payload = match entry.types.as_slice() {
+            [one] => Payload::Type(one.clone(), Origin::CutType(id)),
+            many => Payload::Types(many.to_vec(), Origin::CutType(id)),
+        };
+        let widget: gtk::Widget = if entry.types.len() > 1 {
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+            row.add_css_class("stack-chip");
+            row.append(&stack_icon_widget(18));
+            let label = gtk::Label::new(Some(&text));
+            label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+            label.set_max_width_chars(26);
+            row.append(&label);
+            row.set_tooltip_text(Some(&tooltip));
+            row.upcast()
+        } else {
+            tag_chip_label(&text, "tag-chip").upcast()
+        };
+
+        let click = gtk::GestureClick::new();
+        click.set_button(gdk::BUTTON_PRIMARY);
+        let mods = Rc::new(Cell::new(gdk::ModifierType::empty()));
+        let (cap, tx_p, ts_p, ro_p) = (
+            mods.clone(),
+            self.ctx.tx.clone(),
+            entry.types.clone(),
+            self.preview_readonly.clone(),
+        );
+        click.connect_pressed(move |gesture, _, _, _| {
+            cap.set(gesture.current_event_state());
+            if ro_p.get() {
+                return;
+            }
+            tx_p.emit(Msg::StageTempTypes(ts_p.clone()));
+        });
+        let (focus_rel, ro_rel, tx_rel, ts_rel) = (
+            self.focus_active.clone(),
+            self.preview_readonly.clone(),
+            self.ctx.tx.clone(),
+            entry.types.clone(),
+        );
+        click.connect_released(move |_, _, _, _| {
+            if focus_rel.get() || ro_rel.get() || ts_rel.is_empty() {
+                return;
+            }
+            if mods.get().contains(gdk::ModifierType::CONTROL_MASK) {
+                let joined = ts_rel
+                    .iter()
+                    .map(type_chip_text)
+                    .collect::<Vec<_>>()
+                    .join(" & ");
+                tx_rel.emit(Msg::AppendQuery("&".into(), joined));
+            } else {
+                tx_rel.emit(Msg::ReplaceQueryTypes(ts_rel.clone()));
+            }
+            tx_rel.emit(Msg::RemoveCutType(id));
+        });
+        widget.add_controller(click);
+
+        let (menu_payload, ro_menu) =
+            (payload.clone(), self.preview_readonly.clone());
+        context_menu(&widget, &self.ctx, move |panel, tx| {
+            if ro_menu.get() {
+                return None;
+            }
+            let menu = gtk::Box::new(gtk::Orientation::Vertical, 4);
+            menu.append(&panel.button(
+                "下ペインへ仮置き",
+                tx,
+                Msg::Dropped(menu_payload.clone(), Zone::Stage),
+            ));
+            menu.append(&panel.button(
+                "枠から消す",
+                tx,
+                Msg::RemoveCutType(id),
+            ));
+            Some(menu)
+        });
+
+        dnd::chip_source(&widget, payload, &text);
+        widget
     }
 
     #[cfg(test)]
     pub(crate) fn show_types_tab(&self) {
-        self.tabs.set_visible_child_name(TYPES);
-        self.finder.sync(SideTab::Types);
-        self.show_lists();
+        self.type_toggle.set_active(true);
+        self.refresh_inspector_view();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn show_tags_tab(&self) {
+        self.type_toggle.set_active(false);
+        self.refresh_inspector_view();
     }
 
     #[cfg(test)]
@@ -2518,6 +3273,11 @@ impl Side {
         self.type_ctrl.sync_styles();
         self.type_ctrl.commit_selection();
     }
+
+    #[cfg(test)]
+    pub(crate) fn backspace_finder_kind_ghost_for_test(&self) -> bool {
+        self.finder.input.clear_ghost_if_empty()
+    }
 }
 
 #[cfg(test)]
@@ -2531,13 +3291,14 @@ mod tests {
     use ttfm::types::ItemId;
 
     use super::{
-        attached_types_from_tags, can_attach_wanted, dragged_stage_height,
-        is_interactive_target, resolve_drag_origin, selected_tags_heading,
-        selected_types_heading, should_clear_stage_hover_mute,
-        stage_expanded_height, widget_rect, Side, SideTab, TYPES,
+        attached_types_for_filter, can_attach_wanted, cut_type_label,
+        dragged_stage_height, is_interactive_target, resolve_drag_origin,
+        selected_tags_heading, selected_types_heading,
+        should_clear_stage_hover_mute, sort_attached_tags_for_filter,
+        stage_expanded_height, type_chip_text, widget_rect, Side, SideTab,
     };
     use crate::app::{Msg, StageShelf, Staged};
-    use crate::model::db::Db;
+    use crate::model::db::{Db, TagFilter, TypeEntry, TypeMatch};
     use crate::model::query::{analyze_query_chips, STAR_QUERY};
     use crate::model::tags::parse_tag;
     use crate::ui::dnd::Origin;
@@ -2566,24 +3327,20 @@ mod tests {
         let side = Side::new(&ctx);
         assert_eq!(side.tab(), SideTab::Tags);
         assert!(!side.selected_tag_box.is_visible());
-        assert!(!side.selected_type_box.is_visible());
 
         let tags = vec![(parse_tag("project:selector").unwrap(), 1)];
         side.show_inspector(1, tags.clone(), 1);
         assert_eq!(side.tab(), SideTab::Tags);
         assert!(side.selected_tag_box.is_visible());
-        assert!(side.selected_type_box.is_visible());
 
-        side.tabs.set_visible_child_name(TYPES);
+        side.show_types_tab();
         side.show_inspector(1, tags, 1);
         assert_eq!(side.tab(), SideTab::Types);
         assert!(side.selected_tag_box.is_visible());
-        assert!(side.selected_type_box.is_visible());
 
         side.show_inspector(0, Vec::new(), 1);
         assert_eq!(side.tab(), SideTab::Types);
         assert!(!side.selected_tag_box.is_visible());
-        assert!(!side.selected_type_box.is_visible());
     }
 
     #[test]
@@ -2797,22 +3554,95 @@ mod tests {
     }
 
     #[test]
-    fn attached_types_from_tags_deduplicates_and_filters() {
+    fn attached_types_for_filter_deduplicates_and_orders_by_match_tier() {
         let tags = vec![
-            (parse_tag("project:a").unwrap(), 1),
             (parse_tag("status:todo").unwrap(), 1),
+            (parse_tag("project:a").unwrap(), 1),
+            (parse_tag("filename:a").unwrap(), 1),
+            (parse_tag("name:todo").unwrap(), 1),
+            (parse_tag("todo_list:alpha").unwrap(), 1),
             (parse_tag("project:b").unwrap(), 1),
             (parse_tag("null:ignored").unwrap(), 1),
         ];
         assert_eq!(
-            attached_types_from_tags(&tags, ""),
-            vec![TagType::from("project"), TagType::from("status")]
+            attached_types_for_filter(&tags, &TagFilter::default()),
+            vec![
+                TypeEntry {
+                    tag_type: TagType::from("status"),
+                    match_kind: TypeMatch::Direct,
+                },
+                TypeEntry {
+                    tag_type: TagType::from("project"),
+                    match_kind: TypeMatch::Direct,
+                },
+                TypeEntry {
+                    tag_type: TagType::from("filename"),
+                    match_kind: TypeMatch::Direct,
+                },
+                TypeEntry {
+                    tag_type: TagType::from("name"),
+                    match_kind: TypeMatch::Direct,
+                },
+                TypeEntry {
+                    tag_type: TagType::from("todo_list"),
+                    match_kind: TypeMatch::Direct,
+                },
+            ]
         );
         assert_eq!(
-            attached_types_from_tags(&tags, "stat"),
-            vec![TagType::from("status")]
+            attached_types_for_filter(&tags, &TagFilter::parse("todo")),
+            vec![
+                TypeEntry {
+                    tag_type: TagType::from("todo_list"),
+                    match_kind: TypeMatch::Direct,
+                },
+                TypeEntry {
+                    tag_type: TagType::from("status"),
+                    match_kind: TypeMatch::Indirect,
+                },
+                TypeEntry {
+                    tag_type: TagType::from("name"),
+                    match_kind: TypeMatch::Indirect,
+                },
+            ]
         );
-        assert!(attached_types_from_tags(&[], "").is_empty());
+        assert_eq!(
+            attached_types_for_filter(&tags, &TagFilter::parse("name")),
+            vec![
+                TypeEntry {
+                    tag_type: TagType::from("name"),
+                    match_kind: TypeMatch::Exact,
+                },
+                TypeEntry {
+                    tag_type: TagType::from("filename"),
+                    match_kind: TypeMatch::Direct,
+                },
+            ]
+        );
+        assert!(
+            attached_types_for_filter(&[], &TagFilter::default()).is_empty()
+        );
+    }
+
+    #[test]
+    fn type_chip_text_uses_trailing_colon() {
+        assert_eq!(type_chip_text(&TagType::from("album")), "album:");
+        assert_eq!(type_chip_text(&TagType::from("size")), "size:");
+        assert_eq!(type_chip_text(&TagType::from("item_id")), "item_id:");
+    }
+
+    #[test]
+    fn sort_attached_tags_for_filter_places_exact_first_and_keeps_order() {
+        let extra = parse_tag("status:todo_extra").unwrap();
+        let proj = parse_tag("project:alpha").unwrap();
+        let exact = parse_tag("status:todo").unwrap();
+        let mut items =
+            vec![(extra.clone(), 1), (proj.clone(), 2), (exact.clone(), 1)];
+        sort_attached_tags_for_filter(
+            &mut items,
+            &TagFilter::new("status", "todo"),
+        );
+        assert_eq!(items, vec![(exact, 1), (extra, 1), (proj, 2)]);
     }
 
     #[test]
@@ -2905,14 +3735,47 @@ mod tests {
     #[test]
     fn selected_section_headings_include_target_and_item_counts() {
         assert_eq!(
-            selected_tags_heading(1, 5),
+            selected_tags_heading(1, 5, 5, false),
             "対象: 1 件・5 タグ (灰色は編集不可)"
         );
         assert_eq!(
-            selected_tags_heading(3, 0),
+            selected_tags_heading(3, 0, 0, false),
             "対象: 3 件・0 タグ (灰色は編集不可)"
         );
-        assert_eq!(selected_types_heading(2, 4), "対象: 2 件・4 Type");
+        assert_eq!(
+            selected_tags_heading(1, 2, 7, true),
+            "対象: 1 件・2/7 タグ (絞込中)"
+        );
+        assert_eq!(
+            selected_types_heading(2, 4, 4, false),
+            "対象: 2 件・4 Type"
+        );
+        assert_eq!(
+            selected_types_heading(2, 1, 5, true),
+            "対象: 2 件・1/5 Type (絞込中)"
+        );
+    }
+
+    #[test]
+    fn filter_heading_text_formats_tag_and_type_filters() {
+        use super::filter_heading_text;
+
+        assert_eq!(filter_heading_text("", &TagFilter::default()), None);
+        assert_eq!(
+            filter_heading_text("todo", &TagFilter::parse("todo")),
+            Some("絞り込み中: todo".to_string())
+        );
+        assert_eq!(
+            filter_heading_text(
+                "status:todo",
+                &TagFilter::parse("status:todo")
+            ),
+            Some("絞り込み中: status:todo".to_string())
+        );
+        assert_eq!(
+            filter_heading_text(":todo", &TagFilter::parse(":todo")),
+            Some("絞り込み中: :todo".to_string())
+        );
     }
 
     #[test]
@@ -2921,15 +3784,10 @@ mod tests {
             let ctx = test_ctx();
             let side = Side::new(&ctx);
             assert!(side.selected_tag_section.is_expanded());
-            assert!(side.selected_type_section.is_expanded());
             assert!(side.system_section.is_expanded());
             assert_eq!(
                 side.selected_tag_section.widget_name(),
                 "selected-tags-expander"
-            );
-            assert_eq!(
-                side.selected_type_section.widget_name(),
-                "selected-types-expander"
             );
             assert_eq!(
                 side.system_section.widget_name(),
@@ -2938,13 +3796,455 @@ mod tests {
 
             side.set_focused(true);
             side.selected_tag_section.set_expanded(false);
-            side.selected_type_section.set_expanded(false);
             assert!(!side.selected_tag_section.is_expanded());
-            assert!(!side.selected_type_section.is_expanded());
 
             side.set_focused(false);
             assert!(side.selected_tag_section.is_expanded());
-            assert!(side.selected_type_section.is_expanded());
+        });
+    }
+
+    #[test]
+    fn cut_type_entry_formats_single_and_stack_labels() {
+        assert_eq!(cut_type_label(&[]), "");
+        assert_eq!(cut_type_label(&[TagType::from("status")]), "status:");
+        assert_eq!(
+            cut_type_label(&[
+                TagType::from("status"),
+                TagType::from("project"),
+            ]),
+            "status: (+1)"
+        );
+    }
+
+    #[test]
+    fn side_cut_types_add_deduplicates_keeps_finder_and_removes_on_consume() {
+        crate::on_gtk_thread(|| {
+            let ctx = test_ctx();
+            let side = Side::new(&ctx);
+            assert!(!side.cut_type_box.is_visible());
+            side.finder.input.set_value("existing", false);
+
+            let id1 =
+                side.add_cut_types(vec![TagType::from("status")]).unwrap();
+            assert_eq!(side.tab(), SideTab::Tags);
+            assert!(side.cut_type_box.is_visible());
+            assert_eq!(side.finder.input.entry.text(), "existing");
+            assert_eq!(side.cut_types.borrow().len(), 1);
+
+            let id2 = side
+                .add_cut_types(vec![
+                    TagType::from("status"),
+                    TagType::from("project"),
+                ])
+                .unwrap();
+            assert_eq!(side.cut_types.borrow().len(), 2);
+
+            assert!(side.remove_cut_type(id1));
+            assert!(side.cut_type_box.is_visible());
+            assert_eq!(side.cut_types.borrow().len(), 1);
+
+            assert!(side.remove_cut_type(id2));
+            assert!(!side.cut_type_box.is_visible());
+            assert!(!side.remove_cut_type(id2));
+        });
+    }
+
+    #[test]
+    fn ghost_entry_stashes_restores_replaces_and_clears_on_backspace() {
+        crate::on_gtk_thread(|| {
+            use super::GhostEntry;
+
+            let (ctx, _rx) = test_ctx_with_rx();
+            let pending = Rc::new(RefCell::new(None));
+            let entry = GhostEntry::new(&ctx.tx, &pending, "Type");
+
+            entry.set_value("status", true);
+            assert_eq!(entry.effective_text(), "status");
+            assert_eq!(entry.entry.placeholder_text().as_deref(), Some("*"));
+
+            entry.on_focus_in();
+            assert_eq!(entry.entry.text(), "");
+            assert_eq!(
+                entry.entry.placeholder_text().as_deref(),
+                Some("status")
+            );
+            assert_eq!(entry.effective_text(), "status");
+
+            entry.on_focus_out();
+            assert_eq!(entry.entry.text(), "status");
+            assert_eq!(entry.entry.placeholder_text().as_deref(), Some("*"));
+
+            entry.on_focus_in();
+            entry.entry.set_text("proj");
+            assert_eq!(entry.effective_text(), "proj");
+            assert_eq!(entry.entry.placeholder_text().as_deref(), Some("*"));
+            entry.on_focus_out();
+            assert_eq!(entry.entry.text(), "proj");
+
+            entry.on_focus_in();
+            assert!(entry.clear_ghost_if_empty());
+            assert_eq!(entry.effective_text(), "");
+            assert_eq!(entry.entry.placeholder_text().as_deref(), Some("*"));
+            assert!(!entry.clear_ghost_if_empty());
+        });
+    }
+
+    #[test]
+    fn finder_pin_visual_switches_icon_and_tooltip() {
+        use super::finder_pin_visual;
+
+        assert_eq!(
+            finder_pin_visual(false),
+            ("view-pin-symbolic", "絞り込みを固定")
+        );
+        assert_eq!(
+            finder_pin_visual(true),
+            ("edit-clear-symbolic", "固定を解除してクリア")
+        );
+    }
+
+    #[test]
+    fn finder_pin_off_clears_and_unpinned_auto_clears() {
+        crate::on_gtk_thread(|| {
+            let ctx = test_ctx();
+            let side = Side::new(&ctx);
+
+            assert_eq!(
+                side.finder.pin.icon_name().as_deref(),
+                Some("view-pin-symbolic")
+            );
+            side.apply_finder_filter("status:todo");
+            assert!(side.has_finder_filter());
+            assert!(!side.is_finder_pinned());
+            assert!(side.clear_finder_if_unpinned());
+            assert!(!side.has_finder_filter());
+            assert!(!side.clear_finder_if_unpinned());
+
+            side.apply_finder_filter("status:todo");
+            side.set_finder_pinned(true);
+            assert!(side.is_finder_pinned());
+            assert_eq!(
+                side.finder.pin.icon_name().as_deref(),
+                Some("edit-clear-symbolic")
+            );
+            assert!(!side.clear_finder_if_unpinned());
+            assert!(side.has_finder_filter());
+
+            side.set_finder_pinned(false);
+            assert!(!side.is_finder_pinned());
+            assert_eq!(
+                side.finder.pin.icon_name().as_deref(),
+                Some("view-pin-symbolic")
+            );
+            assert!(!side.has_finder_filter());
+        });
+    }
+
+    #[test]
+    fn ghost_entry_reacts_to_event_controller_focus() {
+        crate::on_gtk_thread(|| {
+            use super::GhostEntry;
+
+            let (ctx, _rx) = test_ctx_with_rx();
+            let pending = Rc::new(RefCell::new(None));
+            let ge = GhostEntry::new(&ctx.tx, &pending, "Type");
+            ge.set_value("status", true);
+
+            let ctrls = ge.entry.observe_controllers();
+            let focus = (0..ctrls.n_items())
+                .filter_map(|i| ctrls.item(i))
+                .find_map(|c| c.downcast::<gtk::EventControllerFocus>().ok())
+                .expect("GhostEntry must use EventControllerFocus");
+
+            focus.emit_by_name::<()>("enter", &[]);
+            assert_eq!(ge.entry.text(), "");
+            assert_eq!(ge.entry.placeholder_text().as_deref(), Some("status"));
+            assert_eq!(ge.effective_text(), "status");
+
+            focus.emit_by_name::<()>("leave", &[]);
+            assert_eq!(ge.entry.text(), "status");
+            assert_eq!(ge.entry.placeholder_text().as_deref(), Some("*"));
+        });
+    }
+
+    #[test]
+    fn should_clear_finder_focus_excludes_only_finder_entries() {
+        crate::on_gtk_thread(|| {
+            use super::should_clear_finder_focus;
+
+            let ctx = test_ctx();
+            let side = Side::new(&ctx);
+            let input = &side.finder.input.entry;
+            let text_child = input
+                .first_child()
+                .expect("gtk::Entry has internal Text child");
+
+            assert!(!should_clear_finder_focus(
+                Some(input.upcast_ref()),
+                input
+            ));
+            assert!(!should_clear_finder_focus(Some(&text_child), input));
+            assert!(should_clear_finder_focus(
+                Some(side.finder.root.upcast_ref()),
+                input
+            ));
+            assert!(should_clear_finder_focus(
+                Some(side.inspector.upcast_ref()),
+                input
+            ));
+            assert!(should_clear_finder_focus(None, input));
+        });
+    }
+
+    #[test]
+    fn type_toggle_switches_tags_and_types_with_scissors_drag_swap() {
+        crate::on_gtk_thread(|| {
+            use crate::ui::dnd::{set_active_drag, Payload};
+
+            let ctx = test_ctx();
+            let side = Side::new(&ctx);
+            let stack = side
+                .type_toggle
+                .child()
+                .and_downcast::<gtk::Stack>()
+                .expect("type toggle must contain Stack");
+            assert_eq!(stack.visible_child_name().as_deref(), Some("label"));
+            assert!(!side.type_toggle.has_css_class("side-type-scissors"));
+
+            set_active_drag(Some(Payload::Tag(
+                parse_tag("status:todo").unwrap(),
+                Origin::Library,
+            )));
+            assert_eq!(stack.visible_child_name().as_deref(), Some("scissors"));
+            assert!(side.type_toggle.has_css_class("side-type-scissors"));
+
+            set_active_drag(None);
+            assert_eq!(stack.visible_child_name().as_deref(), Some("label"));
+            assert!(!side.type_toggle.has_css_class("side-type-scissors"));
+
+            side.apply_finder_filter("todo");
+            side.show_types_tab();
+            side.show_inspector(0, Vec::new(), 1);
+            assert_eq!(side.tab(), SideTab::Types);
+            assert!(side.type_toggle.has_css_class("side-type-active"));
+            let status_entry = side
+                .type_ctrl
+                .chips
+                .borrow()
+                .iter()
+                .find(|c| c.tag_type == TagType::from("status"))
+                .cloned()
+                .expect("status: must appear via status:todo label match");
+            assert_eq!(status_entry.match_kind, TypeMatch::Indirect);
+            assert!(status_entry.widget.has_css_class("tag-chip-indirect"));
+        });
+    }
+
+    #[test]
+    fn side_header_places_type_toggle_left_and_trash_right() {
+        fn has_trash_btn(root: &gtk::Widget) -> bool {
+            let mut stack = vec![root.clone()];
+            while let Some(w) = stack.pop() {
+                if let Some(b) = w.downcast_ref::<gtk::Button>() {
+                    if b.widget_name() == "side-trash-button"
+                        || b.icon_name().as_deref()
+                            == Some("user-trash-symbolic")
+                    {
+                        return true;
+                    }
+                }
+                let mut child = w.first_child();
+                while let Some(c) = child {
+                    stack.push(c.clone());
+                    child = c.next_sibling();
+                }
+            }
+            false
+        }
+
+        crate::on_gtk_thread(|| {
+            let (ctx, rx) = test_ctx_with_rx();
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            glib::MainContext::default()
+                .spawn_local(collect_msgs(rx, seen.clone()));
+            let side = Side::new(&ctx);
+            let row = side
+                .type_toggle
+                .parent()
+                .and_downcast::<gtk::Box>()
+                .expect("type_toggle must sit in header_row");
+            assert_eq!(
+                row.first_child(),
+                Some(side.type_toggle.clone().upcast::<gtk::Widget>())
+            );
+            assert_eq!(
+                row.last_child(),
+                Some(side.trash.clone().upcast::<gtk::Widget>())
+            );
+            assert_eq!(side.trash.widget_name(), "side-trash-button");
+            let overlay = side
+                .trash
+                .child()
+                .and_downcast::<gtk::Overlay>()
+                .expect("trash child must be gtk::Overlay");
+            let base = overlay
+                .child()
+                .and_downcast::<gtk::Image>()
+                .expect("trash base child must be gtk::Image");
+            assert_eq!(base.widget_name(), "trash-base-icon");
+            assert_eq!(
+                base.icon_name().as_deref(),
+                Some("user-trash-symbolic")
+            );
+            let forbid = base
+                .next_sibling()
+                .and_downcast::<gtk::Image>()
+                .expect("trash overlay must include forbidden gtk::Image");
+            assert_eq!(forbid.widget_name(), "trash-forbidden-icon");
+            assert_eq!(
+                forbid.icon_name().as_deref(),
+                Some("action-unavailable-symbolic")
+            );
+            assert!(!forbid.is_visible());
+            assert!(!has_trash_btn(side.stage.upcast_ref()));
+
+            side.show_stage(&StageShelf::default(), true);
+            assert!(side.trash.has_css_class("trash-active"));
+            side.show_stage(&StageShelf::default(), false);
+            assert!(!side.trash.has_css_class("trash-active"));
+
+            side.trash.emit_clicked();
+            let msgs = drain_msgs(&seen);
+            assert!(matches!(msgs.as_slice(), [Msg::ToggleTrash]), "{msgs:?}");
+        });
+    }
+
+    #[test]
+    fn trash_button_updates_classes_and_forbidden_icon_on_drag() {
+        use crate::ui::dnd::{set_active_drag, set_focus_active, Payload};
+        use ttfm::types::ItemId;
+
+        crate::on_gtk_thread(|| {
+            let ctx = test_ctx();
+            let side = Side::new(&ctx);
+            let overlay =
+                side.trash.child().and_downcast::<gtk::Overlay>().unwrap();
+            let forbid = overlay
+                .child()
+                .unwrap()
+                .next_sibling()
+                .and_downcast::<gtk::Image>()
+                .unwrap();
+
+            assert!(!side.trash.has_css_class("trash-drop-ready"));
+            assert!(!side.trash.has_css_class("trash-drop-forbidden"));
+            assert!(!forbid.is_visible());
+
+            // Deletable: Items & Library custom Tag/Type.
+            let lib_tag = Payload::Tag(
+                parse_tag("status:todo").unwrap(),
+                Origin::Library,
+            );
+            let lib_type =
+                Payload::Type(TagType::from("status"), Origin::Library);
+            for payload in
+                [Payload::Items(vec![ItemId::Stored(1)]), lib_tag, lib_type]
+            {
+                set_active_drag(Some(payload.clone()));
+                assert!(
+                    side.trash.has_css_class("trash-drop-ready"),
+                    "{payload:?}"
+                );
+                assert!(
+                    !side.trash.has_css_class("trash-drop-forbidden"),
+                    "{payload:?}"
+                );
+                assert!(!forbid.is_visible(), "{payload:?}");
+            }
+
+            // Focus-dependent Inspector tag: forbidden when unfocused.
+            let ins_tag = Payload::Tag(
+                parse_tag("status:todo").unwrap(),
+                Origin::Inspector,
+            );
+            set_focus_active(false);
+            set_active_drag(Some(ins_tag.clone()));
+            assert!(side.trash.has_css_class("trash-drop-forbidden"));
+            assert!(!side.trash.has_css_class("trash-drop-ready"));
+            assert!(forbid.is_visible());
+
+            set_focus_active(true);
+            set_active_drag(Some(ins_tag));
+            assert!(side.trash.has_css_class("trash-drop-ready"));
+            assert!(!side.trash.has_css_class("trash-drop-forbidden"));
+            assert!(!forbid.is_visible());
+
+            // Non-deletable system tag/type & query.
+            for payload in [
+                Payload::Tag(parse_tag("size:10").unwrap(), Origin::Library),
+                Payload::Type(TagType::from("name"), Origin::Library),
+                Payload::Query("status:todo".into()),
+            ] {
+                set_active_drag(Some(payload.clone()));
+                assert!(
+                    side.trash.has_css_class("trash-drop-forbidden"),
+                    "{payload:?}"
+                );
+                assert!(
+                    !side.trash.has_css_class("trash-drop-ready"),
+                    "{payload:?}"
+                );
+                assert!(forbid.is_visible(), "{payload:?}");
+            }
+
+            set_active_drag(None);
+            set_focus_active(false);
+            assert!(!side.trash.has_css_class("trash-drop-ready"));
+            assert!(!side.trash.has_css_class("trash-drop-forbidden"));
+            assert!(!forbid.is_visible());
+        });
+    }
+
+    #[test]
+    fn side_preview_readonly_blocks_edits_selection_and_keeps_search() {
+        use crate::ui::dnd::is_drag_blocked;
+
+        crate::on_gtk_thread(|| {
+            let ctx = test_ctx();
+            let side = Side::new(&ctx);
+            side.apply_finder_filter("newkind:demo");
+            side.show_inspector(0, Vec::new(), 1);
+            assert!(side.create_tag.button.is_visible());
+
+            let todo = parse_tag("status:todo").unwrap();
+            side.tag_ctrl.handle_chip_click(todo.clone(), false);
+            assert!(side.has_tag_selection());
+
+            side.set_preview_readonly(true);
+            assert!(is_drag_blocked());
+            assert!(!side.has_tag_selection());
+            assert!(!side.create_tag.button.is_visible());
+            assert!(!side.create_type.button.is_visible());
+            assert!(!side.create_attach.button.is_visible());
+
+            side.tag_ctrl.handle_chip_click(todo, false);
+            assert!(!side.has_tag_selection());
+
+            side.show_types_tab();
+            assert_eq!(side.tab(), SideTab::Types);
+            side.type_ctrl
+                .handle_chip_click(TagType::from("status"), false);
+            assert!(!side.has_type_selection());
+            assert!(!side.create_type.button.is_visible());
+
+            side.show_tags_tab();
+            side.apply_finder_filter("status:todo");
+            assert!(side.has_finder_filter());
+
+            side.apply_finder_filter("newkind:demo");
+            side.set_preview_readonly(false);
+            assert!(!is_drag_blocked());
+            assert!(side.create_tag.button.is_visible());
         });
     }
 }

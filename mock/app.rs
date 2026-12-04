@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -10,7 +11,7 @@ use ttfm::edit::QueryType;
 use ttfm::types::{ItemId, SType};
 use ttfm::{Item, ItemKind, SearchOptions, SearchResponse, TagType, TypedTag};
 
-use crate::model::db::{Db, PAGE_SIZE};
+use crate::model::db::{Db, DeleteResult, DeleteSummary, PAGE_SIZE};
 use crate::model::favorites::FavoritesStore;
 use crate::model::history::HistoryStore;
 use crate::model::pane_layout::{PaneArea, PaneSplit};
@@ -22,8 +23,9 @@ use crate::model::stage::{staged_for_focus, tags_or_query, types_or_query};
 pub use crate::model::stage::{StageClickOutcome, StageId, StageShelf, Staged};
 use crate::model::tags::{
     can_untag, copy_text_for_selection, definable_tag, definable_type,
-    focus_query_operand, id_query, is_droppable, is_editable, item_path,
-    item_title, parse_tag, tag_text, virtual_tag_item, virtual_type_item,
+    focus_query_operand, id_query, is_droppable, is_editable, item_all_tags,
+    item_path, item_title, parse_tag, tag_text, virtual_tag_item,
+    virtual_type_item,
 };
 use crate::model::ui_prefs::UiPrefsStore;
 use crate::ui::bar::Bar;
@@ -85,6 +87,8 @@ pub enum Msg {
     OpenFocused,
     DeleteFocused,
     DeleteSelected,
+    ConfirmDeletePreview,
+    CancelDeletePreview,
     ToggleTrash,
     Enter,
     Escape,
@@ -109,6 +113,9 @@ pub enum Msg {
     UndoQuery,
     RedoQuery,
     ToggleStagePin(StageId),
+    DemoteStage(StageId),
+    RemoveCutType(u64),
+    ClearUnpinnedFinder,
     ToggleFocusedStagePin,
     Dropped(Payload, Zone),
     FilesDropped(Vec<PathBuf>),
@@ -140,6 +147,21 @@ pub struct App {
     missing: Option<TypedTag>,
     tags_epoch: u64,
     settings: Settings,
+    delete_preview: Option<DeletePreview>,
+    preview_flag: Rc<Cell<bool>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum DeleteTargetKind {
+    Tags(Vec<TypedTag>),
+    Types(Vec<TagType>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct DeletePreview {
+    target: DeleteTargetKind,
+    summary: DeleteSummary,
+    preview_query: String,
 }
 
 struct Startup {
@@ -291,6 +313,12 @@ impl App {
         }
     }
 
+    fn active_query(&self) -> &str {
+        self.delete_preview
+            .as_ref()
+            .map_or(&self.query.committed, |p| p.preview_query.as_str())
+    }
+
     fn page(&self, offset: usize, n: usize) -> Result<SearchResponse, String> {
         let options = SearchOptions {
             n: Some(n),
@@ -298,7 +326,7 @@ impl App {
             order: self.list.order(),
             ..Default::default()
         };
-        let found = self.db.search(&self.query.committed, options);
+        let found = self.db.search(self.active_query(), options);
         found.map_err(|error| format!("検索に失敗しました: {error}"))
     }
 
@@ -309,7 +337,11 @@ impl App {
         self.list.set_items(&self.items, self.has_more);
         let items = &self.items;
         self.focus.retain(|id| items.iter().any(|i| i.id == *id));
-        self.missing = self.missing_tag();
+        self.missing = if self.delete_preview.is_some() {
+            None
+        } else {
+            self.missing_tag()
+        };
         Ok(())
     }
 
@@ -384,11 +416,10 @@ impl App {
     fn target_tags(&self, targets: &[ItemId]) -> Vec<(TypedTag, usize)> {
         let mut counted: Vec<(TypedTag, usize)> = Vec::new();
         for item in self.found(targets) {
-            for entry in &item.tags.entries {
-                let tag = &entry.typed_tag;
-                match counted.iter_mut().find(|(known, _)| known == tag) {
+            for tag in item_all_tags(&item) {
+                match counted.iter_mut().find(|(known, _)| *known == tag) {
                     Some((_, count)) => *count += 1,
-                    None => counted.push((tag.clone(), 1)),
+                    None => counted.push((tag, 1)),
                 }
             }
         }
@@ -516,6 +547,111 @@ impl App {
         Ok(())
     }
 
+    pub(crate) fn start_delete_library_tags(
+        &mut self,
+        tags: &[TypedTag],
+    ) -> Outcome {
+        let summary = self
+            .db
+            .plan_delete_tags(tags)
+            .map_err(|error| error.to_string())?;
+        self.enter_delete_preview(
+            DeleteTargetKind::Tags(tags.to_vec()),
+            summary,
+        )
+    }
+
+    pub(crate) fn start_delete_library_types(
+        &mut self,
+        types: &[TagType],
+    ) -> Outcome {
+        let summary = self
+            .db
+            .plan_delete_types(types)
+            .map_err(|error| error.to_string())?;
+        self.enter_delete_preview(
+            DeleteTargetKind::Types(types.to_vec()),
+            summary,
+        )
+    }
+
+    fn enter_delete_preview(
+        &mut self,
+        target: DeleteTargetKind,
+        summary: DeleteSummary,
+    ) -> Outcome {
+        if summary.is_empty() {
+            self.note("削除対象がありませんでした");
+            return Ok(());
+        }
+        self.trash_mode = false;
+        self.clear_focus();
+        self.list.clear_selection();
+        self.side.clear_tag_selection();
+        self.side.clear_type_selection();
+        let preview_query = delete_preview_query(&target);
+        self.delete_preview = Some(DeletePreview {
+            target,
+            summary,
+            preview_query,
+        });
+        self.note(format!(
+            "削除プレビュー: 対象 {} 件 (確認バーまたはゴミ箱外でキャンセル)",
+            summary.affected_items
+        ));
+        self.search(PAGE_SIZE)
+    }
+
+    fn confirm_delete_preview(&mut self) -> Outcome {
+        let Some(preview) = self.delete_preview.take() else {
+            return Ok(());
+        };
+        match preview.target {
+            DeleteTargetKind::Tags(tags) => {
+                let result = self
+                    .db
+                    .delete_library_tags(&tags)
+                    .map_err(|error| error.to_string())?;
+                self.finish_library_delete("タグ", result)
+            }
+            DeleteTargetKind::Types(types) => {
+                let result = self
+                    .db
+                    .delete_library_types(&types)
+                    .map_err(|error| error.to_string())?;
+                self.finish_library_delete("Type", result)
+            }
+        }
+    }
+
+    fn cancel_delete_preview(&mut self) -> Outcome {
+        if self.delete_preview.take().is_none() {
+            return Ok(());
+        }
+        self.clear_focus();
+        self.list.clear_selection();
+        self.note("削除をキャンセルしました");
+        self.search(PAGE_SIZE)
+    }
+
+    fn finish_library_delete(
+        &mut self,
+        kind: &str,
+        result: DeleteResult,
+    ) -> Outcome {
+        self.side.clear_tag_selection();
+        self.side.clear_type_selection();
+        if result.deleted_defs > 0 || !self.has_focus() {
+            self.clear_focus();
+        }
+        self.note(format!(
+            "{kind}を削除しました (解除 {} 件 / 定義削除 {} 件)",
+            result.untagged_items, result.deleted_defs
+        ));
+        self.reload()?;
+        self.drop_missing_staged_items()
+    }
+
     fn has_focus(&self) -> bool {
         !self.focus.is_empty() || !self.focus_items.is_empty()
     }
@@ -632,6 +768,12 @@ impl App {
         }
     }
 
+    fn demote_focused_stage_if_pinned(&mut self) {
+        if let Some(staged) = staged_for_focus(&self.focused_items()) {
+            self.staged.demote_staged(&staged);
+        }
+    }
+
     fn toggle_focused_stage_pin(&mut self) {
         let Some(staged) = staged_for_focus(&self.focused_items()) else {
             return;
@@ -658,6 +800,9 @@ impl App {
         self.clear_focus();
         if let [item] = items.as_slice() {
             if let Some(query) = focus_query_operand(item) {
+                if self.delete_preview.is_some() {
+                    return Ok(());
+                }
                 return self.set_query(&query);
             }
         }
@@ -919,12 +1064,21 @@ impl App {
     }
 
     fn handle(&mut self, msg: Msg) -> Outcome {
-        if blocked_by_focus(&msg, self.has_focus()) {
+        if blocked_by_delete_preview(&msg, self.delete_preview.is_some())
+            || blocked_by_focus(&msg, self.has_focus())
+        {
             return Ok(());
         }
+        if should_auto_clear_finder(&msg) {
+            self.side.clear_finder_if_unpinned();
+        }
         match msg {
-            Msg::SetQuery(text) => self.set_query(&text),
+            Msg::SetQuery(text) => {
+                self.demote_focused_stage_if_pinned();
+                self.set_query(&text)
+            }
             Msg::AppendQuery(operator, operand) => {
+                self.demote_focused_stage_if_pinned();
                 let next = self.query.joined(&operator, &operand);
                 self.set_query(&next)
             }
@@ -969,6 +1123,20 @@ impl App {
                 Ok(())
             }
             Msg::Escape => {
+                if self.delete_preview.is_some() {
+                    if self.has_focus() {
+                        self.clear_focus();
+                        return Ok(());
+                    }
+                    if !self.list.selected().is_empty() {
+                        self.list.clear_selection();
+                        return Ok(());
+                    }
+                    if self.side.clear_finder_if_unpinned() {
+                        return Ok(());
+                    }
+                    return self.cancel_delete_preview();
+                }
                 let has_sel = self.side.has_tag_selection()
                     || self.side.has_type_selection();
                 if !self.has_focus() && has_sel {
@@ -976,6 +1144,11 @@ impl App {
                     self.staged.sync_selected_tags(Vec::new());
                     self.staged.sync_selected_types(Vec::new());
                     self.set_query(STAR_QUERY)
+                } else if !self.has_focus()
+                    && self.list.selected().is_empty()
+                    && self.side.clear_finder_if_unpinned()
+                {
+                    Ok(())
                 } else {
                     self.leave();
                     Ok(())
@@ -1001,7 +1174,12 @@ impl App {
             Msg::Enter | Msg::OpenFocused => self.open_focused(),
             Msg::DeleteFocused => self.delete(&self.focus.clone()),
             Msg::DeleteSelected => self.delete(&self.list.selected()),
+            Msg::ConfirmDeletePreview => self.confirm_delete_preview(),
+            Msg::CancelDeletePreview => self.cancel_delete_preview(),
             Msg::ToggleTrash => {
+                if self.delete_preview.is_some() {
+                    return self.cancel_delete_preview();
+                }
                 self.trash_mode = !self.trash_mode;
                 Ok(())
             }
@@ -1102,6 +1280,18 @@ impl App {
                 self.toggle_stage_pin(id);
                 Ok(())
             }
+            Msg::DemoteStage(id) => {
+                self.staged.demote_by_id(id);
+                Ok(())
+            }
+            Msg::RemoveCutType(id) => {
+                self.side.remove_cut_type(id);
+                Ok(())
+            }
+            Msg::ClearUnpinnedFinder => {
+                self.side.clear_finder_if_unpinned();
+                Ok(())
+            }
             Msg::ToggleFocusedStagePin => {
                 self.toggle_focused_stage_pin();
                 Ok(())
@@ -1140,8 +1330,20 @@ impl App {
 
     fn refresh(&mut self) {
         let has_focus = self.has_focus();
-        self.bar.set_locked(has_focus);
-        self.bar.show(&self.query, self.list_view);
+        let in_preview = self.delete_preview.is_some();
+        self.preview_flag.set(in_preview);
+        crate::ui::dnd::set_focus_active(has_focus);
+        self.bar.set_locked(has_focus || in_preview);
+        if let Some(preview) = &self.delete_preview {
+            self.bar
+                .show(&QueryBar::new(&preview.preview_query), self.list_view);
+            let (btn_text, detail) =
+                delete_preview_banner_texts(&preview.target, preview.summary);
+            self.list.show_delete_preview(Some((&btn_text, &detail)));
+        } else {
+            self.bar.show(&self.query, self.list_view);
+            self.list.show_delete_preview(None);
+        }
         let focused = self.focused_items();
         let stage_pin = self.focused_stage_pin(&focused);
         self.list.show(
@@ -1154,17 +1356,19 @@ impl App {
         if has_focus && !self.side.is_focused() {
             self.selected_tags.clear();
         }
-        let query_chips = analyze_query_chips(&self.query.committed);
+        let query_chips = analyze_query_chips(self.active_query());
         self.side.set_focused(has_focus);
+        self.side.set_preview_readonly(in_preview);
         self.side.sync_query_chips(&query_chips);
-        if !has_focus {
+        if !has_focus && !in_preview {
             self.selected_tags = query_chips.or_tags;
         }
         let targets = self.inspector_targets();
         let tags = self.target_tags(&targets);
         self.side
             .show_inspector(targets.len(), tags, self.tags_epoch);
-        self.side.show_stage(&self.staged, self.trash_mode);
+        self.side
+            .show_stage(&self.staged, self.trash_mode || in_preview);
         self.left_pane.show(&self.favorites, &self.query);
     }
 }
@@ -1259,6 +1463,232 @@ pub(crate) fn inspector_targets_for(
     } else {
         Vec::new()
     }
+}
+
+pub(crate) fn delete_preview_query(target: &DeleteTargetKind) -> String {
+    match target {
+        DeleteTargetKind::Tags(tags) => {
+            tags.iter().map(tag_text).collect::<Vec<_>>().join(" | ")
+        }
+        DeleteTargetKind::Types(types) => types
+            .iter()
+            .map(|ty| format!("{ty}:*"))
+            .collect::<Vec<_>>()
+            .join(" | "),
+    }
+}
+
+pub(crate) fn delete_preview_banner_texts(
+    target: &DeleteTargetKind,
+    summary: DeleteSummary,
+) -> (String, String) {
+    match target {
+        DeleteTargetKind::Tags(tags) => {
+            let names = tags
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let btn = if summary.affected_items == 0 {
+                format!("タグ定義 {names} を削除する")
+            } else {
+                format!("以下のアイテムから {names} を取り除く")
+            };
+            let detail = format!(
+                "対象アイテム: {} 件 / 定義削除: {} 件",
+                summary.affected_items, summary.stored_tag_defs
+            );
+            (btn, detail)
+        }
+        DeleteTargetKind::Types(types) => {
+            let names = types
+                .iter()
+                .map(|ty| format!("{ty}:"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let btn = if summary.affected_items == 0 {
+                format!("Type {names} を削除する")
+            } else {
+                format!("以下のアイテムから {names} を取り除く")
+            };
+            let detail = format!(
+                "対象アイテム: {} 件 / タグ定義: {} 件 / Type 定義: {} 件",
+                summary.affected_items,
+                summary.stored_tag_defs,
+                summary.stored_type_defs
+            );
+            (btn, detail)
+        }
+    }
+}
+
+/// Return whether handling `msg` represents an interaction outside the
+/// right pane that should auto-clear an unpinned finder filter.
+pub(crate) fn should_auto_clear_finder(msg: &Msg) -> bool {
+    matches!(
+        msg,
+        Msg::ClickItem(_)
+            | Msg::ClickBackground
+            | Msg::FocusSelection
+            | Msg::Enter
+            | Msg::OpenFocused
+            | Msg::DeleteFocused
+            | Msg::DeleteSelected
+            | Msg::FocusItems(_)
+            | Msg::ToggleView
+            | Msg::ToggleTrash
+            | Msg::FilesDropped(_)
+            | Msg::StageTempItems(_)
+            | Msg::StagedClicked(_)
+            | Msg::ToggleStagePin(_)
+            | Msg::ToggleFocusedStagePin
+            | Msg::DemoteStage(_)
+            | Msg::ReplaceBlock(_, _)
+            | Msg::DeleteBlock(_)
+            | Msg::SelectBlock(_, _)
+            | Msg::WrapBlocks
+            | Msg::ToggleRawMode
+            | Msg::UpdateDraft(_)
+            | Msg::CommitDraft
+            | Msg::UndoQuery
+            | Msg::RedoQuery
+            | Msg::SelectHistory(_)
+            | Msg::ScrollHistory(_, _)
+            | Msg::ToggleFavorite(_)
+            | Msg::RegisterFavorite(_, _)
+            | Msg::RemoveFavorite(_)
+            | Msg::PinFavorite(_, _)
+            | Msg::UnpinFavorite(_)
+            | Msg::RenameFavorite(_, _)
+            | Msg::StartRenameFavorite(_)
+            | Msg::SetQueryIcon(_, _)
+            | Msg::SetQuerySymbol(_, _)
+            | Msg::OpenIconPicker(_)
+            | Msg::OpenHistoryIconPicker(_)
+            | Msg::SelectPinSet(_)
+            | Msg::StepPinSet(_)
+            | Msg::CreatePinSet
+            | Msg::StartRenamePinSet
+            | Msg::RenamePinSet(_, _)
+            | Msg::OpenPinSetIconPicker
+            | Msg::SetPinSetIcon(_, _)
+            | Msg::SetPinSetSymbol(_, _)
+            | Msg::DeletePinSet(_)
+            | Msg::SetHome(_)
+            | Msg::TogglePaneFocus(_)
+            | Msg::SetLeftPaneSplit(_)
+    )
+}
+
+fn is_click_inside_box(
+    picked: Option<&gtk::Widget>,
+    container: &gtk::Box,
+    panel: &Panel,
+) -> bool {
+    let Some(widget) = picked else {
+        return false;
+    };
+    if *widget == *container.upcast_ref::<gtk::Widget>()
+        || widget.is_ancestor(container)
+    {
+        return true;
+    }
+    panel.is_open()
+        && panel.is_inside_card(widget)
+        && panel.is_anchored_inside(container)
+}
+
+pub(crate) fn is_click_inside_side(
+    picked: Option<&gtk::Widget>,
+    inspector: &gtk::Box,
+    panel: &Panel,
+) -> bool {
+    is_click_inside_box(picked, inspector, panel)
+}
+
+pub(crate) fn is_click_inside_preview_area(
+    picked: Option<&gtk::Widget>,
+    center: &gtk::Box,
+    inspector: &gtk::Box,
+    panel: &Panel,
+) -> bool {
+    is_click_inside_box(picked, center, panel)
+        || is_click_inside_box(picked, inspector, panel)
+}
+
+fn route_outside_side_clicks(
+    window: &gtk::ApplicationWindow,
+    center: &gtk::Box,
+    inspector: &gtk::Box,
+    ctx: &Ctx,
+    preview_active: &Rc<Cell<bool>>,
+) {
+    let click = gtk::GestureClick::new();
+    click.set_button(0);
+    click.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let (win, center, inspector, ctx, preview) = (
+        window.clone(),
+        center.clone(),
+        inspector.clone(),
+        ctx.clone(),
+        preview_active.clone(),
+    );
+    click.connect_pressed(move |gesture, _, x, y| {
+        let picked = gesture
+            .widget()
+            .and_then(|w| w.pick(x, y, gtk::PickFlags::DEFAULT));
+        if preview.get()
+            && !is_click_inside_preview_area(
+                picked.as_ref(),
+                &center,
+                &inspector,
+                &ctx.panel,
+            )
+        {
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+            ctx.tx.emit(Msg::CancelDeletePreview);
+            return;
+        }
+        if !is_click_inside_side(picked.as_ref(), &inspector, &ctx.panel) {
+            if crate::ui::focused_within(&inspector) {
+                gtk::prelude::GtkWindowExt::set_focus(
+                    &win,
+                    None::<&gtk::Widget>,
+                );
+            }
+            ctx.tx.emit(Msg::ClearUnpinnedFinder);
+        }
+    });
+    window.add_controller(click);
+}
+
+/// Return true when `msg` mutates state or queries during Delete Preview Mode.
+pub(crate) fn blocked_by_delete_preview(msg: &Msg, in_preview: bool) -> bool {
+    in_preview
+        && !matches!(
+            msg,
+            Msg::ConfirmDeletePreview
+                | Msg::CancelDeletePreview
+                | Msg::ToggleTrash
+                | Msg::Escape
+                | Msg::ClickItem(_)
+                | Msg::ClickBackground
+                | Msg::SelectionChanged
+                | Msg::FocusSelection
+                | Msg::FocusItems(_)
+                | Msg::FocusTag(_)
+                | Msg::FocusType(_)
+                | Msg::Enter
+                | Msg::OpenFocused
+                | Msg::NextPage
+                | Msg::Reload
+                | Msg::ToggleView
+                | Msg::MoreTags(_)
+                | Msg::CopyText(_)
+                | Msg::CopySelection
+                | Msg::ClearUnpinnedFinder
+                | Msg::Refresh
+        )
 }
 
 /// Map global key presses outside text inputs/overlays to application `Msg`s.
@@ -1371,6 +1801,14 @@ impl SimpleComponent for App {
         window.set_child(Some(&overlay));
         let modal = Modal::new(&overlay, &bar.header);
         route_keys(&window, &ctx, &modal);
+        let preview_flag = Rc::new(Cell::new(false));
+        route_outside_side_clicks(
+            &window,
+            &list.root,
+            &side.inspector,
+            &ctx,
+            &preview_flag,
+        );
         let Startup {
             favorites,
             query,
@@ -1407,6 +1845,8 @@ impl SimpleComponent for App {
             missing: None,
             tags_epoch: 0,
             settings,
+            delete_preview: None,
+            preview_flag,
         };
         if let Err(message) = model.reload() {
             model.note(message);
@@ -1446,10 +1886,12 @@ mod tests {
     use ttfm::TagType;
 
     use super::{
-        blocked_by_focus, commit_draft_into, inspector_targets_for, key_action,
-        resolve_focused_items, startup_in, KeyAction, Msg,
+        blocked_by_delete_preview, blocked_by_focus, commit_draft_into,
+        delete_preview_banner_texts, delete_preview_query,
+        inspector_targets_for, is_click_inside_preview_area, key_action,
+        resolve_focused_items, startup_in, DeleteTargetKind, KeyAction, Msg,
     };
-    use crate::model::db::Db;
+    use crate::model::db::{Db, DeleteSummary};
     use crate::model::favorites::{FavoritesStore, FAVORITES_FILE};
     use crate::model::history::HISTORY_FILE;
     use crate::model::pane_layout::PaneSplit;
@@ -1664,6 +2106,9 @@ mod tests {
             Msg::StagedClicked(1),
             Msg::Dropped(Payload::Query("a:1".into()), Zone::Center),
             Msg::Dropped(Payload::Query("a:1".into()), Zone::Stage),
+            Msg::DemoteStage(1),
+            Msg::RemoveCutType(1),
+            Msg::ClearUnpinnedFinder,
             Msg::ToggleView,
             Msg::Escape,
         ];
@@ -1674,11 +2119,228 @@ mod tests {
     }
 
     #[test]
+    fn should_auto_clear_finder_classifies_outside_and_inside_msgs() {
+        use super::should_auto_clear_finder;
+        use crate::model::pane_layout::{PaneArea, PaneSplit};
+
+        let outside = [
+            Msg::ClickItem(ItemId::Stored(1)),
+            Msg::ClickBackground,
+            Msg::FocusSelection,
+            Msg::Enter,
+            Msg::StagedClicked(1),
+            Msg::ReplaceBlock(0, "a:1".into()),
+            Msg::UpdateDraft("a:".into()),
+            Msg::SelectHistory(0),
+            Msg::TogglePaneFocus(PaneArea::Favorites),
+            Msg::SetLeftPaneSplit(PaneSplit::default()),
+        ];
+        for msg in &outside {
+            assert!(should_auto_clear_finder(msg), "must clear on {msg:?}");
+        }
+
+        let keep = [
+            Msg::SelectionChanged,
+            Msg::Refresh,
+            Msg::MoreTags(crate::ui::side::TagList::User),
+            Msg::ReplaceQueryTags(Vec::new()),
+            Msg::ReplaceQueryTypes(Vec::new()),
+            Msg::TagSelectionChanged(Vec::new()),
+            Msg::TypeSelectionChanged(Vec::new()),
+            Msg::FocusTag(parse_tag("status:todo").unwrap()),
+            Msg::FocusType(TagType::from("status")),
+            Msg::ClearUnpinnedFinder,
+            Msg::Dropped(Payload::Query("a:1".into()), Zone::SideFinder),
+        ];
+        for msg in &keep {
+            assert!(!should_auto_clear_finder(msg), "must keep on {msg:?}");
+        }
+    }
+
+    #[test]
+    fn click_inside_side_checks_inspector_and_anchored_panel() {
+        crate::on_gtk_thread(|| {
+            use relm4::gtk;
+            use relm4::gtk::prelude::*;
+
+            use super::is_click_inside_side;
+            use crate::ui::overlay::Panel;
+
+            let overlay = gtk::Overlay::new();
+            let root = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            let center = gtk::Button::with_label("Center");
+            let inspector = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            let side_btn = gtk::Button::with_label("SideTag");
+            inspector.append(&side_btn);
+            root.append(&center);
+            root.append(&inspector);
+            overlay.set_child(Some(&root));
+            let panel = Panel::new(&overlay);
+            let _win = crate::test_window(600, 300, &overlay);
+
+            assert!(is_click_inside_side(
+                Some(side_btn.upcast_ref()),
+                &inspector,
+                &panel
+            ));
+            assert!(is_click_inside_side(
+                Some(inspector.upcast_ref()),
+                &inspector,
+                &panel
+            ));
+            assert!(!is_click_inside_side(
+                Some(center.upcast_ref()),
+                &inspector,
+                &panel
+            ));
+            assert!(!is_click_inside_side(None, &inspector, &panel));
+
+            let menu_btn = gtk::Button::with_label("Copy");
+            panel.open(&side_btn, 0.0, 0.0, &menu_btn);
+            assert!(is_click_inside_side(
+                Some(menu_btn.upcast_ref()),
+                &inspector,
+                &panel
+            ));
+
+            let other_menu_btn = gtk::Button::with_label("Other");
+            panel.open(&center, 0.0, 0.0, &other_menu_btn);
+            assert!(!is_click_inside_side(
+                Some(other_menu_btn.upcast_ref()),
+                &inspector,
+                &panel
+            ));
+        });
+    }
+
+    #[test]
     fn inspector_targets_for_returns_focus_only_when_focused() {
         let a = ItemId::Stored(1);
         let b = ItemId::Stored(2);
         assert!(inspector_targets_for(false, &[a, b]).is_empty());
         assert!(inspector_targets_for(true, &[]).is_empty());
         assert_eq!(inspector_targets_for(true, &[a, b]), vec![a, b]);
+    }
+
+    #[test]
+    fn delete_preview_helpers_format_queries_banners_blocks_and_area() {
+        let tags = vec![
+            parse_tag("project:alpha").unwrap(),
+            parse_tag("status:todo").unwrap(),
+        ];
+        let tag_target = DeleteTargetKind::Tags(tags);
+        assert_eq!(
+            delete_preview_query(&tag_target),
+            "project:alpha | status:todo"
+        );
+        let (btn, detail) = delete_preview_banner_texts(
+            &tag_target,
+            DeleteSummary {
+                affected_items: 3,
+                stored_tag_defs: 1,
+                stored_type_defs: 0,
+            },
+        );
+        assert_eq!(
+            btn,
+            "以下のアイテムから project:alpha, status:todo を取り除く"
+        );
+        assert!(detail.contains("3 件"), "{detail}");
+        assert!(detail.contains("1 件"), "{detail}");
+
+        let (empty_tag_btn, _) =
+            delete_preview_banner_texts(&tag_target, DeleteSummary::default());
+        assert_eq!(
+            empty_tag_btn,
+            "タグ定義 project:alpha, status:todo を削除する"
+        );
+
+        let types = vec![TagType::from("project"), TagType::from("status")];
+        let type_target = DeleteTargetKind::Types(types);
+        assert_eq!(delete_preview_query(&type_target), "project:* | status:*");
+        let (type_btn, type_detail) = delete_preview_banner_texts(
+            &type_target,
+            DeleteSummary {
+                affected_items: 5,
+                stored_tag_defs: 2,
+                stored_type_defs: 1,
+            },
+        );
+        assert_eq!(type_btn, "以下のアイテムから project:, status: を取り除く");
+        assert!(type_detail.contains("5 件"), "{type_detail}");
+        assert!(type_detail.contains("2 件"), "{type_detail}");
+        assert!(type_detail.contains("1 件"), "{type_detail}");
+
+        let (empty_type_btn, _) =
+            delete_preview_banner_texts(&type_target, DeleteSummary::default());
+        assert_eq!(empty_type_btn, "Type project:, status: を削除する");
+
+        assert!(!blocked_by_delete_preview(&Msg::ConfirmDeletePreview, true));
+        assert!(!blocked_by_delete_preview(&Msg::CancelDeletePreview, true));
+        assert!(!blocked_by_delete_preview(&Msg::ToggleTrash, true));
+        assert!(!blocked_by_delete_preview(&Msg::ToggleView, true));
+        assert!(blocked_by_delete_preview(
+            &Msg::SetQuery("a:1".into()),
+            true
+        ));
+        assert!(blocked_by_delete_preview(&Msg::DeleteSelected, true));
+        assert!(!blocked_by_delete_preview(&Msg::DeleteSelected, false));
+
+        crate::on_gtk_thread(|| {
+            use relm4::gtk;
+            use relm4::gtk::prelude::*;
+
+            use crate::ui::overlay::Panel;
+
+            let root = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            let left = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            let center = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            let inspector = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            let left_btn = gtk::Button::with_label("left");
+            let center_btn = gtk::Button::with_label("center");
+            let side_btn = gtk::Button::with_label("side");
+            left.append(&left_btn);
+            center.append(&center_btn);
+            inspector.append(&side_btn);
+            root.append(&left);
+            root.append(&center);
+            root.append(&inspector);
+            let overlay = gtk::Overlay::new();
+            overlay.set_child(Some(&root));
+            let panel = Panel::new(&overlay);
+            let _win = crate::test_window(640, 320, &overlay);
+
+            assert!(is_click_inside_preview_area(
+                Some(center_btn.upcast_ref()),
+                &center,
+                &inspector,
+                &panel,
+            ));
+            assert!(is_click_inside_preview_area(
+                Some(side_btn.upcast_ref()),
+                &center,
+                &inspector,
+                &panel,
+            ));
+            assert!(!is_click_inside_preview_area(
+                Some(left_btn.upcast_ref()),
+                &center,
+                &inspector,
+                &panel,
+            ));
+            assert!(!is_click_inside_preview_area(
+                None, &center, &inspector, &panel,
+            ));
+
+            let panel_btn = gtk::Button::with_label("panel");
+            panel.open(&center_btn, 0.0, 0.0, &panel_btn);
+            assert!(is_click_inside_preview_area(
+                Some(panel_btn.upcast_ref()),
+                &center,
+                &inspector,
+                &panel,
+            ));
+            panel.close();
+        });
     }
 }
