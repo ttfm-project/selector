@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use relm4::gtk;
@@ -271,6 +271,20 @@ pub fn provider(payload: Payload, paths: &[PathBuf]) -> gdk::ContentProvider {
         return value;
     }
     gdk::ContentProvider::new_union(&[value, files(paths)])
+}
+
+pub fn image_provider(
+    payload: Payload,
+    path: &Path,
+    texture: &gdk::Texture,
+) -> gdk::ContentProvider {
+    let dragged = gdk::ContentProvider::for_value(&Dragged(payload).to_value());
+    let img = gdk::ContentProvider::for_value(&texture.to_value());
+    gdk::ContentProvider::new_union(&[
+        dragged,
+        img,
+        files(&[path.to_path_buf()]),
+    ])
 }
 
 fn has_drag_source(widget: &gtk::Widget) -> bool {
@@ -692,5 +706,43 @@ mod tests {
         assert!(is_drag_blocked());
         set_drag_blocked(false);
         assert!(!is_drag_blocked());
+    }
+
+    #[test]
+    fn image_provider_exposes_payload_texture_and_file_list() {
+        crate::on_gtk_thread(|| {
+            use relm4::gtk::gdk;
+            use relm4::gtk::prelude::*;
+            use std::fs;
+            use ttfm::types::ItemId;
+
+            let dir = crate::test_support::TempHome::new("dnd-image-provider");
+            let path = dir.join("dot.png");
+            let mut png = Vec::new();
+            let tex = gdk::MemoryTexture::new(
+                1,
+                1,
+                gdk::MemoryFormat::R8g8b8a8,
+                &relm4::gtk::glib::Bytes::from_static(&[255, 0, 0, 255]),
+                4,
+            );
+            let bytes = tex.save_to_png_bytes();
+            png.extend_from_slice(&bytes);
+            fs::write(&path, &png).unwrap();
+
+            let loaded = gdk::Texture::from_file(
+                &relm4::gtk::gio::File::for_path(&path),
+            )
+            .unwrap();
+            let cp = super::image_provider(
+                Payload::Items(vec![ItemId::Stored(1)]),
+                &path,
+                &loaded,
+            );
+            let formats = cp.formats();
+            assert!(formats.contains_type(super::Dragged::static_type()));
+            assert!(formats.contains_type(gdk::Texture::static_type()));
+            assert!(formats.contains_type(gdk::FileList::static_type()));
+        });
     }
 }

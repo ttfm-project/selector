@@ -11,6 +11,7 @@ use ttfm::{TagType, TypedTag};
 
 use super::dnd::{self, Origin, Payload, Zone};
 use super::identicon::{label_identicon_widget, CompactTagChip};
+use super::wrap_box::WrapBox;
 use super::{
     button, clear, context_menu, on_click, scrolled, set_class,
     stack_icon_widget, tag_menu, type_menu, Ctx, Tx,
@@ -63,7 +64,7 @@ struct ChipEntry {
 }
 
 struct Listing {
-    flow: gtk::FlowBox,
+    flow: WrapBox,
     more: gtk::Button,
     next: Cell<Option<TagCursor>>,
     started: Cell<bool>,
@@ -78,7 +79,7 @@ impl Listing {
         more.set_halign(gtk::Align::Start);
         more.set_visible(false);
         Self {
-            flow: chip_flow(),
+            flow: chip_wrap(),
             more,
             next: Cell::new(None),
             started: Cell::new(false),
@@ -474,15 +475,8 @@ fn replaced<T: PartialEq>(shown: &RefCell<T>, next: T) -> bool {
     changed
 }
 
-fn chip_flow() -> gtk::FlowBox {
-    let flow = gtk::FlowBox::new();
-    flow.set_selection_mode(gtk::SelectionMode::None);
-    flow.set_max_children_per_line(3);
-    flow.set_row_spacing(6);
-    flow.set_column_spacing(6);
-    flow.set_valign(gtk::Align::Start);
-    flow.set_halign(gtk::Align::Start);
-    flow
+fn chip_wrap() -> WrapBox {
+    WrapBox::new(6, 6)
 }
 
 fn page(content: &[&gtk::Widget]) -> gtk::ScrolledWindow {
@@ -667,8 +661,102 @@ fn wire_wrap_compaction(
     );
 }
 
-fn visible_tags(chips: &[ChipEntry]) -> Vec<TypedTag> {
-    chips.iter().map(|entry| entry.tag.clone()).collect()
+const ATTACHED_FALLBACK_VIEWPORT_HEIGHT: i32 = 600;
+const ATTACHED_CHROME_HEIGHT: i32 = 56;
+const ATTACHED_CREATE_HEIGHT: i32 = 32;
+
+fn attached_max_chips_height(viewport_height: i32, chrome_height: i32) -> i32 {
+    let base = if viewport_height > 0 {
+        viewport_height
+    } else {
+        ATTACHED_FALLBACK_VIEWPORT_HEIGHT
+    };
+    ((base / 3) - chrome_height.max(0)).max(1)
+}
+
+fn attached_toggle_label(
+    expanded: bool,
+    hidden_count: usize,
+) -> Option<String> {
+    if hidden_count == 0 {
+        return None;
+    }
+    if expanded {
+        return Some("折りたたむ".to_string());
+    }
+    Some(format!("全て表示 (残り {hidden_count} 件)"))
+}
+
+#[derive(Clone)]
+struct AttachedCollapseState {
+    tags_scroll: gtk::ScrolledWindow,
+    selected_tag_box: gtk::Box,
+    selected_tag_section: gtk::Expander,
+    create_attach_btn: gtk::Button,
+    attached: WrapBox,
+    toggle_btn: gtk::Button,
+    expanded: Rc<Cell<bool>>,
+}
+
+impl AttachedCollapseState {
+    fn hide_toggle(&self) {
+        self.toggle_btn.set_visible(false);
+        self.selected_tag_box
+            .remove_css_class("selected-tags-frame-with-toggle");
+    }
+
+    fn sync(&self) {
+        if !self.selected_tag_box.is_visible()
+            || !self.selected_tag_section.is_expanded()
+        {
+            self.hide_toggle();
+            return;
+        }
+        let children = self.attached.all_children();
+        if children.is_empty() {
+            self.expanded.set(false);
+            self.hide_toggle();
+            return;
+        }
+        let avail_w = if self.attached.width() > 0 {
+            self.attached.width()
+        } else {
+            (self.tags_scroll.width() - 42).max(200)
+        };
+        let attach_h = if self.create_attach_btn.is_visible() {
+            self.create_attach_btn.height().max(ATTACHED_CREATE_HEIGHT)
+        } else {
+            0
+        };
+        let max_h = attached_max_chips_height(
+            self.tags_scroll.height(),
+            ATTACHED_CHROME_HEIGHT + attach_h,
+        );
+        let limit = self.attached.count_within_height(avail_w, max_h);
+        let hidden = children.len().saturating_sub(limit);
+        let Some(label) = attached_toggle_label(self.expanded.get(), hidden)
+        else {
+            self.expanded.set(false);
+            for child in &children {
+                child.set_visible(true);
+            }
+            self.hide_toggle();
+            return;
+        };
+        let show_all = self.expanded.get();
+        for (idx, child) in children.iter().enumerate() {
+            child.set_visible(show_all || idx < limit);
+        }
+        self.toggle_btn.set_label(&label);
+        self.toggle_btn.set_visible(true);
+        self.selected_tag_box
+            .add_css_class("selected-tags-frame-with-toggle");
+    }
+
+    fn collapse(&self) {
+        self.expanded.set(false);
+        self.sync();
+    }
 }
 
 fn type_chip_text(tag_type: &TagType) -> String {
@@ -756,20 +844,314 @@ trait RubberbandTarget: Clone + 'static {
     fn finish_drag(&self);
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ClickMode {
+    #[default]
+    Replace,
+    Or,
+    And,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClickMods {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+}
+
+impl ClickMods {
+    fn from_state(state: gdk::ModifierType) -> Self {
+        Self {
+            ctrl: state.contains(gdk::ModifierType::CONTROL_MASK),
+            alt: state.contains(gdk::ModifierType::ALT_MASK),
+            shift: state.contains(gdk::ModifierType::SHIFT_MASK),
+        }
+    }
+}
+
+fn next_click_mode(current: ClickMode, focused: bool) -> ClickMode {
+    if focused {
+        return match current {
+            ClickMode::Replace => ClickMode::Or,
+            ClickMode::Or | ClickMode::And => ClickMode::Replace,
+        };
+    }
+    match current {
+        ClickMode::Replace => ClickMode::Or,
+        ClickMode::Or => ClickMode::And,
+        ClickMode::And => ClickMode::Replace,
+    }
+}
+
+fn effective_click_mode(
+    base: ClickMode,
+    focused: bool,
+    ctrl: bool,
+    alt: bool,
+) -> ClickMode {
+    if focused {
+        if ctrl {
+            return ClickMode::Or;
+        }
+        return match base {
+            ClickMode::And => ClickMode::Replace,
+            other => other,
+        };
+    }
+    if ctrl {
+        ClickMode::Or
+    } else if alt {
+        ClickMode::And
+    } else {
+        base
+    }
+}
+
+fn click_mode_visual(
+    mode: ClickMode,
+    focused: bool,
+) -> (&'static str, Option<&'static str>, &'static str) {
+    match (mode, focused) {
+        (ClickMode::Or, true) => (
+            "|",
+            Some("click-mode-or"),
+            "クリック動作: 複数選択 (| / Ctrlで切替)",
+        ),
+        (ClickMode::Or, false) => (
+            "|",
+            Some("click-mode-or"),
+            "クリック動作: OR 追加 (| / Ctrlで切替)",
+        ),
+        (ClickMode::And, false) => (
+            "&",
+            Some("click-mode-and"),
+            "クリック動作: AND 追加 (& / Altで切替)",
+        ),
+        (ClickMode::Replace | ClickMode::And, true) => {
+            (".", None, "クリック動作: 単一選択 (. / クリックで切替)")
+        }
+        (ClickMode::Replace, false) => {
+            ("↑", None, "クリック動作: 置換 (↑ / クリックで切替)")
+        }
+    }
+}
+
+fn modifier_state_after_key(
+    key: gdk::Key,
+    state: gdk::ModifierType,
+    pressed: bool,
+) -> (bool, bool) {
+    let mut ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
+    let mut alt = state.contains(gdk::ModifierType::ALT_MASK);
+    if matches!(key, gdk::Key::Control_L | gdk::Key::Control_R) {
+        ctrl = pressed;
+    }
+    if matches!(
+        key,
+        gdk::Key::Alt_L | gdk::Key::Alt_R | gdk::Key::Meta_L | gdk::Key::Meta_R
+    ) {
+        alt = pressed;
+    }
+    (ctrl, alt)
+}
+
+fn chip_range<T: Clone + PartialEq>(
+    ordered: &[T],
+    anchor: Option<&T>,
+    target: &T,
+) -> Vec<T> {
+    let Some(target_idx) = ordered.iter().position(|item| item == target)
+    else {
+        return vec![target.clone()];
+    };
+    let Some(anchor_idx) =
+        anchor.and_then(|a| ordered.iter().position(|item| item == a))
+    else {
+        return vec![target.clone()];
+    };
+    let (lo, hi) = (anchor_idx.min(target_idx), anchor_idx.max(target_idx));
+    ordered[lo..=hi].to_vec()
+}
+
 #[derive(Clone)]
-struct TagSelectionController {
+struct ClickModeState {
+    base: Rc<Cell<ClickMode>>,
+    ctrl_held: Rc<Cell<bool>>,
+    alt_held: Rc<Cell<bool>>,
+    focus_active: Rc<Cell<bool>>,
+    preview_readonly: Rc<Cell<bool>>,
+    query_chips: Rc<RefCell<QueryChipStates>>,
+    tag_sel: Rc<RefCell<TagSelection>>,
+    type_sel: Rc<RefCell<TypeSelection>>,
+    button: gtk::Button,
+    clear_button: gtk::Button,
+}
+
+impl ClickModeState {
+    fn current(&self, mods: ClickMods) -> ClickMode {
+        effective_click_mode(
+            self.base.get(),
+            self.focus_active.get(),
+            mods.ctrl,
+            mods.alt,
+        )
+    }
+
+    fn sync_visual(&self) {
+        let focused = self.focus_active.get();
+        let mode = effective_click_mode(
+            self.base.get(),
+            focused,
+            self.ctrl_held.get(),
+            self.alt_held.get(),
+        );
+        let (label, class, tip) = click_mode_visual(mode, focused);
+        self.button.set_label(label);
+        self.button.set_tooltip_text(Some(tip));
+        set_class(
+            &self.button,
+            "click-mode-or",
+            class == Some("click-mode-or"),
+        );
+        set_class(
+            &self.button,
+            "click-mode-and",
+            class == Some("click-mode-and"),
+        );
+    }
+
+    fn set_modifiers(&self, ctrl: bool, alt: bool) {
+        self.ctrl_held.set(ctrl);
+        self.alt_held.set(alt);
+        self.sync_visual();
+    }
+
+    fn sync_clear(&self) {
+        let readonly = self.preview_readonly.get();
+        let focused = self.focus_active.get();
+        let has_sel = !self.tag_sel.borrow().is_empty()
+            || !self.type_sel.borrow().is_empty();
+        let sensitive = if focused {
+            !readonly && has_sel
+        } else {
+            !readonly && self.query_chips.borrow().active
+        };
+        let tip = if focused {
+            "選択をクリア"
+        } else {
+            "クエリと選択をクリア"
+        };
+        self.clear_button.set_sensitive(sensitive);
+        self.clear_button.set_tooltip_text(Some(tip));
+    }
+}
+
+trait ChipKind: Clone + PartialEq + 'static {
+    fn role_in(query: &QueryChipStates, item: &Self) -> Option<ChipQueryRole>;
+    fn or_items(query: &QueryChipStates) -> &[Self];
+    fn set_or_items(query: &mut QueryChipStates, items: Vec<Self>);
+    fn exact_in(filter: &TagFilter, item: &Self) -> bool;
+    fn msg_selection_changed(items: Vec<Self>) -> Msg;
+    fn msg_replace_query(items: Vec<Self>) -> Msg;
+    fn msg_append_or(items: Vec<Self>) -> Msg;
+    fn msg_append_and(items: Vec<Self>) -> Msg;
+    fn msg_remove_or(item: Self) -> Msg;
+}
+
+impl ChipKind for TypedTag {
+    fn role_in(query: &QueryChipStates, item: &Self) -> Option<ChipQueryRole> {
+        query.tag_role(item)
+    }
+
+    fn or_items(query: &QueryChipStates) -> &[Self] {
+        &query.or_tags
+    }
+
+    fn set_or_items(query: &mut QueryChipStates, items: Vec<Self>) {
+        query.or_tags = items;
+    }
+
+    fn exact_in(filter: &TagFilter, item: &Self) -> bool {
+        filter.is_exact_tag(item)
+    }
+
+    fn msg_selection_changed(items: Vec<Self>) -> Msg {
+        Msg::TagSelectionChanged(items)
+    }
+
+    fn msg_replace_query(items: Vec<Self>) -> Msg {
+        Msg::ReplaceQueryTags(items)
+    }
+
+    fn msg_append_or(items: Vec<Self>) -> Msg {
+        Msg::AppendQueryOrTags(items)
+    }
+
+    fn msg_append_and(items: Vec<Self>) -> Msg {
+        Msg::AppendQueryTags(items)
+    }
+
+    fn msg_remove_or(item: Self) -> Msg {
+        Msg::RemoveQueryOrTag(item)
+    }
+}
+
+impl ChipKind for TagType {
+    fn role_in(query: &QueryChipStates, item: &Self) -> Option<ChipQueryRole> {
+        query.type_role(item)
+    }
+
+    fn or_items(query: &QueryChipStates) -> &[Self] {
+        &query.or_types
+    }
+
+    fn set_or_items(query: &mut QueryChipStates, items: Vec<Self>) {
+        query.or_types = items;
+    }
+
+    fn exact_in(filter: &TagFilter, item: &Self) -> bool {
+        filter.is_exact_type(item)
+    }
+
+    fn msg_selection_changed(items: Vec<Self>) -> Msg {
+        Msg::TypeSelectionChanged(items)
+    }
+
+    fn msg_replace_query(items: Vec<Self>) -> Msg {
+        Msg::ReplaceQueryTypes(items)
+    }
+
+    fn msg_append_or(items: Vec<Self>) -> Msg {
+        Msg::AppendQueryOrTypes(items)
+    }
+
+    fn msg_append_and(items: Vec<Self>) -> Msg {
+        Msg::AppendQueryAndTypes(items)
+    }
+
+    fn msg_remove_or(item: Self) -> Msg {
+        Msg::RemoveQueryOrType(item)
+    }
+}
+
+#[derive(Clone)]
+struct SelectionController<K: ChipKind, C: SelectableChip<K>> {
     ctx: Ctx,
-    selection: Rc<RefCell<TagSelection>>,
-    last_emitted: Rc<RefCell<Vec<TypedTag>>>,
-    chips: Rc<RefCell<Vec<ChipEntry>>>,
-    attached_keys: Rc<RefCell<Vec<TypedTag>>>,
+    selection: Rc<RefCell<ChipSelection<K>>>,
+    anchor: Rc<RefCell<Option<K>>>,
+    last_emitted: Rc<RefCell<Vec<K>>>,
+    chips: Rc<RefCell<Vec<C>>>,
     focus_active: Rc<Cell<bool>>,
     preview_readonly: Rc<Cell<bool>>,
     query_chips: Rc<RefCell<QueryChipStates>>,
     finder: Finder,
+    click_mode: ClickModeState,
 }
 
-impl TagSelectionController {
+type TagSelectionController = SelectionController<TypedTag, ChipEntry>;
+type TypeSelectionController = SelectionController<TagType, TypeChipEntry>;
+
+impl<K: ChipKind, C: SelectableChip<K>> SelectionController<K, C> {
     fn sync_styles(&self) {
         let query = self.query_chips.borrow();
         let filter = self.finder.filter();
@@ -777,16 +1159,17 @@ impl TagSelectionController {
             &*self.chips.borrow(),
             &self.selection.borrow(),
             self.focus_active.get(),
-            |tag| query.tag_role(tag),
-            |tag| filter.is_exact_tag(tag),
+            |item| K::role_in(&query, item),
+            |item| K::exact_in(&filter, item),
         );
+        self.click_mode.sync_clear();
     }
 
     fn notify_selection(&self) {
-        let tags = self.selection.borrow().items().to_vec();
-        if *self.last_emitted.borrow() != tags {
-            *self.last_emitted.borrow_mut() = tags.clone();
-            self.ctx.tx.emit(Msg::TagSelectionChanged(tags));
+        let items = self.selection.borrow().items().to_vec();
+        if *self.last_emitted.borrow() != items {
+            *self.last_emitted.borrow_mut() = items.clone();
+            self.ctx.tx.emit(K::msg_selection_changed(items));
         }
     }
 
@@ -795,159 +1178,181 @@ impl TagSelectionController {
             self.notify_selection();
             return;
         }
-        let tags = self.selection.borrow().items().to_vec();
-        *self.last_emitted.borrow_mut() = tags.clone();
-        self.ctx.tx.emit(Msg::ReplaceQueryTags(tags));
+        let items = self.selection.borrow().items().to_vec();
+        *self.last_emitted.borrow_mut() = items.clone();
+        let mut next = QueryChipStates {
+            active: !items.is_empty(),
+            ..Default::default()
+        };
+        K::set_or_items(&mut next, items.clone());
+        *self.query_chips.borrow_mut() = next;
+        self.sync_styles();
+        self.ctx.tx.emit(K::msg_replace_query(items));
     }
 
     fn apply_query_chips(&self) {
-        let or_tags = self.query_chips.borrow().or_tags.clone();
-        self.selection.borrow_mut().set_items(or_tags.clone());
-        *self.last_emitted.borrow_mut() = or_tags;
+        let items = K::or_items(&self.query_chips.borrow()).to_vec();
+        self.selection.borrow_mut().set_items(items.clone());
+        *self.last_emitted.borrow_mut() = items;
         self.sync_styles();
     }
 
+    fn clear_anchor(&self) {
+        self.anchor.borrow_mut().take();
+    }
+
     fn clear_focus_selection(&self) {
+        self.clear_anchor();
         self.selection.borrow_mut().clear();
         self.last_emitted.borrow_mut().clear();
         self.sync_styles();
     }
 
     fn retain_visible(&self) {
+        if !self.focus_active.get() {
+            self.sync_styles();
+            return;
+        }
+        let visible: Vec<K> = self
+            .chips
+            .borrow()
+            .iter()
+            .map(|entry| entry.key().clone())
+            .collect();
+        self.selection.borrow_mut().retain_in(&visible);
+        self.sync_styles();
+        self.notify_selection();
+    }
+
+    fn ordered_keys(&self) -> Vec<K> {
+        self.chips
+            .borrow()
+            .iter()
+            .filter(|entry| entry.widget().is_visible())
+            .map(|entry| entry.key().clone())
+            .collect()
+    }
+
+    fn add_items_to_selection(&self, added: &[K]) {
+        let base = self.selection.borrow().items().to_vec();
+        self.selection.borrow_mut().set_from_drag(&base, added);
+        self.sync_styles();
+    }
+
+    fn apply_range(&self, range: Vec<K>, mode: ClickMode) {
         if self.focus_active.get() {
-            let visible = visible_tags(&self.chips.borrow());
-            self.selection.borrow_mut().retain_in(&visible);
-            self.sync_styles();
+            if mode == ClickMode::Or {
+                self.add_items_to_selection(&range);
+            } else {
+                self.selection.borrow_mut().set_items(range);
+                self.sync_styles();
+            }
             self.notify_selection();
-        } else {
-            self.sync_styles();
+            return;
+        }
+        match mode {
+            ClickMode::Replace => {
+                self.selection.borrow_mut().set_items(range);
+                self.sync_styles();
+                self.commit_selection();
+            }
+            ClickMode::Or => {
+                let added: Vec<K> = {
+                    let sel = self.selection.borrow();
+                    range
+                        .into_iter()
+                        .filter(|item| !sel.contains(item))
+                        .collect()
+                };
+                if !added.is_empty() {
+                    self.add_items_to_selection(&added);
+                    self.ctx.tx.emit(K::msg_append_or(added));
+                }
+            }
+            ClickMode::And => {
+                self.ctx.tx.emit(K::msg_append_and(range));
+            }
         }
     }
 
-    fn handle_chip_click(&self, tag: TypedTag, ctrl: bool) {
+    fn handle_chip_click(&self, key: K, mods: ClickMods) {
         if self.preview_readonly.get() {
             return;
         }
-        if self.selection.borrow().contains(&tag) {
-            self.selection.borrow_mut().remove(&tag);
+        let mode = self.click_mode.current(mods);
+        if mods.shift {
+            let ordered = self.ordered_keys();
+            let range =
+                chip_range(&ordered, self.anchor.borrow().as_ref(), &key);
+            if self.anchor.borrow().is_none() {
+                *self.anchor.borrow_mut() = Some(key);
+            }
+            self.apply_range(range, mode);
+            return;
+        }
+        let focused = self.focus_active.get();
+        let selected = self.selection.borrow().contains(&key);
+        if selected && (focused || mode != ClickMode::And) {
+            self.selection.borrow_mut().remove(&key);
             self.sync_styles();
-            self.commit_selection();
+            if !focused && self.query_chips.borrow().has_non_or() {
+                self.ctx.tx.emit(K::msg_remove_or(key));
+            } else {
+                self.commit_selection();
+            }
             return;
         }
-        if ctrl {
-            self.ctx.tx.emit(Msg::AppendQueryTags(vec![tag]));
-            return;
+        *self.anchor.borrow_mut() = Some(key.clone());
+        match mode {
+            ClickMode::Replace => {
+                self.selection.borrow_mut().select_single(key);
+                self.sync_styles();
+                self.commit_selection();
+            }
+            ClickMode::Or => {
+                self.add_items_to_selection(std::slice::from_ref(&key));
+                if focused {
+                    self.notify_selection();
+                } else {
+                    self.ctx.tx.emit(K::msg_append_or(vec![key]));
+                }
+            }
+            ClickMode::And => {
+                self.ctx.tx.emit(K::msg_append_and(vec![key]));
+            }
         }
-        self.selection.borrow_mut().select_single(tag);
-        self.sync_styles();
-        self.commit_selection();
     }
 
     fn clear_selection(&self) {
+        self.clear_anchor();
         self.selection.borrow_mut().clear();
         self.sync_styles();
         self.commit_selection();
     }
 }
 
-#[derive(Clone)]
-struct TypeSelectionController {
-    ctx: Ctx,
-    selection: Rc<RefCell<TypeSelection>>,
-    last_emitted: Rc<RefCell<Vec<TagType>>>,
-    chips: Rc<RefCell<Vec<TypeChipEntry>>>,
-    focus_active: Rc<Cell<bool>>,
-    preview_readonly: Rc<Cell<bool>>,
-    query_chips: Rc<RefCell<QueryChipStates>>,
-    finder: Finder,
-}
-
-impl TypeSelectionController {
-    fn sync_styles(&self) {
-        let query = self.query_chips.borrow();
-        let filter = self.finder.filter();
-        sync_chip_classes(
-            &*self.chips.borrow(),
-            &self.selection.borrow(),
-            self.focus_active.get(),
-            |tag_type| query.type_role(tag_type),
-            |tag_type| filter.is_exact_type(tag_type),
-        );
-    }
-
-    fn notify_selection(&self) {
-        let types = self.selection.borrow().items().to_vec();
-        if *self.last_emitted.borrow() != types {
-            *self.last_emitted.borrow_mut() = types.clone();
-            self.ctx.tx.emit(Msg::TypeSelectionChanged(types));
+fn finish_rubberband_selection<K: ChipKind, C: SelectableChip<K>>(
+    ctrl: &SelectionController<K, C>,
+    base: &[K],
+) {
+    if !ctrl.focus_active.get()
+        && !base.is_empty()
+        && ctrl.query_chips.borrow().has_non_or()
+    {
+        let added: Vec<K> = ctrl
+            .selection
+            .borrow()
+            .items()
+            .iter()
+            .filter(|item| !base.contains(item))
+            .cloned()
+            .collect();
+        if !added.is_empty() {
+            ctrl.ctx.tx.emit(K::msg_append_or(added));
         }
+        return;
     }
-
-    fn commit_selection(&self) {
-        if self.focus_active.get() {
-            self.notify_selection();
-            return;
-        }
-        let types = self.selection.borrow().items().to_vec();
-        *self.last_emitted.borrow_mut() = types.clone();
-        self.ctx.tx.emit(Msg::ReplaceQueryTypes(types));
-    }
-
-    fn apply_query_chips(&self) {
-        let or_types = self.query_chips.borrow().or_types.clone();
-        self.selection.borrow_mut().set_items(or_types.clone());
-        *self.last_emitted.borrow_mut() = or_types;
-        self.sync_styles();
-    }
-
-    fn clear_focus_selection(&self) {
-        self.selection.borrow_mut().clear();
-        self.last_emitted.borrow_mut().clear();
-        self.sync_styles();
-    }
-
-    fn retain_visible(&self) {
-        if self.focus_active.get() {
-            let visible: Vec<TagType> = self
-                .chips
-                .borrow()
-                .iter()
-                .map(|entry| entry.tag_type.clone())
-                .collect();
-            self.selection.borrow_mut().retain_in(&visible);
-            self.sync_styles();
-            self.notify_selection();
-        } else {
-            self.sync_styles();
-        }
-    }
-
-    fn handle_chip_click(&self, tag_type: TagType, ctrl: bool) {
-        if self.preview_readonly.get() {
-            return;
-        }
-        if self.selection.borrow().contains(&tag_type) {
-            self.selection.borrow_mut().remove(&tag_type);
-            self.sync_styles();
-            self.commit_selection();
-            return;
-        }
-        if ctrl {
-            self.ctx
-                .tx
-                .emit(Msg::AppendQuery("&".into(), format!("{tag_type}:")));
-            return;
-        }
-        self.selection.borrow_mut().select_single(tag_type);
-        self.sync_styles();
-        self.commit_selection();
-    }
-
-    fn clear_selection(&self) {
-        self.selection.borrow_mut().clear();
-        self.sync_styles();
-        self.commit_selection();
-    }
+    ctrl.commit_selection();
 }
 
 #[derive(Clone)]
@@ -1020,9 +1425,15 @@ impl RubberbandTarget for SideRubberband {
 
     fn finish_drag(&self) {
         if self.type_mode.get() {
-            self.type_ctrl.commit_selection();
+            finish_rubberband_selection(
+                &self.type_ctrl,
+                &self.type_base.borrow(),
+            );
         } else {
-            self.tag_ctrl.commit_selection();
+            finish_rubberband_selection(
+                &self.tag_ctrl,
+                &self.tag_base.borrow(),
+            );
         }
     }
 }
@@ -1204,6 +1615,7 @@ fn selectable_tag_chip(
     tag: &TypedTag,
     origin: Origin,
     ctrl: &TagSelectionController,
+    attached_keys: &Rc<RefCell<Vec<TypedTag>>>,
 ) -> CompactTagChip {
     let chip = CompactTagChip::new(
         prefix,
@@ -1235,14 +1647,16 @@ fn selectable_tag_chip(
     });
     let (ctrl_c, tag_c) = (ctrl.clone(), tag.clone());
     click.connect_released(move |_, _, _, _| {
-        let ctrl_mod = mods.get().contains(gdk::ModifierType::CONTROL_MASK);
-        ctrl_c.handle_chip_click(tag_c.clone(), ctrl_mod);
+        ctrl_c.handle_chip_click(
+            tag_c.clone(),
+            ClickMods::from_state(mods.get()),
+        );
     });
     root.add_controller(click);
 
     let (sel_drag, attached_drag, tag_drag, text_drag) = (
         ctrl.selection.clone(),
-        ctrl.attached_keys.clone(),
+        attached_keys.clone(),
         tag.clone(),
         format_tag_display(tag),
     );
@@ -2123,17 +2537,21 @@ pub struct Side {
     type_mode: Rc<Cell<bool>>,
     #[cfg_attr(not(test), allow(dead_code))]
     type_toggle: gtk::ToggleButton,
+    click_mode: ClickModeState,
     trash: gtk::Button,
     cut_type_box: gtk::Box,
-    cut_types_flow: gtk::FlowBox,
+    cut_types_flow: WrapBox,
     cut_types: RefCell<Vec<CutTypeEntry>>,
     next_cut_id: Cell<u64>,
     filter_box: gtk::Box,
     filter_heading: gtk::Label,
+    selected_tag_overlay: gtk::Overlay,
     selected_tag_box: gtk::Box,
     selected_tag_section: gtk::Expander,
-    attached: gtk::FlowBox,
+    attached_collapse: AttachedCollapseState,
+    attached: WrapBox,
     attached_chips: RefCell<Vec<ChipEntry>>,
+    attached_keys: Rc<RefCell<Vec<TypedTag>>>,
     create_attach: AddButton,
     attached_type_chips: RefCell<Vec<TypeChipEntry>>,
     attached_type_keys: RefCell<Vec<TagType>>,
@@ -2278,6 +2696,31 @@ fn build_trash_button(tx: &Tx) -> gtk::Button {
     btn
 }
 
+fn wire_clear_button(
+    btn: &gtk::Button,
+    tag_ctrl: &TagSelectionController,
+    type_ctrl: &TypeSelectionController,
+    click_mode: &ClickModeState,
+) {
+    let (t_ctrl, k_ctrl, cm) =
+        (tag_ctrl.clone(), type_ctrl.clone(), click_mode.clone());
+    btn.connect_clicked(move |_| {
+        if t_ctrl.preview_readonly.get() {
+            return;
+        }
+        if t_ctrl.focus_active.get() {
+            t_ctrl.clear_selection();
+            k_ctrl.clear_selection();
+            return;
+        }
+        t_ctrl.clear_focus_selection();
+        k_ctrl.clear_focus_selection();
+        *t_ctrl.query_chips.borrow_mut() = QueryChipStates::default();
+        cm.sync_clear();
+        t_ctrl.ctx.tx.emit(Msg::ClearSideQuery);
+    });
+}
+
 fn selected_tags_heading(
     targets: usize,
     shown: usize,
@@ -2314,7 +2757,7 @@ fn filter_heading_text(raw: &str, filter: &TagFilter) -> Option<String> {
 impl Side {
     pub fn new(ctx: &Ctx) -> Self {
         let tx = &ctx.tx;
-        let attached = chip_flow();
+        let attached = chip_wrap();
         attached.set_margin_top(6);
         let selected_tag_section = gtk::Expander::new(None);
         selected_tag_section.set_widget_name("selected-tags-expander");
@@ -2334,7 +2777,20 @@ impl Side {
         selected_tag_box.append(&selected_tag_section);
         dnd::drop_target(&selected_tag_box, tx, || Zone::SideSelected);
 
-        let cut_types_flow = chip_flow();
+        let attached_toggle_btn = gtk::Button::new();
+        attached_toggle_btn.set_widget_name("selected-tags-toggle");
+        attached_toggle_btn.add_css_class("selected-tags-toggle");
+        attached_toggle_btn.set_halign(gtk::Align::Center);
+        attached_toggle_btn.set_valign(gtk::Align::End);
+        attached_toggle_btn.set_visible(false);
+
+        let selected_tag_overlay = gtk::Overlay::new();
+        selected_tag_overlay.set_visible(false);
+        selected_tag_overlay.set_child(Some(&selected_tag_box));
+        selected_tag_overlay.add_overlay(&attached_toggle_btn);
+        selected_tag_overlay.set_measure_overlay(&attached_toggle_btn, false);
+
+        let cut_types_flow = chip_wrap();
         let cut_heading =
             gtk::Label::new(Some("切り取り (ドラッグ / クリックで使用)"));
         cut_heading.add_css_class("stage-section-label");
@@ -2379,27 +2835,73 @@ impl Side {
         let focus_active = Rc::new(Cell::new(false));
         let preview_readonly = Rc::new(Cell::new(false));
         let query_chips = Rc::new(RefCell::new(QueryChipStates::default()));
+        let tag_sel = Rc::new(RefCell::new(TagSelection::default()));
+        let type_sel = Rc::new(RefCell::new(TypeSelection::default()));
+        let attached_keys = Rc::new(RefCell::new(Vec::new()));
+
+        let click_mode_btn = gtk::Button::new();
+        click_mode_btn.set_widget_name("side-click-mode");
+        click_mode_btn.add_css_class("flat");
+        click_mode_btn.add_css_class("side-click-mode");
+        click_mode_btn.set_valign(gtk::Align::Center);
+
+        let clear_btn = gtk::Button::from_icon_name("edit-clear-symbolic");
+        clear_btn.set_widget_name("side-clear-button");
+        clear_btn.add_css_class("flat");
+        clear_btn.add_css_class("side-clear-button");
+        clear_btn.set_valign(gtk::Align::Center);
+
+        let click_mode = ClickModeState {
+            base: Rc::new(Cell::new(ClickMode::Replace)),
+            ctrl_held: Rc::new(Cell::new(false)),
+            alt_held: Rc::new(Cell::new(false)),
+            focus_active: focus_active.clone(),
+            preview_readonly: preview_readonly.clone(),
+            query_chips: query_chips.clone(),
+            tag_sel: tag_sel.clone(),
+            type_sel: type_sel.clone(),
+            button: click_mode_btn.clone(),
+            clear_button: clear_btn.clone(),
+        };
+        click_mode.sync_visual();
+        click_mode.sync_clear();
+
+        let mode_click = click_mode.clone();
+        click_mode_btn.connect_clicked(move |_| {
+            let next = next_click_mode(
+                mode_click.base.get(),
+                mode_click.focus_active.get(),
+            );
+            mode_click.base.set(next);
+            mode_click.sync_visual();
+        });
+
         let tag_ctrl = TagSelectionController {
             ctx: ctx.clone(),
-            selection: Rc::new(RefCell::new(TagSelection::default())),
+            selection: tag_sel,
+            anchor: Rc::default(),
             last_emitted: Rc::default(),
             chips: Rc::new(RefCell::new(Vec::new())),
-            attached_keys: Rc::new(RefCell::new(Vec::new())),
             focus_active: focus_active.clone(),
             preview_readonly: preview_readonly.clone(),
             query_chips: query_chips.clone(),
             finder: finder.clone(),
+            click_mode: click_mode.clone(),
         };
         let type_ctrl = TypeSelectionController {
             ctx: ctx.clone(),
-            selection: Rc::new(RefCell::new(TypeSelection::default())),
+            selection: type_sel,
+            anchor: Rc::default(),
             last_emitted: Rc::default(),
             chips: Rc::default(),
             focus_active: focus_active.clone(),
             preview_readonly: preview_readonly.clone(),
             query_chips: query_chips.clone(),
             finder: finder.clone(),
+            click_mode: click_mode.clone(),
         };
+        wire_clear_button(&clear_btn, &tag_ctrl, &type_ctrl, &click_mode);
+
         let type_mode = Rc::new(Cell::new(false));
         let type_toggle =
             build_type_toggle(ctx, &type_mode, &tag_ctrl, &type_ctrl);
@@ -2418,6 +2920,8 @@ impl Side {
         header_spacer.set_hexpand(true);
         let header_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         header_row.append(&type_toggle);
+        header_row.append(&click_mode_btn);
+        header_row.append(&clear_btn);
         header_row.append(&filter_heading);
         header_row.append(&header_spacer);
         header_row.append(&trash);
@@ -2425,7 +2929,7 @@ impl Side {
         let filter_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
         filter_box.set_widget_name("side-filter-frame");
         filter_box.append(&header_row);
-        filter_box.append(&selected_tag_box);
+        filter_box.append(&selected_tag_overlay);
         filter_box.append(&create_tag.button);
         filter_box.append(&create_type.button);
         filter_box.append(&tags.flow);
@@ -2449,15 +2953,45 @@ impl Side {
         );
         let tags_width = Rc::new(Cell::new(0));
         wire_wrap_compaction(&tags_scroll, &tag_ctrl.chips, &tags_width);
-        let (sc_exp, ch_exp, lw_exp) = (
+        let attached_collapse = AttachedCollapseState {
+            tags_scroll: tags_scroll.clone(),
+            selected_tag_box: selected_tag_box.clone(),
+            selected_tag_section: selected_tag_section.clone(),
+            create_attach_btn: create_attach.button.clone(),
+            attached: attached.clone(),
+            toggle_btn: attached_toggle_btn.clone(),
+            expanded: Rc::new(Cell::new(false)),
+        };
+        let collapse_btn = attached_collapse.clone();
+        attached_toggle_btn.connect_clicked(move |_| {
+            collapse_btn.expanded.set(!collapse_btn.expanded.get());
+            collapse_btn.sync();
+        });
+        let collapse_h = attached_collapse.clone();
+        tags_scroll.hadjustment().connect_notify_local(
+            Some("page-size"),
+            move |_, _| {
+                collapse_h.sync();
+            },
+        );
+        let collapse_v = attached_collapse.clone();
+        tags_scroll.vadjustment().connect_notify_local(
+            Some("page-size"),
+            move |_, _| {
+                collapse_v.sync();
+            },
+        );
+        let (sc_exp, ch_exp, lw_exp, collapse_exp) = (
             tags_scroll.clone(),
             tag_ctrl.chips.clone(),
             tags_width.clone(),
+            attached_collapse.clone(),
         );
         selected_tag_section.connect_expanded_notify(move |section| {
             if section.is_expanded() {
                 sync_wrap_compaction(&sc_exp, &ch_exp.borrow(), &lw_exp, true);
             }
+            collapse_exp.sync();
         });
 
         let inspector = gtk::Box::new(gtk::Orientation::Vertical, 6);
@@ -2493,6 +3027,7 @@ impl Side {
             ctx: ctx.clone(),
             type_mode,
             type_toggle,
+            click_mode,
             trash,
             cut_type_box,
             cut_types_flow,
@@ -2500,10 +3035,13 @@ impl Side {
             next_cut_id: Cell::new(0),
             filter_box,
             filter_heading,
+            selected_tag_overlay,
             selected_tag_box,
             selected_tag_section,
+            attached_collapse,
             attached,
             attached_chips: RefCell::default(),
+            attached_keys,
             create_attach,
             attached_type_chips: RefCell::default(),
             attached_type_keys: RefCell::default(),
@@ -2527,6 +3065,39 @@ impl Side {
         }
     }
 
+    pub fn bind_modifier_keys(&self, window: &impl IsA<gtk::Widget>) {
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let state_mod = self.click_mode.clone();
+        keys.connect_modifiers(move |_, mods| {
+            state_mod.set_modifiers(
+                mods.contains(gdk::ModifierType::CONTROL_MASK),
+                mods.contains(gdk::ModifierType::ALT_MASK),
+            );
+            glib::Propagation::Proceed
+        });
+        let state_press = self.click_mode.clone();
+        keys.connect_key_pressed(move |_, key, _, mods| {
+            let (ctrl, alt) = modifier_state_after_key(key, mods, true);
+            state_press.set_modifiers(ctrl, alt);
+            glib::Propagation::Proceed
+        });
+        let state_rel = self.click_mode.clone();
+        keys.connect_key_released(move |_, key, _, mods| {
+            let (ctrl, alt) = modifier_state_after_key(key, mods, false);
+            state_rel.set_modifiers(ctrl, alt);
+        });
+        window.add_controller(keys);
+        if let Some(win) = window.dynamic_cast_ref::<gtk::Window>() {
+            let state_act = self.click_mode.clone();
+            win.connect_is_active_notify(move |w| {
+                if !w.is_active() {
+                    state_act.set_modifiers(false, false);
+                }
+            });
+        }
+    }
+
     pub fn is_focused(&self) -> bool {
         self.focus_active.get()
     }
@@ -2541,6 +3112,7 @@ impl Side {
             self.type_ctrl.clear_focus_selection();
         }
         self.refresh_inspector_view();
+        self.click_mode.sync_clear();
     }
 
     pub fn set_focused(&self, focused: bool) {
@@ -2548,14 +3120,20 @@ impl Side {
         if self.focus_active.replace(focused) == focused {
             return;
         }
+        self.click_mode.base.set(ClickMode::Replace);
+        self.tag_ctrl.clear_anchor();
+        self.type_ctrl.clear_anchor();
         if focused {
             self.tag_ctrl.clear_focus_selection();
             self.type_ctrl.clear_focus_selection();
         } else {
             self.selected_tag_section.set_expanded(true);
+            self.attached_collapse.collapse();
             self.tag_ctrl.apply_query_chips();
             self.type_ctrl.apply_query_chips();
         }
+        self.click_mode.sync_visual();
+        self.click_mode.sync_clear();
     }
 
     pub fn sync_query_chips(&self, states: &QueryChipStates) {
@@ -2563,6 +3141,8 @@ impl Side {
         if !self.focus_active.get() {
             self.tag_ctrl.apply_query_chips();
             self.type_ctrl.apply_query_chips();
+        } else {
+            self.click_mode.sync_clear();
         }
     }
 
@@ -2699,6 +3279,7 @@ impl Side {
             tag,
             Origin::Inspector,
             &self.tag_ctrl,
+            &self.attached_keys,
         );
         let root = &attached.root;
         let zone = Zone::Chip(tag.clone(), Origin::Inspector);
@@ -2726,6 +3307,7 @@ impl Side {
             tag,
             Origin::Library,
             &self.tag_ctrl,
+            &self.attached_keys,
         );
         let root = &known.root;
         let zone = Zone::Chip(tag.clone(), Origin::Library);
@@ -2739,11 +3321,7 @@ impl Side {
         });
     }
 
-    fn type_chip(
-        &self,
-        flow: &gtk::FlowBox,
-        entry: &TypeEntry,
-    ) -> TypeChipEntry {
+    fn type_chip(&self, flow: &WrapBox, entry: &TypeEntry) -> TypeChipEntry {
         let tag_type = &entry.tag_type;
         let text = type_chip_text(tag_type);
         let label = tag_chip_label(&text, "tag-chip");
@@ -2767,8 +3345,10 @@ impl Side {
         });
         let (ctrl_rel, kind_rel) = (self.type_ctrl.clone(), tag_type.clone());
         click.connect_released(move |_, _, _, _| {
-            let ctrl_mod = mods.get().contains(gdk::ModifierType::CONTROL_MASK);
-            ctrl_rel.handle_chip_click(kind_rel.clone(), ctrl_mod);
+            ctrl_rel.handle_chip_click(
+                kind_rel.clone(),
+                ClickMods::from_state(mods.get()),
+            );
         });
         label.add_controller(click);
         type_menu(&label, &self.ctx, tag_type.clone());
@@ -2798,7 +3378,7 @@ impl Side {
 
     fn load_tags(&self, list: &Listing, system: bool) {
         let filter = self.finder.filter();
-        let excluded = self.tag_ctrl.attached_keys.borrow();
+        let excluded = self.attached_keys.borrow();
         let mut added = 0usize;
         while added < TAG_PAGE {
             let Some(from) = list.cursor() else {
@@ -2980,8 +3560,18 @@ impl Side {
         }
     }
 
+    fn sync_attached_layout(&self) {
+        self.attached_collapse.sync();
+        let collapse = self.attached_collapse.clone();
+        glib::idle_add_local_once(move || collapse.sync());
+    }
+
     fn sync_attached(&self, targets: usize, tags: &[(TypedTag, usize)]) {
+        self.selected_tag_overlay.set_visible(targets > 0);
         self.selected_tag_box.set_visible(targets > 0);
+        if targets == 0 {
+            self.attached_collapse.expanded.set(false);
+        }
         let filter = self.finder.filter();
         if self.type_mode.get() {
             let (filtered, total) = if targets == 0 {
@@ -3004,8 +3594,10 @@ impl Side {
                 ShownAttached::Types(targets, filtered.clone()),
             ) {
                 self.type_ctrl.sync_styles();
+                self.attached_collapse.sync();
                 return;
             }
+            self.attached_collapse.expanded.set(false);
             self.attached.remove_all();
             self.attached_chips.borrow_mut().clear();
             self.attached_type_chips.borrow_mut().clear();
@@ -3013,7 +3605,7 @@ impl Side {
                 let chip = self.type_chip(&self.attached, entry);
                 self.attached_type_chips.borrow_mut().push(chip);
             }
-            self.tag_ctrl.attached_keys.borrow_mut().clear();
+            self.attached_keys.borrow_mut().clear();
             let next_keys: Vec<TagType> =
                 filtered.iter().map(|e| e.tag_type.clone()).collect();
             if *self.attached_type_keys.borrow() != next_keys {
@@ -3023,6 +3615,7 @@ impl Side {
             }
             self.rebuild_type_chips();
             self.type_ctrl.retain_visible();
+            self.sync_attached_layout();
             return;
         }
 
@@ -3047,8 +3640,10 @@ impl Side {
             ShownAttached::Tags(targets, filtered.clone()),
         ) {
             self.tag_ctrl.sync_styles();
+            self.attached_collapse.sync();
             return;
         }
+        self.attached_collapse.expanded.set(false);
         self.attached.remove_all();
         self.attached_chips.borrow_mut().clear();
         self.attached_type_chips.borrow_mut().clear();
@@ -3058,14 +3653,15 @@ impl Side {
         self.attached_type_keys.borrow_mut().clear();
         let next_keys: Vec<TypedTag> =
             filtered.iter().map(|(tag, _)| tag.clone()).collect();
-        if *self.tag_ctrl.attached_keys.borrow() != next_keys {
-            *self.tag_ctrl.attached_keys.borrow_mut() = next_keys;
+        if *self.attached_keys.borrow() != next_keys {
+            *self.attached_keys.borrow_mut() = next_keys;
             self.tags.invalidate();
             self.system.invalidate();
         }
         self.rebuild_tag_chips();
         self.tag_ctrl.retain_visible();
         self.sync_tag_compaction();
+        self.sync_attached_layout();
     }
 
     fn refresh_inspector_view(&self) {
@@ -3175,25 +3771,27 @@ impl Side {
             }
             tx_p.emit(Msg::StageTempTypes(ts_p.clone()));
         });
-        let (focus_rel, ro_rel, tx_rel, ts_rel) = (
+        let (focus_rel, ro_rel, tx_rel, ts_rel, cm_rel) = (
             self.focus_active.clone(),
             self.preview_readonly.clone(),
             self.ctx.tx.clone(),
             entry.types.clone(),
+            self.click_mode.clone(),
         );
         click.connect_released(move |_, _, _, _| {
             if focus_rel.get() || ro_rel.get() || ts_rel.is_empty() {
                 return;
             }
-            if mods.get().contains(gdk::ModifierType::CONTROL_MASK) {
-                let joined = ts_rel
-                    .iter()
-                    .map(type_chip_text)
-                    .collect::<Vec<_>>()
-                    .join(" & ");
-                tx_rel.emit(Msg::AppendQuery("&".into(), joined));
-            } else {
-                tx_rel.emit(Msg::ReplaceQueryTypes(ts_rel.clone()));
+            match cm_rel.current(ClickMods::from_state(mods.get())) {
+                ClickMode::Replace => {
+                    tx_rel.emit(Msg::ReplaceQueryTypes(ts_rel.clone()));
+                }
+                ClickMode::Or => {
+                    tx_rel.emit(Msg::AppendQueryOrTypes(ts_rel.clone()));
+                }
+                ClickMode::And => {
+                    tx_rel.emit(Msg::AppendQueryAndTypes(ts_rel.clone()));
+                }
             }
             tx_rel.emit(Msg::RemoveCutType(id));
         });
@@ -3237,7 +3835,41 @@ impl Side {
 
     #[cfg(test)]
     pub(crate) fn simulate_tag_click(&self, tag: &TypedTag, ctrl: bool) {
-        self.tag_ctrl.handle_chip_click(tag.clone(), ctrl);
+        self.simulate_tag_click_mods(
+            tag,
+            ClickMods {
+                ctrl,
+                ..Default::default()
+            },
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn simulate_tag_click_mods(
+        &self,
+        tag: &TypedTag,
+        mods: ClickMods,
+    ) {
+        self.tag_ctrl.handle_chip_click(tag.clone(), mods);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn simulate_type_click_mods(
+        &self,
+        tag_type: &TagType,
+        mods: ClickMods,
+    ) {
+        self.type_ctrl.handle_chip_click(tag_type.clone(), mods);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_modifier_keys_for_test(&self, ctrl: bool, alt: bool) {
+        self.click_mode.set_modifiers(ctrl, alt);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn visible_tag_order_for_test(&self) -> Vec<TypedTag> {
+        self.tag_ctrl.ordered_keys()
     }
 
     #[cfg(test)]
@@ -3291,11 +3923,14 @@ mod tests {
     use ttfm::types::ItemId;
 
     use super::{
-        attached_types_for_filter, can_attach_wanted, cut_type_label,
-        dragged_stage_height, is_interactive_target, resolve_drag_origin,
-        selected_tags_heading, selected_types_heading,
-        should_clear_stage_hover_mute, sort_attached_tags_for_filter,
-        stage_expanded_height, type_chip_text, widget_rect, Side, SideTab,
+        attached_max_chips_height, attached_toggle_label,
+        attached_types_for_filter, can_attach_wanted, chip_range,
+        click_mode_visual, cut_type_label, dragged_stage_height,
+        effective_click_mode, is_interactive_target, modifier_state_after_key,
+        next_click_mode, resolve_drag_origin, selected_tags_heading,
+        selected_types_heading, should_clear_stage_hover_mute,
+        sort_attached_tags_for_filter, stage_expanded_height, type_chip_text,
+        widget_rect, ClickMode, ClickMods, Side, SideTab,
     };
     use crate::app::{Msg, StageShelf, Staged};
     use crate::model::db::{Db, TagFilter, TypeEntry, TypeMatch};
@@ -4217,7 +4852,8 @@ mod tests {
             assert!(side.create_tag.button.is_visible());
 
             let todo = parse_tag("status:todo").unwrap();
-            side.tag_ctrl.handle_chip_click(todo.clone(), false);
+            side.tag_ctrl
+                .handle_chip_click(todo.clone(), ClickMods::default());
             assert!(side.has_tag_selection());
 
             side.set_preview_readonly(true);
@@ -4227,13 +4863,15 @@ mod tests {
             assert!(!side.create_type.button.is_visible());
             assert!(!side.create_attach.button.is_visible());
 
-            side.tag_ctrl.handle_chip_click(todo, false);
+            side.tag_ctrl.handle_chip_click(todo, ClickMods::default());
             assert!(!side.has_tag_selection());
 
             side.show_types_tab();
             assert_eq!(side.tab(), SideTab::Types);
-            side.type_ctrl
-                .handle_chip_click(TagType::from("status"), false);
+            side.type_ctrl.handle_chip_click(
+                TagType::from("status"),
+                ClickMods::default(),
+            );
             assert!(!side.has_type_selection());
             assert!(!side.create_type.button.is_visible());
 
@@ -4246,5 +4884,182 @@ mod tests {
             assert!(!is_drag_blocked());
             assert!(side.create_tag.button.is_visible());
         });
+    }
+
+    #[test]
+    fn click_mode_helpers_and_range_behave_as_designed() {
+        use relm4::gtk::gdk;
+
+        assert_eq!(next_click_mode(ClickMode::Replace, false), ClickMode::Or);
+        assert_eq!(next_click_mode(ClickMode::Or, false), ClickMode::And);
+        assert_eq!(next_click_mode(ClickMode::And, false), ClickMode::Replace);
+        assert_eq!(next_click_mode(ClickMode::Replace, true), ClickMode::Or);
+        assert_eq!(next_click_mode(ClickMode::Or, true), ClickMode::Replace);
+        assert_eq!(next_click_mode(ClickMode::And, true), ClickMode::Replace);
+
+        assert_eq!(
+            effective_click_mode(ClickMode::Replace, false, true, false),
+            ClickMode::Or
+        );
+        assert_eq!(
+            effective_click_mode(ClickMode::Replace, false, false, true),
+            ClickMode::And
+        );
+        assert_eq!(
+            effective_click_mode(ClickMode::Replace, true, false, true),
+            ClickMode::Replace
+        );
+        assert_eq!(
+            effective_click_mode(ClickMode::And, true, false, false),
+            ClickMode::Replace
+        );
+
+        assert_eq!(click_mode_visual(ClickMode::Replace, false).0, "↑");
+        assert_eq!(click_mode_visual(ClickMode::Replace, false).1, None);
+        assert_eq!(click_mode_visual(ClickMode::Replace, true).0, ".");
+        assert_eq!(
+            click_mode_visual(ClickMode::Or, false).1,
+            Some("click-mode-or")
+        );
+        assert_eq!(
+            click_mode_visual(ClickMode::And, false).1,
+            Some("click-mode-and")
+        );
+
+        assert_eq!(
+            modifier_state_after_key(
+                gdk::Key::Control_L,
+                gdk::ModifierType::empty(),
+                true
+            ),
+            (true, false)
+        );
+        assert_eq!(
+            modifier_state_after_key(
+                gdk::Key::Control_L,
+                gdk::ModifierType::CONTROL_MASK,
+                false
+            ),
+            (false, false)
+        );
+        assert_eq!(
+            modifier_state_after_key(
+                gdk::Key::Alt_L,
+                gdk::ModifierType::CONTROL_MASK,
+                true
+            ),
+            (true, true)
+        );
+
+        let items = vec![1, 2, 3, 4, 5];
+        assert_eq!(chip_range(&items, Some(&2), &4), vec![2, 3, 4]);
+        assert_eq!(chip_range(&items, Some(&4), &2), vec![2, 3, 4]);
+        assert_eq!(chip_range(&items, None, &3), vec![3]);
+        assert_eq!(chip_range(&items, Some(&99), &3), vec![3]);
+    }
+
+    #[test]
+    fn type_tab_supports_click_modes_shift_range_and_compound_remove() {
+        crate::on_gtk_thread(|| {
+            let (ctx, rx) = test_ctx_with_rx();
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            glib::MainContext::default()
+                .spawn_local(collect_msgs(rx, seen.clone()));
+            let side = Side::new(&ctx);
+            side.show_types_tab();
+            side.show_inspector(0, Vec::new(), 1);
+            let ordered: Vec<TagType> = side
+                .type_ctrl
+                .chips
+                .borrow()
+                .iter()
+                .map(|c| c.tag_type.clone())
+                .collect();
+            assert!(ordered.len() >= 3);
+            let (t0, t1, t2) =
+                (ordered[0].clone(), ordered[1].clone(), ordered[2].clone());
+
+            side.sync_query_chips(&analyze_query_chips(&format!(
+                "{t0}: & {t1}: | {t2}:"
+            )));
+            drain_msgs(&seen);
+            side.simulate_type_click_mods(&t2, ClickMods::default());
+            let msgs = drain_msgs(&seen);
+            assert!(
+                msgs.iter().any(|m| {
+                    matches!(m, Msg::RemoveQueryOrType(ty) if *ty == t2)
+                }),
+                "{msgs:?}"
+            );
+
+            // Replace clears non-OR state so subsequent deselect emits Replace.
+            side.simulate_type_click_mods(&t0, ClickMods::default());
+            assert!(!side.type_ctrl.query_chips.borrow().has_non_or());
+            drain_msgs(&seen);
+            side.simulate_type_click_mods(&t0, ClickMods::default());
+            let msgs = drain_msgs(&seen);
+            assert!(
+                msgs.iter().any(|m| {
+                    matches!(m, Msg::ReplaceQueryTypes(ts) if ts.is_empty())
+                }),
+                "{msgs:?}"
+            );
+
+            side.sync_query_chips(&analyze_query_chips(STAR_QUERY));
+            drain_msgs(&seen);
+            side.simulate_type_click_mods(&t0, ClickMods::default());
+            drain_msgs(&seen);
+            side.simulate_type_click_mods(
+                &t2,
+                ClickMods {
+                    shift: true,
+                    ..Default::default()
+                },
+            );
+            let msgs = drain_msgs(&seen);
+            assert!(
+                msgs.iter().any(|m| {
+                    matches!(m, Msg::ReplaceQueryTypes(ts) if *ts == ordered[..=2])
+                }),
+                "{msgs:?}"
+            );
+
+            side.set_focused(true);
+            drain_msgs(&seen);
+            side.simulate_type_click_mods(&t0, ClickMods::default());
+            side.simulate_type_click_mods(
+                &t1,
+                ClickMods {
+                    ctrl: true,
+                    ..Default::default()
+                },
+            );
+            let msgs = drain_msgs(&seen);
+            assert!(
+                msgs.iter().any(|m| {
+                    matches!(m, Msg::TypeSelectionChanged(ts) if *ts == vec![t0.clone(), t1.clone()])
+                }),
+                "{msgs:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn attached_height_cap_and_toggle_label_rules() {
+        assert_eq!(attached_max_chips_height(600, 56), 144);
+        assert_eq!(attached_max_chips_height(0, 56), 144);
+        assert_eq!(attached_max_chips_height(120, 56), 1);
+        assert_eq!(attached_max_chips_height(300, -10), 100);
+
+        assert_eq!(attached_toggle_label(false, 0), None);
+        assert_eq!(attached_toggle_label(true, 0), None);
+        assert_eq!(
+            attached_toggle_label(false, 7).as_deref(),
+            Some("全て表示 (残り 7 件)")
+        );
+        assert_eq!(
+            attached_toggle_label(true, 7).as_deref(),
+            Some("折りたたむ")
+        );
     }
 }

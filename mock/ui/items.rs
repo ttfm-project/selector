@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use relm4::gtk;
@@ -11,17 +12,26 @@ use ttfm::{Item, ItemKind, TagType, TypedTag};
 
 use super::dnd::{self, Origin, Payload, Zone};
 use super::identicon::CompactTagChip;
+use super::preview::{
+    build_close_button, build_mode_switcher, build_nav_pos_label,
+    build_preview_body, PreparedImageViewer,
+};
 use super::{
     ancestor, build_tag_menu, build_type_menu, button, clear, context_menu,
     set_class, tag_menu, Ctx,
 };
 use crate::app::Msg;
+use crate::model::preview::{
+    clamp_text_font_size, focus_wheel_step, load_preview, FocusNav,
+    FocusPreviewMode, PreviewContent, PreviewKind, TEXT_FONT_SIZE_DEFAULT,
+};
 use crate::model::tags::{
     display_name, focus_actions_for, focus_type_for_definition,
     format_tag_display, format_tag_label, icon_name, item_path, item_title,
     meta_wildcard_hint, parentdir, parse_tag_title, type_property_badges,
     FocusAction,
 };
+use crate::model::ui_prefs::{focus_preview_enabled_in, focus_preview_mode_in};
 
 const HANDLE: &str = "item-drag-handle";
 const COLUMNS: [(&str, &str, i32, fn(&Item) -> String); 4] = [
@@ -333,6 +343,24 @@ fn list_page(
     scroller.upcast()
 }
 
+type FocusRenderState = (
+    Vec<Item>,
+    Option<bool>,
+    Vec<String>,
+    bool,
+    BTreeMap<String, FocusPreviewMode>,
+    BTreeMap<String, bool>,
+    Option<FocusNav>,
+);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CardLayout {
+    Compact,
+    FixedMedium,
+    Large,
+    Viewer,
+}
+
 pub struct Items {
     pub root: gtk::Box,
     shared: Rc<Shared>,
@@ -346,9 +374,15 @@ pub struct Items {
     create: gtk::Button,
     missing: Rc<RefCell<Option<TypedTag>>>,
     pill: gtk::Box,
-    dimmer: gtk::Box,
+    dimmer: gtk::Overlay,
     card: gtk::Box,
-    focused: RefCell<(Vec<Item>, Option<bool>, Vec<String>, bool)>,
+    nav_prev: gtk::Button,
+    nav_next: gtk::Button,
+    preview_modes: RefCell<BTreeMap<String, FocusPreviewMode>>,
+    preview_enabled: RefCell<BTreeMap<String, bool>>,
+    text_font_size: Rc<Cell<u16>>,
+    focus_nav: Rc<Cell<Option<FocusNav>>>,
+    focused: RefCell<FocusRenderState>,
     can_page: Rc<Cell<bool>>,
 }
 
@@ -425,21 +459,92 @@ fn is_on_focus_backdrop(gesture: &gtk::GestureClick, x: f64, y: f64) -> bool {
     let picked = gesture
         .widget()
         .and_then(|dimmer| dimmer.pick(x, y, gtk::PickFlags::DEFAULT));
-    let on_card = |w: &gtk::Widget| w.has_css_class("focus-card");
-    picked.is_some_and(|picked| ancestor(&picked, on_card).is_none())
+    let on_fg = |w: &gtk::Widget| {
+        w.has_css_class("focus-card") || w.has_css_class("focus-nav-side")
+    };
+    picked.is_some_and(|picked| ancestor(&picked, on_fg).is_none())
 }
 
-fn focus_layer(overlay: &gtk::Overlay, tx: &super::Tx) -> (gtk::Box, gtk::Box) {
-    let dimmer = gtk::Box::new(gtk::Orientation::Vertical, 0);
+fn side_nav_button(
+    label: &str,
+    name: &str,
+    tip: &str,
+    msg: Msg,
+    align: gtk::Align,
+    tx: &super::Tx,
+) -> gtk::Button {
+    let btn = button(label, tx, msg);
+    btn.set_widget_name(name);
+    btn.add_css_class("focus-nav-side");
+    btn.set_tooltip_text(Some(tip));
+    btn.set_halign(align);
+    btn.set_valign(gtk::Align::Fill);
+    btn.set_margin_top(64);
+    btn.set_margin_bottom(64);
+    btn.set_margin_start(0);
+    btn.set_margin_end(0);
+    btn.set_visible(false);
+    btn
+}
+
+fn focus_layer(
+    overlay: &gtk::Overlay,
+    tx: &super::Tx,
+    focus_nav: &Rc<Cell<Option<FocusNav>>>,
+) -> (gtk::Overlay, gtk::Box, gtk::Button, gtk::Button) {
+    let dimmer = gtk::Overlay::new();
     dimmer.add_css_class("focus-dimmer");
     dimmer.set_visible(false);
+    let host = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    host.set_hexpand(true);
+    host.set_vexpand(true);
     let card = gtk::Box::new(gtk::Orientation::Vertical, 10);
     card.add_css_class("focus-card");
     card.set_halign(gtk::Align::Center);
     card.set_valign(gtk::Align::Center);
     card.set_vexpand(true);
     card.set_size_request(400, -1);
-    dimmer.append(&card);
+    let card_scroll = gtk::EventControllerScroll::new(
+        gtk::EventControllerScrollFlags::VERTICAL,
+    );
+    card_scroll.connect_scroll(|_, _, _| glib::Propagation::Stop);
+    card.add_controller(card_scroll);
+    host.append(&card);
+    dimmer.set_child(Some(&host));
+
+    let nav_prev = side_nav_button(
+        "◀",
+        "focus-nav-prev",
+        "前のアイテム (←)",
+        Msg::StepFocus(-1),
+        gtk::Align::Start,
+        tx,
+    );
+    let nav_next = side_nav_button(
+        "▶",
+        "focus-nav-next",
+        "次のアイテム (→)",
+        Msg::StepFocus(1),
+        gtk::Align::End,
+        tx,
+    );
+    dimmer.add_overlay(&nav_prev);
+    dimmer.add_overlay(&nav_next);
+
+    let dimmer_scroll = gtk::EventControllerScroll::new(
+        gtk::EventControllerScrollFlags::VERTICAL,
+    );
+    let (nav_scroll, tx_scroll) = (focus_nav.clone(), tx.clone());
+    dimmer_scroll.connect_scroll(move |_, _, dy| {
+        if nav_scroll.get().is_some() {
+            if let Some(delta) = focus_wheel_step(dy) {
+                tx_scroll.emit(Msg::StepFocus(delta));
+            }
+        }
+        glib::Propagation::Stop
+    });
+    dimmer.add_controller(dimmer_scroll);
+
     dnd::drop_target(&dimmer, tx, || Zone::Center);
     let pressed_backdrop = Rc::new(Cell::new(false));
     let click = gtk::GestureClick::new();
@@ -461,7 +566,7 @@ fn focus_layer(overlay: &gtk::Overlay, tx: &super::Tx) -> (gtk::Box, gtk::Box) {
     });
     dimmer.add_controller(click);
     overlay.add_overlay(&dimmer);
-    (dimmer, card)
+    (dimmer, card, nav_prev, nav_next)
 }
 
 fn member_focus_msg(item: &Item) -> Option<Msg> {
@@ -515,7 +620,9 @@ impl Items {
         pill.set_valign(gtk::Align::End);
         pill.set_margin_bottom(16);
         overlay.add_overlay(&pill);
-        let (dimmer, card) = focus_layer(&overlay, tx);
+        let focus_nav = Rc::new(Cell::default());
+        let (dimmer, card, nav_prev, nav_next) =
+            focus_layer(&overlay, tx, &focus_nav);
 
         let root = gtk::Box::new(gtk::Orientation::Vertical, 6);
         root.set_hexpand(true);
@@ -565,6 +672,12 @@ impl Items {
             pill,
             dimmer,
             card,
+            nav_prev,
+            nav_next,
+            preview_modes: RefCell::default(),
+            preview_enabled: RefCell::default(),
+            text_font_size: Rc::new(Cell::new(TEXT_FONT_SIZE_DEFAULT)),
+            focus_nav,
             focused: RefCell::default(),
             can_page,
         };
@@ -671,98 +784,97 @@ impl Items {
         }
     }
 
-    fn show_focus(&self, focused: &[Item], stage_pin: Option<bool>) {
-        let preview = self.preview_active.get();
-        let prop_badges = match focused {
-            [only] => focus_type_for_definition(only)
-                .map(|tag_type| {
-                    type_property_badges(
-                        &self.shared.ctx.db.type_properties(&tag_type),
-                    )
-                })
-                .unwrap_or_default(),
-            _ => Vec::new(),
-        };
-        let state = (focused.to_vec(), stage_pin, prop_badges.clone(), preview);
-        if *self.focused.borrow() == state {
-            return;
+    pub fn set_focus_preview_modes(
+        &self,
+        modes: &BTreeMap<String, FocusPreviewMode>,
+    ) {
+        *self.preview_modes.borrow_mut() = modes.clone();
+    }
+
+    pub fn set_focus_preview_enabled(&self, enabled: &BTreeMap<String, bool>) {
+        *self.preview_enabled.borrow_mut() = enabled.clone();
+    }
+
+    pub fn set_focus_nav(&self, nav: Option<FocusNav>) {
+        self.focus_nav.set(nav);
+    }
+
+    pub fn set_focus_text_font_size(&self, size: u16) {
+        self.text_font_size.set(clamp_text_font_size(size));
+    }
+
+    fn mode_for(&self, kind: PreviewKind) -> FocusPreviewMode {
+        focus_preview_mode_in(&self.preview_modes.borrow(), kind)
+    }
+
+    fn is_enabled_for(&self, kind: PreviewKind) -> bool {
+        focus_preview_enabled_in(&self.preview_enabled.borrow(), kind)
+    }
+
+    fn sync_side_nav(&self, has_focus: bool, nav: Option<FocusNav>) {
+        for btn in [&self.nav_prev, &self.nav_next] {
+            btn.remove_css_class("focus-hud-hidden");
+            btn.set_can_target(true);
         }
-        self.focused.replace(state);
+        let Some(nav) = nav.filter(|_| has_focus) else {
+            self.nav_prev.set_visible(false);
+            self.nav_next.set_visible(false);
+            return;
+        };
+        self.nav_prev.set_visible(true);
+        self.nav_next.set_visible(true);
+        self.nav_prev.set_sensitive(nav.has_prev());
+        self.nav_next.set_sensitive(nav.has_next());
+    }
+
+    fn apply_card_layout(&self, layout: CardLayout) {
+        set_class(
+            &self.card,
+            "focus-card-medium",
+            layout == CardLayout::FixedMedium,
+        );
+        set_class(
+            &self.card,
+            "focus-card-large",
+            matches!(layout, CardLayout::Large | CardLayout::Viewer),
+        );
+        set_class(
+            &self.card,
+            "focus-card-viewer",
+            layout == CardLayout::Viewer,
+        );
+        match layout {
+            CardLayout::Compact => {
+                self.card.set_halign(gtk::Align::Center);
+                self.card.set_valign(gtk::Align::Center);
+                self.card.set_hexpand(false);
+                self.card.set_vexpand(true);
+                self.card.set_size_request(400, -1);
+            }
+            CardLayout::FixedMedium => {
+                self.card.set_halign(gtk::Align::Center);
+                self.card.set_valign(gtk::Align::Center);
+                self.card.set_hexpand(false);
+                self.card.set_vexpand(true);
+                self.card.set_size_request(560, 440);
+            }
+            CardLayout::Large | CardLayout::Viewer => {
+                self.card.set_halign(gtk::Align::Fill);
+                self.card.set_valign(gtk::Align::Fill);
+                self.card.set_hexpand(true);
+                self.card.set_vexpand(true);
+                self.card.set_size_request(-1, -1);
+            }
+        }
+    }
+
+    fn build_actions_row(
+        &self,
+        focused: &[Item],
+        stage_pin: Option<bool>,
+        preview: bool,
+    ) -> gtk::Box {
         let tx = &self.shared.ctx.tx;
-        let has_focus = !focused.is_empty();
-        set_class(&self.stack, "dimmed-bg", has_focus);
-        self.stack.set_can_target(!has_focus);
-        self.dimmer.set_visible(has_focus);
-        clear(&self.card);
-        let Some(first) = focused.first() else {
-            return;
-        };
-        let title = match focused {
-            [one] => display_name(one),
-            many if many.iter().all(|i| i.item_kind == ItemKind::Tag) => {
-                format!("タグスタック ({} 件)", many.len())
-            }
-            many if many.iter().all(|i| i.item_kind == ItemKind::Type) => {
-                format!("Type スタック ({} 件)", many.len())
-            }
-            many => format!("アイテムスタック ({} 件)", many.len()),
-        };
-        let is_stack = focused.len() > 1;
-        let header = gtk::Box::new(gtk::Orientation::Vertical, 6);
-        if is_stack {
-            let icon = super::stack_icon_widget(48);
-            icon.set_halign(gtk::Align::Center);
-            icon.set_widget_name("focus-stack-icon");
-            header.append(&icon);
-        } else {
-            let icon = gtk::Image::from_icon_name(icon_name(first));
-            icon.set_pixel_size(48);
-            header.append(&icon);
-        }
-        let label = gtk::Label::new(Some(&title));
-        label.add_css_class("title-2");
-        header.append(&label);
-        let paths: Vec<_> = focused.iter().filter_map(item_path).collect();
-        dnd::drag_source(&header, move |_| {
-            (!paths.is_empty()).then(|| (title.clone(), dnd::files(&paths)))
-        });
-        self.card.append(&header);
-        if !prop_badges.is_empty() {
-            let props = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-            props.set_widget_name("focus-type-props");
-            props.add_css_class("focus-props");
-            props.set_halign(gtk::Align::Center);
-            for badge_text in &prop_badges {
-                let badge = gtk::Label::new(Some(badge_text));
-                badge.add_css_class("focus-prop-badge");
-                props.append(&badge);
-            }
-            self.card.append(&props);
-        }
-        if focused.len() == 1 {
-            if let Some(hint) = meta_wildcard_hint(first) {
-                let lbl = gtk::Label::new(Some(hint));
-                lbl.set_widget_name("focus-meta-hint");
-                lbl.add_css_class("dim-label");
-                lbl.set_halign(gtk::Align::Center);
-                self.card.append(&lbl);
-            }
-        }
-        if is_stack {
-            let list = gtk::Box::new(gtk::Orientation::Vertical, 8);
-            for item in focused {
-                if let Some(msg) = member_focus_msg(item) {
-                    let member = button(&display_name(item), tx, msg);
-                    member.add_css_class("flat");
-                    member.set_halign(gtk::Align::Start);
-                    list.append(&member);
-                }
-            }
-            let scroller = super::scrolled(&list, false);
-            scroller.set_max_content_height(280);
-            scroller.set_propagate_natural_height(true);
-            self.card.append(&scroller);
-        }
         let actions = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         actions.set_halign(gtk::Align::Center);
         for action in focus_actions_for(focused) {
@@ -812,7 +924,289 @@ impl Items {
             actions.append(&pin);
         }
         actions.append(&button("閉じる (Esc)", tx, Msg::ClickBackground));
-        self.card.append(&actions);
+        actions
+    }
+
+    fn make_viewer_top_bar(
+        &self,
+        focused: &[Item],
+        title: String,
+        toolbar: Option<&gtk::Box>,
+        nav: Option<FocusNav>,
+        kind: PreviewKind,
+        mode: FocusPreviewMode,
+    ) -> gtk::Box {
+        let tx = &self.shared.ctx.tx;
+        let top = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        top.set_widget_name("focus-viewer-bar");
+        top.add_css_class("focus-viewer-bar");
+        let label = gtk::Label::new(Some(&title));
+        label.add_css_class("title-4");
+        label.set_hexpand(true);
+        label.set_halign(gtk::Align::Start);
+        label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+        let paths: Vec<_> = focused.iter().filter_map(item_path).collect();
+        dnd::drag_source(&label, move |_| {
+            (!paths.is_empty()).then(|| (title.clone(), dnd::files(&paths)))
+        });
+        top.append(&label);
+        if let Some(toolbar) = toolbar {
+            top.append(toolbar);
+        }
+        if let Some(nav) = nav {
+            top.append(&build_nav_pos_label(nav));
+        }
+        top.append(&build_mode_switcher(kind, mode, tx));
+        top.append(&build_close_button(tx));
+        top
+    }
+
+    fn fill_image_viewer(
+        &self,
+        focused: &[Item],
+        title: String,
+        nav: Option<FocusNav>,
+        viewer: PreparedImageViewer,
+        stage_pin: Option<bool>,
+        preview: bool,
+    ) {
+        self.apply_card_layout(CardLayout::Viewer);
+        let toolbar = viewer.toolbar().clone();
+        let top = self.make_viewer_top_bar(
+            focused,
+            title,
+            Some(&toolbar),
+            nav,
+            PreviewKind::Image,
+            FocusPreviewMode::Large,
+        );
+        top.add_css_class("focus-hud-bar");
+
+        let actions_bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        actions_bar.set_widget_name("focus-hud-actions");
+        actions_bar.add_css_class("focus-hud-bar");
+        actions_bar
+            .append(&self.build_actions_row(focused, stage_pin, preview));
+
+        let nav_tx = nav.is_some().then(|| self.shared.ctx.tx.clone());
+        let overlay = viewer.build_overlay(
+            &top,
+            &actions_bar,
+            &[&self.nav_prev, &self.nav_next],
+            nav_tx,
+        );
+        self.card.append(&overlay);
+    }
+
+    fn fill_preview_focus(
+        &self,
+        focused: &[Item],
+        title: String,
+        kind: PreviewKind,
+        mode: FocusPreviewMode,
+        nav: Option<FocusNav>,
+        built: super::preview::BuiltPreview,
+        stage_pin: Option<bool>,
+        preview: bool,
+    ) {
+        let layout = if mode == FocusPreviewMode::Large {
+            CardLayout::Large
+        } else {
+            CardLayout::FixedMedium
+        };
+        self.apply_card_layout(layout);
+        let top = self.make_viewer_top_bar(
+            focused,
+            title,
+            built.toolbar.as_ref(),
+            nav,
+            kind,
+            mode,
+        );
+        self.card.append(&top);
+        self.card.append(&built.body);
+        self.card
+            .append(&self.build_actions_row(focused, stage_pin, preview));
+    }
+
+    fn fill_icon_focus(
+        &self,
+        focused: &[Item],
+        first: &Item,
+        title: String,
+        prop_badges: &[String],
+        nav: Option<FocusNav>,
+        stage_pin: Option<bool>,
+        preview: bool,
+    ) {
+        let tx = &self.shared.ctx.tx;
+        self.apply_card_layout(CardLayout::Compact);
+
+        let top = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        top.set_halign(gtk::Align::End);
+        if let Some(nav) = nav {
+            top.append(&build_nav_pos_label(nav));
+        }
+        top.append(&build_close_button(tx));
+        self.card.append(&top);
+
+        let is_stack = focused.len() > 1;
+        let header = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        if is_stack {
+            let icon = super::stack_icon_widget(48);
+            icon.set_halign(gtk::Align::Center);
+            icon.set_widget_name("focus-stack-icon");
+            header.append(&icon);
+        } else {
+            let icon = gtk::Image::from_icon_name(icon_name(first));
+            icon.set_pixel_size(48);
+            icon.set_widget_name("focus-fallback-icon");
+            header.append(&icon);
+        }
+        let label = gtk::Label::new(Some(&title));
+        label.add_css_class("title-2");
+        header.append(&label);
+        let paths: Vec<_> = focused.iter().filter_map(item_path).collect();
+        dnd::drag_source(&header, move |_| {
+            (!paths.is_empty()).then(|| (title.clone(), dnd::files(&paths)))
+        });
+        self.card.append(&header);
+        if !prop_badges.is_empty() {
+            let props = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            props.set_widget_name("focus-type-props");
+            props.add_css_class("focus-props");
+            props.set_halign(gtk::Align::Center);
+            for badge_text in prop_badges {
+                let badge = gtk::Label::new(Some(badge_text));
+                badge.add_css_class("focus-prop-badge");
+                props.append(&badge);
+            }
+            self.card.append(&props);
+        }
+        if focused.len() == 1 {
+            if let Some(hint) = meta_wildcard_hint(first) {
+                let lbl = gtk::Label::new(Some(hint));
+                lbl.set_widget_name("focus-meta-hint");
+                lbl.add_css_class("dim-label");
+                lbl.set_halign(gtk::Align::Center);
+                self.card.append(&lbl);
+            }
+        }
+        if is_stack {
+            let list = gtk::Box::new(gtk::Orientation::Vertical, 8);
+            for item in focused {
+                if let Some(msg) = member_focus_msg(item) {
+                    let member = button(&display_name(item), tx, msg);
+                    member.add_css_class("flat");
+                    member.set_halign(gtk::Align::Start);
+                    list.append(&member);
+                }
+            }
+            let scroller = super::scrolled(&list, false);
+            scroller.set_max_content_height(280);
+            scroller.set_propagate_natural_height(true);
+            self.card.append(&scroller);
+        }
+        self.card
+            .append(&self.build_actions_row(focused, stage_pin, preview));
+    }
+
+    fn show_focus(&self, focused: &[Item], stage_pin: Option<bool>) {
+        let preview = self.preview_active.get();
+        let prop_badges = match focused {
+            [only] => focus_type_for_definition(only)
+                .map(|tag_type| {
+                    type_property_badges(
+                        &self.shared.ctx.db.type_properties(&tag_type),
+                    )
+                })
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let modes_map = self.preview_modes.borrow().clone();
+        let enabled_map = self.preview_enabled.borrow().clone();
+        let nav = self.focus_nav.get();
+        let state = (
+            focused.to_vec(),
+            stage_pin,
+            prop_badges.clone(),
+            preview,
+            modes_map,
+            enabled_map,
+            nav,
+        );
+        if *self.focused.borrow() == state {
+            return;
+        }
+        self.focused.replace(state);
+        let has_focus = !focused.is_empty();
+        set_class(&self.stack, "dimmed-bg", has_focus);
+        self.stack.set_can_target(!has_focus);
+        self.dimmer.set_visible(has_focus);
+        clear(&self.card);
+        let Some(first) = focused.first() else {
+            self.sync_side_nav(false, None);
+            return;
+        };
+        self.sync_side_nav(true, nav);
+        let title = match focused {
+            [one] => display_name(one),
+            many if many.iter().all(|i| i.item_kind == ItemKind::Tag) => {
+                format!("タグスタック ({} 件)", many.len())
+            }
+            many if many.iter().all(|i| i.item_kind == ItemKind::Type) => {
+                format!("Type スタック ({} 件)", many.len())
+            }
+            many => format!("アイテムスタック ({} 件)", many.len()),
+        };
+        let content = if focused.len() == 1 {
+            load_preview(first)
+        } else {
+            PreviewContent::None
+        };
+        let kind = content.kind().filter(|k| self.is_enabled_for(*k));
+        let mode = kind.map(|k| self.mode_for(k)).unwrap_or_default();
+        if let (
+            Some(_),
+            PreviewContent::Image { path },
+            FocusPreviewMode::Large,
+        ) = (kind, &content, mode)
+        {
+            if let Some(viewer) = PreparedImageViewer::prepare(path) {
+                return self.fill_image_viewer(
+                    focused, title, nav, viewer, stage_pin, preview,
+                );
+            }
+        }
+        let image_drag =
+            (focused.len() == 1).then(|| (first.id, title.clone()));
+        let built = kind.and_then(|_| {
+            build_preview_body(
+                &content,
+                mode,
+                image_drag,
+                &self.text_font_size,
+                &self.shared.ctx.tx,
+            )
+        });
+        match (kind, built) {
+            (Some(kind), Some(built)) => {
+                self.fill_preview_focus(
+                    focused, title, kind, mode, nav, built, stage_pin, preview,
+                );
+            }
+            _ => {
+                self.fill_icon_focus(
+                    focused,
+                    first,
+                    title,
+                    &prop_badges,
+                    nav,
+                    stage_pin,
+                    preview,
+                );
+            }
+        }
     }
 
     pub fn show(
@@ -1119,6 +1513,100 @@ mod tests {
             let rw_btns = card_buttons();
             assert!(rw_btns.iter().any(|l| l == "削除"));
             assert!(rw_btns.iter().any(|l| l == "仮置きへ固定"));
+        });
+    }
+
+    #[test]
+    fn show_focus_applies_preview_modes_nav_and_fallback_classes() {
+        crate::on_gtk_thread(|| {
+            use std::collections::BTreeMap;
+            use std::fs;
+
+            use relm4::gtk;
+            use relm4::gtk::prelude::*;
+            use ttfm::types::SType;
+            use ttfm::{Origin, TypedTag};
+
+            use super::Items;
+            use crate::app::Msg;
+            use crate::model::db::Db;
+            use crate::model::preview::{
+                FocusNav, FocusPreviewMode, PreviewKind,
+            };
+            use crate::test_support::TempHome;
+            use crate::ui::overlay::Panel;
+            use crate::ui::Ctx;
+
+            let db = Db::shared_samples();
+            let (tx, _rx) = relm4::channel::<Msg>();
+            let overlay = gtk::Overlay::new();
+            let ctx = Ctx {
+                tx,
+                db,
+                panel: Panel::new(&overlay),
+            };
+            let items = Items::new(&ctx);
+            let dir = TempHome::new("items-focus-preview");
+            fs::write(dir.join("note.txt"), "alpha\nbeta").unwrap();
+
+            let mut item = sample_item(50);
+            item.tags.push(
+                TypedTag::new(
+                    SType::Parentdir,
+                    dir.to_string_lossy().to_string(),
+                ),
+                Origin::Builtin,
+            );
+            item.tags
+                .push(TypedTag::new(SType::Name, "note.txt"), Origin::Builtin);
+
+            items.set_focus_nav(Some(FocusNav {
+                index: 0,
+                total: 2,
+                has_more: true,
+            }));
+            items.show(false, false, std::slice::from_ref(&item), None, None);
+            assert!(items.card.has_css_class("focus-card-medium"));
+            assert_eq!(items.card.size_request(), (560, 440));
+            assert!(!items.card.has_css_class("focus-card-large"));
+            assert!(items.nav_prev.is_visible());
+            assert!(items.nav_next.is_visible());
+            assert_eq!(items.nav_prev.valign(), gtk::Align::Fill);
+            assert_eq!(items.nav_next.valign(), gtk::Align::Fill);
+            assert_eq!(items.nav_prev.margin_top(), 64);
+            assert_eq!(items.nav_prev.margin_bottom(), 64);
+            assert_eq!(items.nav_prev.margin_start(), 0);
+            assert_eq!(items.nav_next.margin_end(), 0);
+            let has_scroll = |w: &gtk::Widget| {
+                let c = w.observe_controllers();
+                (0..c.n_items())
+                    .filter_map(|i| c.item(i))
+                    .any(|x| x.is::<gtk::EventControllerScroll>())
+            };
+            assert!(has_scroll(items.dimmer.upcast_ref()));
+            assert!(has_scroll(items.card.upcast_ref()));
+            assert!(!items.nav_prev.is_sensitive());
+            assert!(items.nav_next.is_sensitive());
+
+            let mut modes = BTreeMap::new();
+            modes.insert(
+                PreviewKind::Text.key().to_string(),
+                FocusPreviewMode::Large,
+            );
+            items.set_focus_preview_modes(&modes);
+            items.show(false, false, std::slice::from_ref(&item), None, None);
+            assert!(items.card.has_css_class("focus-card-large"));
+
+            let mut disabled = BTreeMap::new();
+            disabled.insert(PreviewKind::Text.key().to_string(), false);
+            items.set_focus_preview_enabled(&disabled);
+            items.show(false, false, &[item], None, None);
+            assert!(!items.card.has_css_class("focus-card-medium"));
+            assert!(!items.card.has_css_class("focus-card-large"));
+
+            items.show(false, false, &[], None, None);
+            assert!(!items.nav_prev.is_visible());
+            assert!(!items.nav_next.is_visible());
         });
     }
 }

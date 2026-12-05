@@ -9,9 +9,11 @@ pub mod identicon;
 pub mod items;
 pub mod left_pane;
 pub mod overlay;
+pub mod preview;
 pub mod side;
 pub mod style;
 pub mod window;
+pub mod wrap_box;
 
 use std::rc::Rc;
 

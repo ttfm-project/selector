@@ -4,6 +4,7 @@ pub mod favorites;
 pub mod history;
 pub mod identicon;
 pub mod pane_layout;
+pub mod preview;
 pub mod query;
 pub mod stage;
 pub mod tags;

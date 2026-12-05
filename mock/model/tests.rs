@@ -3125,11 +3125,15 @@ mod pane_layout_tests {
 }
 
 mod ui_prefs_tests {
+    use std::collections::BTreeMap;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
 
     use crate::model::pane_layout::PaneSplit;
-    use crate::model::ui_prefs::{UiPrefsStore, UI_PREFS_FILE};
+    use crate::model::preview::{FocusPreviewMode, PreviewKind};
+    use crate::model::ui_prefs::{
+        focus_preview_enabled_in, UiPrefsStore, UI_PREFS_FILE,
+    };
     use crate::test_support::TempHome;
 
     #[test]
@@ -3182,6 +3186,81 @@ mod ui_prefs_tests {
         assert!(pin_err.is_err());
         assert!(!ro_store.data.split.is_custom());
         assert_eq!(ro_store.data.active_pin_set, 0);
+    }
+
+    #[test]
+    fn focus_preview_modes_default_medium_and_persist_per_kind() {
+        let dir = TempHome::new("ui-prefs-preview-modes");
+        let mut store = UiPrefsStore::load(dir.to_path_buf()).unwrap();
+        assert_eq!(
+            store.data.focus_preview_mode(PreviewKind::Image),
+            FocusPreviewMode::Medium
+        );
+        assert_eq!(
+            store.data.focus_preview_mode(PreviewKind::Text),
+            FocusPreviewMode::Medium
+        );
+        assert_eq!(
+            store.data.focus_preview_mode(PreviewKind::Directory),
+            FocusPreviewMode::Medium
+        );
+
+        store
+            .set_focus_preview_mode(PreviewKind::Image, FocusPreviewMode::Large)
+            .unwrap();
+        store
+            .set_focus_preview_mode(PreviewKind::Text, FocusPreviewMode::Medium)
+            .unwrap();
+        let mut enabled = BTreeMap::new();
+        enabled.insert(PreviewKind::Text.key().to_string(), false);
+        store.set_focus_preview_enabled(enabled).unwrap();
+        let reloaded = UiPrefsStore::load(dir.to_path_buf()).unwrap();
+        assert_eq!(
+            reloaded.data.focus_preview_mode(PreviewKind::Image),
+            FocusPreviewMode::Large
+        );
+        assert_eq!(
+            reloaded.data.focus_preview_mode(PreviewKind::Text),
+            FocusPreviewMode::Medium
+        );
+        assert_eq!(
+            reloaded.data.focus_preview_mode(PreviewKind::Directory),
+            FocusPreviewMode::Medium
+        );
+        assert!(focus_preview_enabled_in(
+            &reloaded.data.focus_preview_enabled,
+            PreviewKind::Image
+        ));
+        assert!(!focus_preview_enabled_in(
+            &reloaded.data.focus_preview_enabled,
+            PreviewKind::Text
+        ));
+
+        fs::write(
+            dir.join(UI_PREFS_FILE),
+            "[focus_preview_modes]\nimage = \"icon\"\n",
+        )
+        .unwrap();
+        let legacy = UiPrefsStore::load(dir.to_path_buf()).unwrap();
+        assert_eq!(
+            legacy.data.focus_preview_mode(PreviewKind::Image),
+            FocusPreviewMode::Medium
+        );
+        assert_eq!(legacy.data.focus_text_font_size, 13);
+
+        let mut font_store = UiPrefsStore::load(dir.to_path_buf()).unwrap();
+        font_store.set_focus_text_font_size(2).unwrap();
+        assert_eq!(font_store.data.focus_text_font_size, 9);
+        font_store.set_focus_text_font_size(99).unwrap();
+        assert_eq!(font_store.data.focus_text_font_size, 28);
+        font_store.set_focus_text_font_size(18).unwrap();
+        let reloaded_font = UiPrefsStore::load(dir.to_path_buf()).unwrap();
+        assert_eq!(reloaded_font.data.focus_text_font_size, 18);
+
+        fs::write(dir.join(UI_PREFS_FILE), "focus_text_font_size = 999\n")
+            .unwrap();
+        let clamped_font = UiPrefsStore::load(dir.to_path_buf()).unwrap();
+        assert_eq!(clamped_font.data.focus_text_font_size, 28);
     }
 }
 

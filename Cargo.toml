@@ -22,6 +22,9 @@ gtk4 = { version = "0.9", features = ["v4_12"] }
 relm4 = "0.9"
 serde = { version = "1.0", features = ["derive"] }
 toml = "0.8"
+two-face = { version = "0.5", default-features = false, features = [
+    "syntect-fancy",
+] }
 unicode-segmentation = "1.13"
 
 [patch."https://github.com/coponhub/TTFM"]
@@ -30,4 +33,13 @@ ttfm = { path = "../ttfm" }
 # DuckDB (C++ bundled build) は -O0 だとクエリ実行が約10倍遅く、
 # mock の検索応答を支配するため、ここだけ最適化してビルドする
 [profile.dev.package.libduckdb-sys]
+opt-level = 3
+
+[profile.dev.package.syntect]
+opt-level = 3
+
+[profile.dev.package.two-face]
+opt-level = 3
+
+[profile.dev.package.fancy-regex]
 opt-level = 3

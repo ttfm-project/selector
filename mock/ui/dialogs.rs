@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{anyhow, Result};
@@ -12,7 +13,9 @@ use ttfm::types::{ItemId, Label};
 use ttfm::TagType;
 
 use super::overlay::Modal;
+use crate::model::preview::PreviewKind;
 use crate::model::query::validate;
+use crate::model::ui_prefs::focus_preview_enabled_in;
 
 pub struct Prompt<'a>(pub &'a Modal);
 
@@ -100,6 +103,7 @@ pub struct Settings {
     pub initial_query: String,
     pub show_left_pane_headers: bool,
     pub keep_zero_rank_stage: bool,
+    pub focus_preview_enabled: BTreeMap<String, bool>,
 }
 
 impl Default for Settings {
@@ -111,6 +115,7 @@ impl Default for Settings {
             initial_query: "*:*".to_string(),
             show_left_pane_headers: true,
             keep_zero_rank_stage: false,
+            focus_preview_enabled: BTreeMap::new(),
         }
     }
 }
@@ -199,6 +204,18 @@ pub fn edit_settings(
     keep_zero.set_widget_name("settings-keep-zero-rank-stage");
     keep_zero.set_active(settings.keep_zero_rank_stage);
     form.append(&keep_zero);
+    section(&form, "フォーカスカード プレビュー");
+    let mut preview_checks = Vec::new();
+    for kind in PreviewKind::ALL {
+        let check = gtk::CheckButton::with_label(kind.setting_label());
+        check.set_widget_name(&format!("settings-preview-{}", kind.key()));
+        check.set_active(focus_preview_enabled_in(
+            &settings.focus_preview_enabled,
+            kind,
+        ));
+        form.append(&check);
+        preview_checks.push((kind, check));
+    }
     section(&form, "起動時の初期クエリ");
     let query = gtk::Entry::new();
     query.set_text(&settings.initial_query);
@@ -222,6 +239,11 @@ pub fn edit_settings(
     settings.initial_query = query.text().to_string();
     settings.show_left_pane_headers = headers.is_active();
     settings.keep_zero_rank_stage = keep_zero.is_active();
+    for (kind, check) in preview_checks {
+        settings
+            .focus_preview_enabled
+            .insert(kind.key().to_string(), check.is_active());
+    }
     for (plugin, check) in settings.plugins.iter_mut().zip(plugins) {
         plugin.1 = check.is_active();
     }

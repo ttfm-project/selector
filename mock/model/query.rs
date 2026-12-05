@@ -250,6 +250,10 @@ impl QueryBar {
         join_all_and(self.base(), operands)
     }
 
+    pub fn appended_or(&self, operands: &[String]) -> String {
+        join_all_or(self.base(), operands)
+    }
+
     pub fn is_blank(&self) -> bool {
         self.base().trim() == STAR_QUERY
     }
@@ -476,6 +480,18 @@ pub fn join_all_and(query: &str, operands: &[String]) -> String {
     })
 }
 
+pub fn join_all_or(query: &str, operands: &[String]) -> String {
+    let base = normalized(query);
+    if operands.is_empty() {
+        return base.to_string();
+    }
+    let right = operands.join(" | ");
+    if base.is_empty() || base == STAR_QUERY {
+        return right;
+    }
+    format!("{base} | {right}")
+}
+
 fn partner_of(tokens: &[String], index: usize) -> Option<usize> {
     let mut depth = 0i32;
     if tokens[index] == "(" {
@@ -637,6 +653,7 @@ pub enum ChipQueryRole {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct QueryChipStates {
+    pub active: bool,
     pub or_tags: Vec<TypedTag>,
     pub and_tags: Vec<TypedTag>,
     pub not_tags: Vec<TypedTag>,
@@ -646,6 +663,12 @@ pub struct QueryChipStates {
 }
 
 impl QueryChipStates {
+    pub fn has_non_or(&self) -> bool {
+        !self.and_tags.is_empty()
+            || !self.not_tags.is_empty()
+            || !self.and_types.is_empty()
+            || !self.not_types.is_empty()
+    }
     pub fn tag_role(&self, tag: &TypedTag) -> Option<ChipQueryRole> {
         if self.or_tags.contains(tag) {
             Some(ChipQueryRole::Or)
@@ -703,9 +726,133 @@ pub fn analyze_query_chips(text: &str) -> QueryChipStates {
     let Ok(node) = parse_nowarn(trimmed) else {
         return QueryChipStates::default();
     };
-    let mut states = QueryChipStates::default();
+    let mut states = QueryChipStates {
+        active: true,
+        ..Default::default()
+    };
     collect_query_chips(&node, ChipQueryRole::Or, &mut states);
     states
+}
+
+enum ParsedChip {
+    Tag(TypedTag),
+    Type(TagType),
+}
+
+fn parsed_chip_from_node(node: &QueryNode) -> Option<ParsedChip> {
+    match node {
+        QueryNode::TypedTag(tag) => {
+            if tag.tag_type().as_str() == "*" {
+                return None;
+            }
+            if tag.label.as_str() == "*" {
+                Some(ParsedChip::Type(tag.tag_type()))
+            } else {
+                Some(ParsedChip::Tag(tag.clone()))
+            }
+        }
+        QueryNode::ColumnMatch { tag, label } => {
+            if label.as_str() == "*" {
+                Some(ParsedChip::Type(TagType::from(*tag)))
+            } else {
+                Some(ParsedChip::Tag(TypedTag::retag(*tag, label)))
+            }
+        }
+        QueryNode::Nest(nest) if nest.left.is_none() => {
+            let Operand::TypeRef(tag_type) = &nest.right else {
+                return None;
+            };
+            (tag_type.as_str() != "*")
+                .then(|| ParsedChip::Type(tag_type.clone()))
+        }
+        _ => None,
+    }
+}
+
+fn collect_or_token_indices(
+    tokens: &[String],
+    mut start: usize,
+    mut end: usize,
+    out: &mut Vec<usize>,
+) {
+    while start + 1 < end && tokens[start] == "(" {
+        if partner_of(tokens, start) != Some(end - 1) {
+            break;
+        }
+        start += 1;
+        end -= 1;
+    }
+    if start >= end {
+        return;
+    }
+    let mut depth = 0i32;
+    let mut seps = Vec::new();
+    let mut has_and = false;
+    for (idx, token) in tokens.iter().enumerate().take(end).skip(start) {
+        depth += paren_delta(token);
+        if depth != 0 {
+            continue;
+        }
+        match token.as_str() {
+            "|" | "-" | "-:" => seps.push((idx, token.as_str())),
+            "&" | "&:" => has_and = true,
+            _ => {}
+        }
+    }
+    if !seps.is_empty() {
+        collect_or_token_indices(tokens, start, seps[0].0, out);
+        for pair_idx in 0..seps.len() {
+            let (op_idx, op) = seps[pair_idx];
+            let seg_end = seps.get(pair_idx + 1).map_or(end, |(next, _)| *next);
+            if op == "|" {
+                collect_or_token_indices(tokens, op_idx + 1, seg_end, out);
+            }
+        }
+        return;
+    }
+    if has_and {
+        return;
+    }
+    if start + 1 == end {
+        out.push(start);
+    }
+}
+
+fn remove_or_matching(query: &str, matches: impl Fn(&str) -> bool) -> String {
+    let mut tokens = blocks(query);
+    loop {
+        let mut indices = Vec::new();
+        collect_or_token_indices(&tokens, 0, tokens.len(), &mut indices);
+        let Some(hit) =
+            indices.into_iter().rev().find(|&idx| matches(&tokens[idx]))
+        else {
+            break;
+        };
+        let before = tokens.clone();
+        delete_block(&mut tokens, hit);
+        if tokens == before {
+            break;
+        }
+    }
+    join_blocks(&tokens)
+}
+
+pub fn remove_or_tag(query: &str, target: &TypedTag) -> String {
+    remove_or_matching(query, |token| {
+        let Ok(node) = parse_nowarn(token) else {
+            return false;
+        };
+        matches!(parsed_chip_from_node(&node), Some(ParsedChip::Tag(tag)) if &tag == target)
+    })
+}
+
+pub fn remove_or_type(query: &str, target: &TagType) -> String {
+    remove_or_matching(query, |token| {
+        let Ok(node) = parse_nowarn(token) else {
+            return false;
+        };
+        matches!(parsed_chip_from_node(&node), Some(ParsedChip::Type(ty)) if &ty == target)
+    })
 }
 
 fn collect_query_chips(
@@ -732,34 +879,14 @@ fn collect_query_chips(
             collect_query_chips(left, role, out);
             collect_query_chips(right, ChipQueryRole::Not, out);
         }
-        QueryNode::TypedTag(tag) => {
-            if tag.tag_type().as_str() == "*" {
-                return;
-            }
-            if tag.label.as_str() == "*" {
-                out.push_type(tag.tag_type(), role);
-            } else {
-                out.push_tag(tag.clone(), role);
-            }
-        }
-        QueryNode::ColumnMatch { tag, label } => {
-            if label.as_str() == "*" {
-                out.push_type(TagType::from(*tag), role);
-            } else {
-                out.push_tag(TypedTag::retag(*tag, label), role);
-            }
-        }
-        QueryNode::Nest(nest) if nest.left.is_none() => {
-            if let Operand::TypeRef(tag_type) = &nest.right {
-                if tag_type.as_str() != "*" {
-                    out.push_type(tag_type.clone(), role);
-                }
-            }
-        }
         QueryNode::Comparison(comparison) => {
             collect_ne_comparison(comparison, out);
         }
-        _ => {}
+        other => match parsed_chip_from_node(other) {
+            Some(ParsedChip::Tag(tag)) => out.push_tag(tag, role),
+            Some(ParsedChip::Type(ty)) => out.push_type(ty, role),
+            None => {}
+        },
     }
 }
 
@@ -790,7 +917,10 @@ fn collect_ne_comparison(
 
 #[cfg(test)]
 mod tests {
-    use super::{analyze_query_chips, ChipQueryRole, STAR_QUERY};
+    use super::{
+        analyze_query_chips, join_all_or, remove_or_tag, remove_or_type,
+        ChipQueryRole, STAR_QUERY,
+    };
     use crate::model::tags::parse_tag;
     use ttfm::TagType;
 
@@ -856,5 +986,76 @@ mod tests {
             "(project:selector | status:todo) - project:selector",
         );
         assert_eq!(priority.tag_role(&a), Some(ChipQueryRole::Or));
+    }
+
+    #[test]
+    fn query_chip_states_tracks_active_and_non_or() {
+        assert!(!analyze_query_chips(STAR_QUERY).active);
+        assert!(!analyze_query_chips("").active);
+        assert!(!analyze_query_chips("project: |").active);
+
+        let only_or = analyze_query_chips("project:selector | status:todo");
+        assert!(only_or.active);
+        assert!(!only_or.has_non_or());
+
+        let with_and = analyze_query_chips("project:selector & status:todo");
+        assert!(with_and.active);
+        assert!(with_and.has_non_or());
+
+        let with_not = analyze_query_chips("project:selector - status:todo");
+        assert!(with_not.active);
+        assert!(with_not.has_non_or());
+    }
+
+    #[test]
+    fn join_all_or_appends_pipe_branches() {
+        let one = vec!["a:1".to_string()];
+        let two = vec!["b:2".to_string(), "c:3".to_string()];
+        assert_eq!(join_all_or(STAR_QUERY, &one), "a:1");
+        assert_eq!(join_all_or("", &one), "a:1");
+        assert_eq!(join_all_or("a:1", &[]), "a:1");
+        assert_eq!(join_all_or("a:1", &two), "a:1 | b:2 | c:3");
+        assert_eq!(
+            join_all_or("a:1 & b:2", &[String::from("c:3")]),
+            "a:1 & b:2 | c:3"
+        );
+    }
+
+    #[test]
+    fn remove_or_tag_removes_only_top_level_or_branches() {
+        let a = parse_tag("a:1").unwrap();
+        let c = parse_tag("c:3").unwrap();
+
+        assert_eq!(remove_or_tag("a:1", &a), STAR_QUERY);
+        assert_eq!(remove_or_tag("a:1 | b:2", &a), "b:2");
+        assert_eq!(remove_or_tag("a:1 & b:2 | c:3", &c), "a:1 & b:2");
+        assert_eq!(
+            remove_or_tag("a:1 & b:2 | c:3 | d:4", &c),
+            "a:1 & b:2 | d:4"
+        );
+        assert_eq!(remove_or_tag("a:1 & b:2", &a), "a:1 & b:2");
+        assert_eq!(remove_or_tag("(a:1 | b:2) & c:3", &a), "(a:1 | b:2) & c:3");
+        assert_eq!(remove_or_tag("(a:1 | b:2) - c:3", &a), "b:2 - c:3");
+        assert_eq!(remove_or_tag("a:1 - b:2", &a), "*:* - b:2");
+        assert_eq!(remove_or_tag("(a:1 | b:2) - a:1", &a), "b:2 - a:1");
+        assert_eq!(remove_or_tag("a:1 - b:2 | c:3", &c), "a:1 - b:2");
+        assert_eq!(remove_or_tag("a:1 | b:2 | a:1", &a), "b:2");
+    }
+
+    #[test]
+    fn remove_or_type_removes_only_top_level_or_types() {
+        let proj = TagType::from("project");
+        let prio = TagType::from("priority");
+
+        assert_eq!(remove_or_type("project:", &proj), STAR_QUERY);
+        assert_eq!(remove_or_type("project: | status:", &proj), "status:");
+        assert_eq!(
+            remove_or_type("project: & status:todo | priority:", &prio),
+            "project: & status:todo"
+        );
+        assert_eq!(
+            remove_or_type("project:* - status:*", &proj),
+            "*:* - status:*"
+        );
     }
 }

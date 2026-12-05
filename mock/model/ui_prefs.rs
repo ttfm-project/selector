@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -5,6 +6,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::pane_layout::PaneSplit;
+use super::preview::{
+    clamp_text_font_size, FocusPreviewMode, PreviewKind, TEXT_FONT_SIZE_DEFAULT,
+};
 
 pub const UI_PREFS_FILE: &str = "ui.toml";
 const SAVING_FILE: &str = "ui.toml.saving";
@@ -13,7 +17,11 @@ fn default_show_headers() -> bool {
     true
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+fn default_focus_text_font_size() -> u16 {
+    TEXT_FONT_SIZE_DEFAULT
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UiPrefsData {
     #[serde(default = "default_show_headers")]
     pub show_headers: bool,
@@ -23,6 +31,12 @@ pub struct UiPrefsData {
     pub keep_zero_rank_stage: bool,
     #[serde(flatten, default)]
     pub split: PaneSplit,
+    #[serde(default)]
+    pub focus_preview_modes: BTreeMap<String, FocusPreviewMode>,
+    #[serde(default)]
+    pub focus_preview_enabled: BTreeMap<String, bool>,
+    #[serde(default = "default_focus_text_font_size")]
+    pub focus_text_font_size: u16,
 }
 
 impl Default for UiPrefsData {
@@ -32,7 +46,31 @@ impl Default for UiPrefsData {
             active_pin_set: 0,
             keep_zero_rank_stage: false,
             split: PaneSplit::default(),
+            focus_preview_modes: BTreeMap::new(),
+            focus_preview_enabled: BTreeMap::new(),
+            focus_text_font_size: TEXT_FONT_SIZE_DEFAULT,
         }
+    }
+}
+
+pub fn focus_preview_mode_in(
+    modes: &BTreeMap<String, FocusPreviewMode>,
+    kind: PreviewKind,
+) -> FocusPreviewMode {
+    modes.get(kind.key()).copied().unwrap_or_default()
+}
+
+pub fn focus_preview_enabled_in(
+    enabled: &BTreeMap<String, bool>,
+    kind: PreviewKind,
+) -> bool {
+    enabled.get(kind.key()).copied().unwrap_or(true)
+}
+
+impl UiPrefsData {
+    #[cfg(test)]
+    pub fn focus_preview_mode(&self, kind: PreviewKind) -> FocusPreviewMode {
+        focus_preview_mode_in(&self.focus_preview_modes, kind)
     }
 }
 
@@ -65,7 +103,9 @@ fn read_data(path: &Path) -> Result<UiPrefsData, String> {
         }
         read => read.map_err(unreadable)?,
     };
-    toml::from_str(&text).map_err(malformed)
+    let mut data: UiPrefsData = toml::from_str(&text).map_err(malformed)?;
+    data.focus_text_font_size = clamp_text_font_size(data.focus_text_font_size);
+    Ok(data)
 }
 
 impl UiPrefsStore {
@@ -102,7 +142,7 @@ impl UiPrefsStore {
     }
 
     fn try_save(&mut self, next: UiPrefsData) -> Result<(), String> {
-        let prev = self.data;
+        let prev = self.data.clone();
         self.data = next;
         if let Err(error) = self.save() {
             self.data = prev;
@@ -112,13 +152,13 @@ impl UiPrefsStore {
     }
 
     pub fn set_show_headers(&mut self, show: bool) -> Result<(), String> {
-        let mut next = self.data;
+        let mut next = self.data.clone();
         next.show_headers = show;
         self.try_save(next)
     }
 
     pub fn set_active_pin_set(&mut self, index: usize) -> Result<(), String> {
-        let mut next = self.data;
+        let mut next = self.data.clone();
         next.active_pin_set = index;
         self.try_save(next)
     }
@@ -127,14 +167,43 @@ impl UiPrefsStore {
         &mut self,
         keep: bool,
     ) -> Result<(), String> {
-        let mut next = self.data;
+        let mut next = self.data.clone();
         next.keep_zero_rank_stage = keep;
         self.try_save(next)
     }
 
     pub fn set_split(&mut self, split: PaneSplit) -> Result<(), String> {
-        let mut next = self.data;
+        let mut next = self.data.clone();
         next.split = split;
+        self.try_save(next)
+    }
+
+    pub fn set_focus_preview_mode(
+        &mut self,
+        kind: PreviewKind,
+        mode: FocusPreviewMode,
+    ) -> Result<(), String> {
+        let mut next = self.data.clone();
+        next.focus_preview_modes
+            .insert(kind.key().to_string(), mode);
+        self.try_save(next)
+    }
+
+    pub fn set_focus_preview_enabled(
+        &mut self,
+        enabled: BTreeMap<String, bool>,
+    ) -> Result<(), String> {
+        let mut next = self.data.clone();
+        next.focus_preview_enabled = enabled;
+        self.try_save(next)
+    }
+
+    pub fn set_focus_text_font_size(
+        &mut self,
+        size: u16,
+    ) -> Result<(), String> {
+        let mut next = self.data.clone();
+        next.focus_text_font_size = clamp_text_font_size(size);
         self.try_save(next)
     }
 

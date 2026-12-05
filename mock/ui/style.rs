@@ -191,10 +191,57 @@ paned.horizontal > separator:dir(ltr) {
     border: 1.5px solid alpha(@warning_color, 0.85);
     background-color: alpha(@warning_color, 0.16);
 }
+.side-click-mode {
+    min-height: 24px;
+    min-width: 28px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: bold;
+    border: 1px solid alpha(currentColor, 0.28);
+    background-color: alpha(currentColor, 0.05);
+}
+.side-click-mode.click-mode-or {
+    border: 1.5px solid @theme_selected_bg_color;
+    background-color: alpha(@theme_selected_bg_color, 0.22);
+}
+.side-click-mode.click-mode-and {
+    border: 1.5px solid rgba(104, 158, 132, 0.90);
+    background-color: rgba(104, 158, 132, 0.24);
+}
+.side-clear-button {
+    min-height: 24px;
+    min-width: 24px;
+    padding: 2px 6px;
+    border-radius: 999px;
+    font-size: 12px;
+    border: 1px solid alpha(currentColor, 0.22);
+    background-color: alpha(currentColor, 0.04);
+}
 .selected-tags-frame {
     border: 2px dashed rgba(53, 132, 228, 0.85);
     border-radius: 8px;
     padding: 6px;
+}
+.selected-tags-frame.selected-tags-frame-with-toggle {
+    padding-bottom: 16px;
+    margin-bottom: 12px;
+}
+.selected-tags-toggle {
+    min-height: 22px;
+    padding: 1px 10px;
+    border-radius: 999px;
+    font-size: 11px;
+    background-color: @theme_bg_color;
+    background-image: none;
+    border: 1px solid rgba(53, 132, 228, 0.75);
+    color: rgba(53, 132, 228, 0.95);
+}
+.selected-tags-toggle:hover {
+    background-image: linear-gradient(
+        rgba(53, 132, 228, 0.12),
+        rgba(53, 132, 228, 0.12)
+    );
 }
 .cut-types-frame {
     border: 2px dashed alpha(@warning_color, 0.70);
@@ -606,6 +653,101 @@ button.left-pane-marker {
     padding: 2px 3px;
     font-size: 13px;
 }
+box.focus-card.focus-card-medium {
+    padding: 18px;
+}
+box.focus-card.focus-card-large {
+    margin: 10px 64px;
+    padding: 10px 14px;
+    border-radius: 10px;
+}
+box.focus-card.focus-card-viewer {
+    margin: 0;
+    padding: 0;
+    border-width: 0;
+    border-radius: 0;
+    background-color: #161618;
+    box-shadow: none;
+}
+.focus-viewer-bar {
+    min-height: 28px;
+}
+.focus-viewer-bar button,
+.focus-viewer-bar togglebutton {
+    min-height: 0;
+    min-width: 0;
+    padding: 3px 8px;
+    font-size: 12px;
+}
+.focus-preview-modes button,
+button.focus-close-btn {
+    min-height: 0;
+    min-width: 26px;
+    padding: 3px 6px;
+    font-size: 12px;
+}
+button.focus-nav-side {
+    min-width: 60px;
+    min-height: 64px;
+    padding: 4px;
+    border-radius: 10px;
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+    font-size: 18px;
+    color: alpha(#f6f5f4, 0.58);
+    text-shadow: 0 1px 3px rgba(0, 0, 0, 0.55);
+    transition: opacity 220ms ease, color 140ms ease, text-shadow 140ms ease;
+}
+button.focus-nav-side:hover {
+    background-color: transparent;
+    background-image: none;
+    box-shadow: none;
+    color: #ffffff;
+    font-size: 22px;
+    text-shadow:
+        0 0 10px alpha(white, 0.72),
+        0 1px 4px rgba(0, 0, 0, 0.85);
+}
+button.focus-nav-side:active {
+    background-color: transparent;
+    background-image: none;
+    box-shadow: none;
+    color: #ffffff;
+}
+button.focus-nav-side:disabled {
+    opacity: 0.25;
+}
+.focus-hud-bar {
+    background-color: rgba(24, 24, 28, 0.78);
+    border: 1px solid alpha(white, 0.16);
+    border-radius: 10px;
+    padding: 6px 10px;
+    margin: 10px;
+    transition: opacity 220ms ease;
+}
+.focus-hud-hidden {
+    opacity: 0;
+}
+.focus-preview-frame {
+    background-color: rgba(0, 0, 0, 0.24);
+    border: 1px solid alpha(white, 0.14);
+    border-radius: 8px;
+}
+textview.focus-preview-text,
+textview.focus-preview-text text {
+    background-color: transparent;
+    color: #f6f5f4;
+    font-size: 13px;
+}
+.focus-text-gutter {
+    background-color: rgba(0, 0, 0, 0.20);
+    border-right: 1px solid alpha(white, 0.12);
+}
+.focus-preview-dir {
+    padding: 8px 10px;
+}
 ";
 
 use relm4::gtk;
@@ -816,6 +958,25 @@ mod tests {
             !selected_frame.contains("background-color:"),
             "{selected_frame}"
         );
+        let with_toggle = rule_body(
+            MOCK_CSS,
+            ".selected-tags-frame.selected-tags-frame-with-toggle",
+        );
+        assert!(
+            with_toggle.contains("padding-bottom: 16px"),
+            "{with_toggle}"
+        );
+        assert!(with_toggle.contains("margin-bottom: 12px"), "{with_toggle}");
+        let toggle_rule = rule_body(MOCK_CSS, ".selected-tags-toggle");
+        assert!(
+            toggle_rule.contains("background-color: @theme_bg_color"),
+            "{toggle_rule}"
+        );
+        assert!(
+            toggle_rule.contains("border-radius: 999px"),
+            "{toggle_rule}"
+        );
+        assert!(MOCK_CSS.contains(".selected-tags-toggle:hover"));
         let paned_sep =
             rule_body(MOCK_CSS, "paned.horizontal > separator:dir(ltr)");
         assert!(paned_sep.contains("margin: 0 -4px"), "{paned_sep}");
@@ -856,6 +1017,12 @@ mod tests {
             type_scissors.contains("alpha(@warning_color, 0.16)"),
             "{type_scissors}"
         );
+        assert!(MOCK_CSS.contains(".side-click-mode"));
+        let click_or = rule_body(MOCK_CSS, ".side-click-mode.click-mode-or");
+        assert!(click_or.contains("@theme_selected_bg_color"), "{click_or}");
+        let click_and = rule_body(MOCK_CSS, ".side-click-mode.click-mode-and");
+        assert!(click_and.contains("104, 158, 132"), "{click_and}");
+        assert!(MOCK_CSS.contains(".side-clear-button"));
         let trash_ready =
             rule_body(MOCK_CSS, ".side-trash-button.trash-drop-ready");
         assert!(trash_ready.contains("color: #f66151"), "{trash_ready}");
@@ -895,6 +1062,37 @@ mod tests {
             preview_bar.contains("rgba(224, 27, 36, 0.12)"),
             "{preview_bar}"
         );
+        assert!(MOCK_CSS.contains("box.focus-card.focus-card-medium"));
+        let large_card = rule_body(MOCK_CSS, "box.focus-card.focus-card-large");
+        assert!(large_card.contains("margin: 10px 64px"), "{large_card}");
+        assert!(MOCK_CSS.contains("box.focus-card.focus-card-viewer"));
+        assert!(MOCK_CSS.contains(".focus-viewer-bar"));
+        assert!(MOCK_CSS.contains("button.focus-close-btn"));
+        let nav_side = rule_body(MOCK_CSS, "button.focus-nav-side");
+        assert!(
+            nav_side.contains("background-color: transparent"),
+            "{nav_side}"
+        );
+        assert!(nav_side.contains("min-width: 60px"), "{nav_side}");
+        assert!(nav_side.contains("min-height: 64px"), "{nav_side}");
+        let nav_hover = rule_body(MOCK_CSS, "button.focus-nav-side:hover");
+        assert!(
+            nav_hover.contains("background-color: transparent"),
+            "{nav_hover}"
+        );
+        assert!(nav_hover.contains("color: #ffffff"), "{nav_hover}");
+        assert!(nav_hover.contains("text-shadow:"), "{nav_hover}");
+        let nav_active = rule_body(MOCK_CSS, "button.focus-nav-side:active");
+        assert!(
+            nav_active.contains("background-color: transparent"),
+            "{nav_active}"
+        );
+        assert!(MOCK_CSS.contains(".focus-hud-bar"));
+        assert!(MOCK_CSS.contains(".focus-hud-hidden"));
+        assert!(MOCK_CSS.contains(".focus-preview-frame"));
+        assert!(MOCK_CSS.contains("textview.focus-preview-text"));
+        assert!(MOCK_CSS.contains(".focus-text-gutter"));
+        assert!(MOCK_CSS.contains(".focus-preview-dir"));
         crate::on_gtk_thread(assert_css_parses);
     }
 }

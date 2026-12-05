@@ -1,9 +1,10 @@
 use std::cell::Cell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use relm4::gtk;
 use relm4::gtk::gdk;
+use relm4::gtk::gio;
 use relm4::gtk::glib;
 use relm4::gtk::prelude::*;
 use relm4::{ComponentParts, ComponentSender, RelmApp, SimpleComponent};
@@ -15,9 +16,13 @@ use crate::model::db::{Db, DeleteResult, DeleteSummary, PAGE_SIZE};
 use crate::model::favorites::FavoritesStore;
 use crate::model::history::HistoryStore;
 use crate::model::pane_layout::{PaneArea, PaneSplit};
+use crate::model::preview::{
+    focus_nav_for, load_preview, step_focus_id, FocusPreviewMode,
+    PreviewContent, PreviewKind,
+};
 use crate::model::query::{
     analyze_query_chips, blocks, delete_block, is_operator, normalized,
-    validate, QueryBar, STAR_QUERY,
+    remove_or_tag, remove_or_type, validate, QueryBar, STAR_QUERY,
 };
 use crate::model::stage::{staged_for_focus, tags_or_query, types_or_query};
 pub use crate::model::stage::{StageClickOutcome, StageId, StageShelf, Staged};
@@ -104,6 +109,12 @@ pub enum Msg {
     ReplaceQueryTags(Vec<TypedTag>),
     ReplaceQueryTypes(Vec<TagType>),
     AppendQueryTags(Vec<TypedTag>),
+    AppendQueryOrTags(Vec<TypedTag>),
+    AppendQueryOrTypes(Vec<TagType>),
+    AppendQueryAndTypes(Vec<TagType>),
+    RemoveQueryOrTag(TypedTag),
+    RemoveQueryOrType(TagType),
+    ClearSideQuery,
     StagedClicked(StageId),
     FocusItems(Vec<ItemId>),
     FocusTag(TypedTag),
@@ -117,6 +128,9 @@ pub enum Msg {
     RemoveCutType(u64),
     ClearUnpinnedFinder,
     ToggleFocusedStagePin,
+    SetFocusPreviewMode(PreviewKind, FocusPreviewMode),
+    SetFocusTextFontSize(u16),
+    StepFocus(isize),
     Dropped(Payload, Zone),
     FilesDropped(Vec<PathBuf>),
     OpenSettings,
@@ -149,6 +163,7 @@ pub struct App {
     settings: Settings,
     delete_preview: Option<DeletePreview>,
     preview_flag: Rc<Cell<bool>>,
+    focus_flag: Rc<Cell<bool>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -292,6 +307,24 @@ pub(crate) fn copy_text_to_clipboard(display: &gdk::Display, text: &str) {
     display.clipboard().set_text(text);
 }
 
+/// Copy an image texture and its file path onto the system clipboard.
+pub(crate) fn copy_image_to_clipboard(
+    display: &gdk::Display,
+    path: &Path,
+) -> Result<(), String> {
+    let file = gio::File::for_path(path);
+    let texture = gdk::Texture::from_file(&file)
+        .map_err(|error| format!("画像を読み込めません: {error}"))?;
+    let provider = gdk::ContentProvider::new_union(&[
+        gdk::ContentProvider::for_value(&texture.to_value()),
+        crate::ui::dnd::files(&[path.to_path_buf()]),
+    ]);
+    display
+        .clipboard()
+        .set_content(Some(&provider))
+        .map_err(|error| format!("画像をコピーできません: {error}"))
+}
+
 impl App {
     pub(crate) fn note(&self, text: impl AsRef<str>) {
         set_status_note(&self.status, text.as_ref());
@@ -309,7 +342,23 @@ impl App {
         if let Some(text) =
             copy_text_for_selection(&self.selected_tags, &focused, &selected)
         {
-            self.copy_text(&text);
+            return self.copy_text(&text);
+        }
+        if !self.selected_tags.is_empty() {
+            return;
+        }
+        let [only] = focused.as_slice() else {
+            return;
+        };
+        let PreviewContent::Image { path } = load_preview(only) else {
+            return;
+        };
+        let display = gtk::prelude::WidgetExt::display(&self.window);
+        match copy_image_to_clipboard(&display, &path) {
+            Ok(()) => {
+                self.note(format!("画像をコピーしました: {}", path.display()))
+            }
+            Err(error) => self.note(error),
         }
     }
 
@@ -376,6 +425,28 @@ impl App {
             Some(draft) => self.set_query(&draft),
             None => Ok(()),
         }
+    }
+
+    fn sync_staged_or_chips(&mut self) {
+        let states = analyze_query_chips(self.active_query());
+        let tags = if states.or_tags.len() > 1 {
+            states.or_tags
+        } else {
+            Vec::new()
+        };
+        let types = if states.or_types.len() > 1 {
+            states.or_types
+        } else {
+            Vec::new()
+        };
+        self.staged.sync_selected_tags(tags);
+        self.staged.sync_selected_types(types);
+    }
+
+    fn apply_tag_edit(&mut self, next: String) -> Outcome {
+        let res = self.set_query(&next);
+        self.sync_staged_or_chips();
+        res
     }
 
     pub(crate) fn append_query(&mut self, operand: String) -> Outcome {
@@ -1041,6 +1112,13 @@ impl App {
                 self.settings.keep_zero_rank_stage = prev;
                 return Err(error);
             }
+            let preview = self.settings.focus_preview_enabled.clone();
+            if let Err(error) = self.ui_prefs.set_focus_preview_enabled(preview)
+            {
+                let prev = self.ui_prefs.data.focus_preview_enabled.clone();
+                self.settings.focus_preview_enabled = prev;
+                return Err(error);
+            }
             self.left_pane.set_show_headers(show);
             self.staged.set_keep_zero_rank(keep);
             self.note("設定を保存しました");
@@ -1251,7 +1329,48 @@ impl App {
                 }
                 let operands: Vec<String> = tags.iter().map(tag_text).collect();
                 let next = self.query.appended_all(&operands);
-                self.set_query(&next)
+                self.apply_tag_edit(next)
+            }
+            Msg::AppendQueryOrTags(tags) => {
+                if tags.is_empty() {
+                    return Ok(());
+                }
+                let operands: Vec<String> = tags.iter().map(tag_text).collect();
+                let next = self.query.appended_or(&operands);
+                self.apply_tag_edit(next)
+            }
+            Msg::AppendQueryOrTypes(types) => {
+                if types.is_empty() {
+                    return Ok(());
+                }
+                let operands: Vec<String> =
+                    types.iter().map(|t| format!("{t}:")).collect();
+                let next = self.query.appended_or(&operands);
+                self.apply_tag_edit(next)
+            }
+            Msg::AppendQueryAndTypes(types) => {
+                if types.is_empty() {
+                    return Ok(());
+                }
+                let operands: Vec<String> =
+                    types.iter().map(|t| format!("{t}:")).collect();
+                let next = self.query.appended_all(&operands);
+                self.apply_tag_edit(next)
+            }
+            Msg::RemoveQueryOrTag(tag) => {
+                let next = remove_or_tag(self.active_query(), &tag);
+                self.apply_tag_edit(next)
+            }
+            Msg::RemoveQueryOrType(tag_type) => {
+                let next = remove_or_type(self.active_query(), &tag_type);
+                self.apply_tag_edit(next)
+            }
+            Msg::ClearSideQuery => {
+                self.selected_tags.clear();
+                self.staged.sync_selected_tags(Vec::new());
+                self.staged.sync_selected_types(Vec::new());
+                self.demote_focused_stage_if_pinned();
+                self.set_query(STAR_QUERY)
             }
             Msg::StagedClicked(index) => self.staged_clicked(index),
             Msg::FocusItems(ids) => {
@@ -1296,6 +1415,28 @@ impl App {
                 self.toggle_focused_stage_pin();
                 Ok(())
             }
+            Msg::SetFocusPreviewMode(kind, mode) => {
+                self.ui_prefs.set_focus_preview_mode(kind, mode)
+            }
+            Msg::SetFocusTextFontSize(size) => {
+                self.ui_prefs.set_focus_text_font_size(size)
+            }
+            Msg::StepFocus(delta) => {
+                let focused = self.focused_items();
+                if delta > 0 && self.has_more {
+                    let at_end = focus_nav_for(&self.items, &focused, true)
+                        .is_some_and(|nav| nav.index + 1 >= nav.total);
+                    if at_end {
+                        self.next_page()?;
+                    }
+                }
+                let next =
+                    step_focus_id(&self.items, &focused, delta, self.has_more);
+                if let Some(id) = next {
+                    self.focus_on(vec![id]);
+                }
+                Ok(())
+            }
             Msg::Dropped(payload, zone) => self.dropped(payload, zone),
             Msg::FilesDropped(paths) => self.files_dropped(paths),
             Msg::OpenSettings => self.open_settings(),
@@ -1332,6 +1473,7 @@ impl App {
         let has_focus = self.has_focus();
         let in_preview = self.delete_preview.is_some();
         self.preview_flag.set(in_preview);
+        self.focus_flag.set(has_focus);
         crate::ui::dnd::set_focus_active(has_focus);
         self.bar.set_locked(has_focus || in_preview);
         if let Some(preview) = &self.delete_preview {
@@ -1346,6 +1488,18 @@ impl App {
         }
         let focused = self.focused_items();
         let stage_pin = self.focused_stage_pin(&focused);
+        self.list
+            .set_focus_preview_modes(&self.ui_prefs.data.focus_preview_modes);
+        self.list.set_focus_preview_enabled(
+            &self.ui_prefs.data.focus_preview_enabled,
+        );
+        self.list
+            .set_focus_text_font_size(self.ui_prefs.data.focus_text_font_size);
+        self.list.set_focus_nav(focus_nav_for(
+            &self.items,
+            &focused,
+            self.has_more,
+        ));
         self.list.show(
             self.list_view,
             self.trash_mode,
@@ -1353,7 +1507,8 @@ impl App {
             stage_pin,
             self.missing.clone(),
         );
-        if has_focus && !self.side.is_focused() {
+        let was_focused = self.side.is_focused();
+        if has_focus && !was_focused {
             self.selected_tags.clear();
         }
         let query_chips = analyze_query_chips(self.active_query());
@@ -1362,6 +1517,9 @@ impl App {
         self.side.sync_query_chips(&query_chips);
         if !has_focus && !in_preview {
             self.selected_tags = query_chips.or_tags;
+            if was_focused {
+                self.sync_staged_or_chips();
+            }
         }
         let targets = self.inspector_targets();
         let tags = self.target_tags(&targets);
@@ -1542,6 +1700,7 @@ pub(crate) fn should_auto_clear_finder(msg: &Msg) -> bool {
             | Msg::StagedClicked(_)
             | Msg::ToggleStagePin(_)
             | Msg::ToggleFocusedStagePin
+            | Msg::StepFocus(_)
             | Msg::DemoteStage(_)
             | Msg::ReplaceBlock(_, _)
             | Msg::DeleteBlock(_)
@@ -1686,6 +1845,9 @@ pub(crate) fn blocked_by_delete_preview(msg: &Msg, in_preview: bool) -> bool {
                 | Msg::MoreTags(_)
                 | Msg::CopyText(_)
                 | Msg::CopySelection
+                | Msg::SetFocusPreviewMode(_, _)
+                | Msg::SetFocusTextFontSize(_)
+                | Msg::StepFocus(_)
                 | Msg::ClearUnpinnedFinder
                 | Msg::Refresh
         )
@@ -1742,18 +1904,74 @@ pub fn key_action(
     }
 }
 
-fn route_keys(window: &gtk::ApplicationWindow, ctx: &Ctx, modal: &Modal) {
+pub fn focus_key_action(
+    key: gdk::Key,
+    state: gdk::ModifierType,
+    has_focus: bool,
+    text_selected: bool,
+    typing: bool,
+    overlaid: bool,
+) -> Option<KeyAction> {
+    if typing || overlaid {
+        return None;
+    }
+    let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK)
+        && !state.contains(gdk::ModifierType::ALT_MASK);
+    let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
+    if text_selected
+        && ctrl
+        && !shift
+        && matches!(key, gdk::Key::c | gdk::Key::C)
+    {
+        return None;
+    }
+    let mods = state
+        & (gdk::ModifierType::CONTROL_MASK
+            | gdk::ModifierType::SHIFT_MASK
+            | gdk::ModifierType::ALT_MASK);
+    if has_focus && mods.is_empty() {
+        match key {
+            gdk::Key::Left => return Some(KeyAction::Emit(Msg::StepFocus(-1))),
+            gdk::Key::Right => return Some(KeyAction::Emit(Msg::StepFocus(1))),
+            _ => {}
+        }
+    }
+    key_action(key, state, typing, overlaid)
+}
+
+fn route_keys(
+    window: &gtk::ApplicationWindow,
+    ctx: &Ctx,
+    modal: &Modal,
+    focus_flag: &Rc<Cell<bool>>,
+) {
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-    let (ctx, modal, focus) = (ctx.clone(), modal.clone(), window.clone());
+    let (ctx, modal, focus, focus_flag) = (
+        ctx.clone(),
+        modal.clone(),
+        window.clone(),
+        focus_flag.clone(),
+    );
     keys.connect_key_pressed(move |_, key, _, state| {
-        let typing = gtk::prelude::GtkWindowExt::focus(&focus)
-            .is_some_and(|widget| widget.is::<gtk::Text>());
+        let widget = gtk::prelude::GtkWindowExt::focus(&focus);
+        let typing = widget.as_ref().is_some_and(|w| w.is::<gtk::Text>());
+        let text_selected = widget
+            .as_ref()
+            .and_then(|w| w.downcast_ref::<gtk::TextView>())
+            .is_some_and(|tv| tv.buffer().has_selection());
         let overlaid = modal.is_open() || ctx.panel.is_open();
         match key {
             gdk::Key::Escape if modal.is_open() => modal.cancel(),
             gdk::Key::Escape if ctx.panel.is_open() => ctx.panel.close(),
-            _ => match key_action(key, state, typing, overlaid) {
+            _ => match focus_key_action(
+                key,
+                state,
+                focus_flag.get(),
+                text_selected,
+                typing,
+                overlaid,
+            ) {
                 Some(KeyAction::Emit(msg)) => ctx.tx.emit(msg),
                 None => return glib::Propagation::Proceed,
             },
@@ -1800,7 +2018,9 @@ impl SimpleComponent for App {
         overlay.set_child(Some(&content));
         window.set_child(Some(&overlay));
         let modal = Modal::new(&overlay, &bar.header);
-        route_keys(&window, &ctx, &modal);
+        let focus_flag = Rc::new(Cell::new(false));
+        route_keys(&window, &ctx, &modal, &focus_flag);
+        side.bind_modifier_keys(&window);
         let preview_flag = Rc::new(Cell::new(false));
         route_outside_side_clicks(
             &window,
@@ -1818,6 +2038,8 @@ impl SimpleComponent for App {
         let mut settings = Settings::default();
         settings.show_left_pane_headers = ui_prefs.data.show_headers;
         settings.keep_zero_rank_stage = ui_prefs.data.keep_zero_rank_stage;
+        settings.focus_preview_enabled =
+            ui_prefs.data.focus_preview_enabled.clone();
         left_pane.set_show_headers(ui_prefs.data.show_headers);
         left_pane.set_split(ui_prefs.data.split);
         let mut staged = StageShelf::default();
@@ -1847,6 +2069,7 @@ impl SimpleComponent for App {
             settings,
             delete_preview: None,
             preview_flag,
+            focus_flag,
         };
         if let Err(message) = model.reload() {
             model.note(message);
@@ -1887,9 +2110,10 @@ mod tests {
 
     use super::{
         blocked_by_delete_preview, blocked_by_focus, commit_draft_into,
-        delete_preview_banner_texts, delete_preview_query,
-        inspector_targets_for, is_click_inside_preview_area, key_action,
-        resolve_focused_items, startup_in, DeleteTargetKind, KeyAction, Msg,
+        copy_image_to_clipboard, delete_preview_banner_texts,
+        delete_preview_query, focus_key_action, inspector_targets_for,
+        is_click_inside_preview_area, key_action, resolve_focused_items,
+        startup_in, DeleteTargetKind, KeyAction, Msg,
     };
     use crate::model::db::{Db, DeleteSummary};
     use crate::model::favorites::{FavoritesStore, FAVORITES_FILE};
@@ -2023,6 +2247,74 @@ mod tests {
     }
 
     #[test]
+    fn focus_key_action_routes_arrows_when_focused_and_defers_text_copy() {
+        let none = gdk::ModifierType::empty();
+        let ctrl = gdk::ModifierType::CONTROL_MASK;
+
+        assert!(matches!(
+            focus_key_action(gdk::Key::Left, none, true, false, false, false),
+            Some(KeyAction::Emit(Msg::StepFocus(-1)))
+        ));
+        assert!(matches!(
+            focus_key_action(gdk::Key::Right, none, true, false, false, false),
+            Some(KeyAction::Emit(Msg::StepFocus(1)))
+        ));
+        assert!(focus_key_action(
+            gdk::Key::Left,
+            none,
+            false,
+            false,
+            false,
+            false
+        )
+        .is_none());
+        assert!(focus_key_action(
+            gdk::Key::Left,
+            ctrl,
+            true,
+            false,
+            false,
+            false
+        )
+        .is_none());
+        assert!(
+            focus_key_action(gdk::Key::c, ctrl, true, true, false, false)
+                .is_none()
+        );
+        assert!(matches!(
+            focus_key_action(gdk::Key::c, ctrl, true, false, false, false),
+            Some(KeyAction::Emit(Msg::CopySelection))
+        ));
+    }
+
+    #[test]
+    fn copy_image_to_clipboard_writes_texture_and_file_list() {
+        crate::on_gtk_thread(|| {
+            use relm4::gtk::prelude::*;
+
+            let dir = TempHome::new("app-copy-image");
+            let path = dir.join("dot.png");
+            let tex = gdk::MemoryTexture::new(
+                1,
+                1,
+                gdk::MemoryFormat::R8g8b8a8,
+                &relm4::gtk::glib::Bytes::from_static(&[0, 128, 255, 255]),
+                4,
+            );
+            fs::write(&path, &tex.save_to_png_bytes()).unwrap();
+            let display = gdk::Display::default().expect("display");
+            copy_image_to_clipboard(&display, &path).unwrap();
+            let content = display.clipboard().content().expect("content");
+            assert!(content
+                .formats()
+                .contains_type(gdk::Texture::static_type()));
+            assert!(content
+                .formats()
+                .contains_type(gdk::FileList::static_type()));
+        });
+    }
+
+    #[test]
     fn resolve_focused_items_keeps_stored_type_and_tag_with_only_file_list() {
         let db = Db::with_samples().unwrap();
         let files = db.items("item_kind:file").unwrap();
@@ -2100,6 +2392,12 @@ mod tests {
         let allowed = [
             Msg::SetQuery("a:1".into()),
             Msg::AppendQuery("&".into(), "b:2".into()),
+            Msg::AppendQueryOrTags(Vec::new()),
+            Msg::AppendQueryOrTypes(Vec::new()),
+            Msg::AppendQueryAndTypes(Vec::new()),
+            Msg::RemoveQueryOrTag(parse_tag("a:1").unwrap()),
+            Msg::RemoveQueryOrType(TagType::from("a")),
+            Msg::ClearSideQuery,
             Msg::SelectHistory(1),
             Msg::UndoQuery,
             Msg::RedoQuery,
@@ -2145,6 +2443,12 @@ mod tests {
             Msg::MoreTags(crate::ui::side::TagList::User),
             Msg::ReplaceQueryTags(Vec::new()),
             Msg::ReplaceQueryTypes(Vec::new()),
+            Msg::AppendQueryOrTags(Vec::new()),
+            Msg::AppendQueryOrTypes(Vec::new()),
+            Msg::AppendQueryAndTypes(Vec::new()),
+            Msg::RemoveQueryOrTag(parse_tag("status:todo").unwrap()),
+            Msg::RemoveQueryOrType(TagType::from("status")),
+            Msg::ClearSideQuery,
             Msg::TagSelectionChanged(Vec::new()),
             Msg::TypeSelectionChanged(Vec::new()),
             Msg::FocusTag(parse_tag("status:todo").unwrap()),
