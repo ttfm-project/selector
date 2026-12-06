@@ -13,6 +13,73 @@ use super::preview::{
 pub const UI_PREFS_FILE: &str = "ui.toml";
 const SAVING_FILE: &str = "ui.toml.saving";
 
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ClickMode {
+    #[default]
+    Replace,
+    Or,
+    And,
+    Diff,
+    Nest,
+}
+
+impl ClickMode {
+    pub const ALL: [Self; 5] =
+        [Self::Replace, Self::Or, Self::And, Self::Diff, Self::Nest];
+
+    pub fn requires_type(self) -> bool {
+        matches!(self, Self::Nest)
+    }
+}
+
+fn default_click_cycle() -> Vec<ClickMode> {
+    vec![ClickMode::Replace, ClickMode::Or, ClickMode::And]
+}
+
+fn default_ctrl_click_mode() -> ClickMode {
+    ClickMode::Or
+}
+
+fn default_alt_click_mode() -> ClickMode {
+    ClickMode::And
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClickModePrefs {
+    #[serde(default = "default_click_cycle")]
+    pub cycle: Vec<ClickMode>,
+    #[serde(default = "default_ctrl_click_mode")]
+    pub ctrl: ClickMode,
+    #[serde(default = "default_alt_click_mode")]
+    pub alt: ClickMode,
+}
+
+impl Default for ClickModePrefs {
+    fn default() -> Self {
+        Self {
+            cycle: default_click_cycle(),
+            ctrl: default_ctrl_click_mode(),
+            alt: default_alt_click_mode(),
+        }
+    }
+}
+
+impl ClickModePrefs {
+    pub fn normalized(mut self) -> Self {
+        self.cycle = ClickMode::ALL
+            .into_iter()
+            .filter(|mode| self.cycle.contains(mode))
+            .collect();
+        if self.cycle.is_empty() {
+            self.cycle.push(ClickMode::Replace);
+        }
+        self
+    }
+}
+
 fn default_show_headers() -> bool {
     true
 }
@@ -37,6 +104,8 @@ pub struct UiPrefsData {
     pub focus_preview_enabled: BTreeMap<String, bool>,
     #[serde(default = "default_focus_text_font_size")]
     pub focus_text_font_size: u16,
+    #[serde(default)]
+    pub click_mode: ClickModePrefs,
 }
 
 impl Default for UiPrefsData {
@@ -49,6 +118,7 @@ impl Default for UiPrefsData {
             focus_preview_modes: BTreeMap::new(),
             focus_preview_enabled: BTreeMap::new(),
             focus_text_font_size: TEXT_FONT_SIZE_DEFAULT,
+            click_mode: ClickModePrefs::default(),
         }
     }
 }
@@ -105,6 +175,7 @@ fn read_data(path: &Path) -> Result<UiPrefsData, String> {
     };
     let mut data: UiPrefsData = toml::from_str(&text).map_err(malformed)?;
     data.focus_text_font_size = clamp_text_font_size(data.focus_text_font_size);
+    data.click_mode = data.click_mode.normalized();
     Ok(data)
 }
 
@@ -209,5 +280,14 @@ impl UiPrefsStore {
 
     pub fn reset_split(&mut self) -> Result<(), String> {
         self.set_split(PaneSplit::default())
+    }
+
+    pub fn set_click_mode(
+        &mut self,
+        prefs: ClickModePrefs,
+    ) -> Result<(), String> {
+        let mut next = self.data.clone();
+        next.click_mode = prefs.normalized();
+        self.try_save(next)
     }
 }

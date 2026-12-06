@@ -11,8 +11,9 @@ use crate::model::identicon::{
     is_always_icon_type, unquote_label, CompactSlot,
 };
 use crate::model::query::{
-    block_has_parts, is_operator, is_paren, operators, part_candidate_query,
-    part_text, replace_block_part, validate, BlockPart,
+    block_has_parts, is_func_open, is_operator, is_paren, operators,
+    part_candidate_query, part_text, replace_block_part, validate, BlockPart,
+    QueryFunc,
 };
 use crate::model::tags::parse_tag;
 
@@ -27,6 +28,14 @@ fn payload(token: &str, index: usize) -> Option<Payload> {
 }
 
 fn parts(token: &str) -> Vec<(BlockPart, String)> {
+    if let Some(func) = QueryFunc::from_open_token(token) {
+        if func != QueryFunc::Paren {
+            return vec![(
+                BlockPart::Whole,
+                func.block_open_display().to_string(),
+            )];
+        }
+    }
     if is_operator(token) || is_paren(token) || !block_has_parts(token) {
         return vec![(BlockPart::Whole, token.to_string())];
     }
@@ -90,6 +99,31 @@ fn operand_panel(
     }
 }
 
+fn append_func_replacements(
+    content: &gtk::Box,
+    ctx: &Ctx,
+    index: usize,
+    current: QueryFunc,
+) {
+    for func in QueryFunc::ALL {
+        if func == QueryFunc::Id {
+            continue;
+        }
+        let Some(open) = func.open_token() else {
+            continue;
+        };
+        let btn = ctx.panel.button(
+            func.menu_label(),
+            &ctx.tx,
+            Msg::ReplaceBlock(index, open.to_string()),
+        );
+        if func == current {
+            btn.add_css_class("tag-chip-selected");
+        }
+        content.append(&btn);
+    }
+}
+
 fn panel_content(
     ctx: &Ctx,
     index: usize,
@@ -104,7 +138,11 @@ fn panel_content(
         }
         return content;
     }
-    if !is_paren(token) {
+    if let Some(func) = QueryFunc::from_open_token(token) {
+        if func != QueryFunc::Paren {
+            append_func_replacements(&content, ctx, index, func);
+        }
+    } else if !is_paren(token) {
         operand_panel(&content, ctx, index, token, part);
     }
     let delete = Msg::DeleteBlock(index);
@@ -133,10 +171,19 @@ fn block_context_menu(root: &gtk::Box, index: usize, token: &str, ctx: &Ctx) {
     click.set_button(gdk::BUTTON_SECONDARY);
     let Ctx { panel, tx, .. } = ctx.clone();
     let anchor = root.clone();
+    let func_title = QueryFunc::from_open_token(token)
+        .filter(|f| *f != QueryFunc::Paren)
+        .map(|f| f.menu_label());
     let copy = parse_tag(token).map(|tag| tag.to_string());
     click.connect_pressed(move |gesture, _, x, y| {
         gesture.set_state(gtk::EventSequenceState::Claimed);
         let menu = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        if let Some(title) = func_title {
+            let lbl = gtk::Label::new(Some(title));
+            lbl.set_widget_name("block-func-menu-title");
+            lbl.add_css_class("click-mode-menu-header");
+            menu.append(&lbl);
+        }
         if let Some(text) = &copy {
             menu.append(&panel.button(
                 "コピー",
@@ -190,6 +237,9 @@ pub fn block(ctx: &Ctx, index: usize, token: &str) -> BlockView {
     } else {
         "tag-chip"
     });
+    if is_func_open(token) {
+        root.add_css_class("func-chip");
+    }
     root.set_tooltip_text(Some(&format!("{token}\nShift+クリックで範囲選択")));
     let mut label_widget: Option<gtk::Widget> = None;
     let mut icon_widget: Option<gtk::Widget> = None;
@@ -223,7 +273,10 @@ pub fn block(ctx: &Ctx, index: usize, token: &str) -> BlockView {
         root.append(&button);
     }
     select_on_press(&root, index, ctx);
-    if !is_operator(token) && !is_paren(token) {
+    if !is_operator(token) {
+        dnd::drop_target(&root, &ctx.tx, move || Zone::QueryBlock(index));
+    }
+    if !is_operator(token) && (!is_paren(token) || is_func_open(token)) {
         block_context_menu(&root, index, token, ctx);
     }
     if let Some(payload) = payload(token, index) {
@@ -371,5 +424,123 @@ mod tests {
     #[test]
     fn block_edges_hit_part_buttons() {
         crate::on_gtk_thread(run_block_edges_hit_part_buttons);
+    }
+
+    fn collect_descendants(root: &gtk::Widget) -> Vec<gtk::Widget> {
+        let mut out = Vec::new();
+        let mut queue = std::collections::VecDeque::from([root.clone()]);
+        while let Some(w) = queue.pop_front() {
+            out.push(w.clone());
+            let mut cur = w.first_child();
+            while let Some(c) = cur {
+                cur = c.next_sibling();
+                queue.push_back(c);
+            }
+        }
+        out
+    }
+
+    fn block_first_label(view: &BlockView) -> String {
+        view.root
+            .first_child()
+            .and_downcast::<gtk::Button>()
+            .and_then(|b| b.child())
+            .and_downcast::<gtk::Label>()
+            .map(|l| l.label().to_string())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn func_block_displays_symbol_and_opens_replace_and_context_menus() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        crate::on_gtk_thread(|| {
+            let overlay = gtk::Overlay::new();
+            let panel = Panel::new(&overlay);
+            let (tx, rx) = relm4::channel::<Msg>();
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            let sink = seen.clone();
+            relm4::gtk::glib::MainContext::default().spawn_local(async move {
+                while let Some(m) = rx.recv().await {
+                    sink.borrow_mut().push(m);
+                }
+            });
+            let ctx = Ctx {
+                tx,
+                db: Db::shared_samples(),
+                panel: panel.clone(),
+            };
+
+            let count_v = block(&ctx, 0, "count(");
+            assert_eq!(block_first_label(&count_v), "n(");
+            assert!(count_v
+                .root
+                .tooltip_text()
+                .is_some_and(|t| t.contains("count(")));
+            assert_eq!(block_first_label(&block(&ctx, 1, "max(")), "⤒(");
+            assert_eq!(block_first_label(&block(&ctx, 2, "min(")), "⤓(");
+
+            let content = super::panel_content(
+                &ctx,
+                0,
+                "count(",
+                super::BlockPart::Whole,
+            );
+            let btns: Vec<gtk::Button> =
+                collect_descendants(content.upcast_ref())
+                    .into_iter()
+                    .filter_map(|w| w.downcast::<gtk::Button>().ok())
+                    .collect();
+            let labels: Vec<String> = btns
+                .iter()
+                .filter_map(|b| b.label().map(|s| s.to_string()))
+                .collect();
+            assert_eq!(
+                labels,
+                vec![
+                    "n (count)",
+                    "Σ (sum)",
+                    "μ (avg)",
+                    "⤒ (max)",
+                    "⤓ (min)",
+                    "q (Eval)",
+                    "() (括弧)",
+                    "✖ 削除",
+                ]
+            );
+            assert!(btns[0].has_css_class("tag-chip-selected"));
+            btns[1].emit_clicked();
+            let main = relm4::gtk::glib::MainContext::default();
+            while main.iteration(false) {}
+            assert!(seen.borrow().iter().any(|m| matches!(
+                m,
+                Msg::ReplaceBlock(0, tok) if tok == "sum("
+            )));
+
+            overlay.set_child(Some(&count_v.root));
+            let _win = crate::test_window(320, 120, &overlay);
+            let controllers = count_v.root.observe_controllers();
+            let sec_click = (0..controllers.n_items())
+                .filter_map(|i| controllers.item(i))
+                .filter_map(|o| o.downcast::<gtk::GestureClick>().ok())
+                .find(|g| g.button() == gtk::gdk::BUTTON_SECONDARY)
+                .expect("func block must have secondary click controller");
+            sec_click.emit_by_name::<()>("pressed", &[&1i32, &4.0f64, &4.0f64]);
+            assert!(panel.is_open());
+
+            let all = collect_descendants(overlay.upcast_ref());
+            let title = all
+                .iter()
+                .find(|w| w.widget_name() == "block-func-menu-title")
+                .and_then(|w| w.downcast_ref::<gtk::Label>())
+                .expect("block-func-menu-title must exist");
+            assert_eq!(title.label(), "n (count)");
+            assert!(all.iter().any(|w| {
+                w.downcast_ref::<gtk::Button>()
+                    .and_then(|b| b.label())
+                    .is_some_and(|l| l == "削除")
+            }));
+        });
     }
 }

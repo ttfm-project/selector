@@ -86,8 +86,10 @@ mod query_tests {
     fn function_parens_stay_in_their_block() {
         assert_eq!(
             blocks("(count(size:))"),
-            strings(&["(", "count(size:)", ")"])
+            strings(&["(", "count(", "size:", ")", ")"])
         );
+        assert_eq!(join_blocks(&blocks("(count(size:))")), "(count(size:))");
+        assert_eq!(blocks("(foo(size:))"), strings(&["(", "foo(size:)", ")"]));
     }
 
     #[test]
@@ -463,6 +465,195 @@ mod query_tests {
             bar.appended_all(&strings(&["a:1", "b:2"])),
             "c:3 & a:1 & b:2"
         );
+    }
+
+    #[test]
+    fn projection_or_nest_classification_matches_ttql_rules() {
+        assert!(is_projection_or_nest_expr("project:"));
+        assert!(is_projection_or_nest_expr("project: &: size:"));
+        assert!(is_projection_or_nest_expr("project: & status:todo"));
+        assert!(is_projection_or_nest_expr("project: | status:"));
+        assert!(is_projection_or_nest_expr("project: - status:todo"));
+        assert!(!is_projection_or_nest_expr("status:todo"));
+        assert!(!is_projection_or_nest_expr("sum(size:)"));
+        assert!(!is_projection_or_nest_expr("project: | status:todo"));
+        assert!(!is_projection_or_nest_expr("*:*"));
+    }
+
+    #[test]
+    fn join_diff_uses_minus_colon_only_when_both_sides_are_projection_or_nest()
+    {
+        assert_eq!(join_diff("a:1", "b:2"), "a:1 - b:2");
+        assert_eq!(
+            join_diff("project:", "status:todo"),
+            "project: - status:todo"
+        );
+        assert_eq!(join_diff("project:", "status:"), "project: -: status:");
+        assert_eq!(
+            join_diff("project: &: size:", "status:"),
+            "project: &: size: -: status:"
+        );
+        assert_eq!(join_diff("*:*", "status:done"), "*:* - status:done");
+        assert_eq!(join_diff("", "status:done"), "*:* - status:done");
+        assert_eq!(join_diff("a:1 | b:2", "c:3"), "a:1 | b:2 - c:3");
+    }
+
+    #[test]
+    fn join_nest_prepends_or_inserts_after_last_nest_operator() {
+        assert_eq!(join_nest("*:*", "project:"), "project:");
+        assert_eq!(join_nest("", "project:"), "project:");
+        assert_eq!(join_nest("size:", "project:"), "project: &: size:");
+        assert_eq!(
+            join_nest("sum(size:)", "project:"),
+            "project: &: sum(size:)"
+        );
+        assert_eq!(
+            join_nest("extension:rs | extension:toml", "project:"),
+            "project: &: (extension:rs | extension:toml)"
+        );
+        assert_eq!(
+            join_nest("project: &: sum(size:)", "extension:"),
+            "project: &: extension: &: sum(size:)"
+        );
+        assert_eq!(
+            join_nest("project: &: extension: &: sum(size:)", "author:"),
+            "project: &: extension: &: author: &: sum(size:)"
+        );
+    }
+
+    #[test]
+    fn query_func_helpers_and_block_tokenization_preserve_structure() {
+        assert_eq!(QueryFunc::ALL.len(), 8);
+        assert_eq!(QueryFunc::Id.next(), QueryFunc::Count);
+        assert_eq!(QueryFunc::Paren.next(), QueryFunc::Id);
+        assert!(QueryFunc::Sum.requires_type());
+        assert!(QueryFunc::Avg.requires_type());
+        assert!(QueryFunc::Max.requires_type());
+        assert!(QueryFunc::Min.requires_type());
+        assert!(!QueryFunc::Id.requires_type());
+        assert!(!QueryFunc::Count.requires_type());
+        assert!(!QueryFunc::Eval.requires_type());
+        assert!(!QueryFunc::Paren.requires_type());
+
+        assert_eq!(QueryFunc::Sum.apply("size:"), "sum(size:)");
+        assert_eq!(QueryFunc::Count.button_label(), "n");
+        assert_eq!(QueryFunc::Count.menu_label(), "n (count)");
+        assert_eq!(QueryFunc::Count.display_chip("size:"), "n(size:)");
+        assert_eq!(QueryFunc::Count.open_token(), Some("count("));
+        assert_eq!(QueryFunc::Sum.display_chip("size:"), "Σ(size:)");
+        assert_eq!(QueryFunc::Avg.display_chip("size:"), "μ(size:)");
+        assert_eq!(QueryFunc::Max.button_label(), "⤒");
+        assert_eq!(QueryFunc::Max.menu_label(), "⤒ (max)");
+        assert_eq!(QueryFunc::Max.display_chip("size:"), "⤒(size:)");
+        assert_eq!(QueryFunc::Max.open_token(), Some("max("));
+        assert_eq!(QueryFunc::Min.button_label(), "⤓");
+        assert_eq!(QueryFunc::Min.menu_label(), "⤓ (min)");
+        assert_eq!(QueryFunc::Min.display_chip("size:"), "⤓(size:)");
+        assert_eq!(QueryFunc::Min.open_token(), Some("min("));
+        assert_eq!(QueryFunc::Eval.apply("milestone:m1"), "q(milestone:m1)");
+        assert_eq!(QueryFunc::Paren.apply("a:1"), "(a:1)");
+
+        assert_eq!(
+            QueryFunc::from_open_token("count("),
+            Some(QueryFunc::Count)
+        );
+        assert_eq!(QueryFunc::from_open_token("sum("), Some(QueryFunc::Sum));
+        assert_eq!(QueryFunc::from_open_token("avg("), Some(QueryFunc::Avg));
+        assert_eq!(QueryFunc::from_open_token("max("), Some(QueryFunc::Max));
+        assert_eq!(QueryFunc::from_open_token("min("), Some(QueryFunc::Min));
+        assert_eq!(QueryFunc::from_open_token("q("), Some(QueryFunc::Eval));
+        assert_eq!(QueryFunc::from_open_token("("), Some(QueryFunc::Paren));
+        assert_eq!(QueryFunc::from_open_token("foo("), None);
+
+        assert_eq!(QueryFunc::Count.block_open_display(), "n(");
+        assert_eq!(QueryFunc::Sum.block_open_display(), "Σ(");
+        assert_eq!(QueryFunc::Avg.block_open_display(), "μ(");
+        assert_eq!(QueryFunc::Max.block_open_display(), "⤒(");
+        assert_eq!(QueryFunc::Min.block_open_display(), "⤓(");
+        assert_eq!(QueryFunc::Eval.block_open_display(), "q(");
+        assert_eq!(QueryFunc::Paren.block_open_display(), "(");
+
+        assert_eq!(blocks("sum(size:)"), strings(&["sum(", "size:", ")"]));
+        assert_eq!(join_blocks(&blocks("sum(size:)")), "sum(size:)");
+        assert!(is_blockable("sum(size:)"));
+
+        assert_eq!(
+            blocks("avg(A:B | A:C)"),
+            strings(&["avg(", "A:B", "|", "A:C", ")"])
+        );
+        assert_eq!(join_blocks(&blocks("avg(A:B | A:C)")), "avg(A:B | A:C)");
+        assert!(is_blockable("avg(A:B | A:C)"));
+
+        assert_eq!(
+            blocks("avg(sum(A:B))"),
+            strings(&["avg(", "sum(", "A:B", ")", ")"])
+        );
+        assert_eq!(join_blocks(&blocks("avg(sum(A:B))")), "avg(sum(A:B))");
+        assert!(is_blockable("avg(sum(A:B))"));
+        assert!(is_blockable("count()"));
+
+        let mut single_fn = blocks("sum(size:)");
+        normalize_blocks(&mut single_fn);
+        assert_eq!(join_blocks(&single_fn), "sum(size:)");
+
+        let mut del_open = blocks("sum(size:)");
+        delete_block(&mut del_open, 0);
+        assert_eq!(join_blocks(&del_open), "size:");
+
+        let mut del_close = blocks("avg(A:B | A:C)");
+        delete_block(&mut del_close, 4);
+        assert_eq!(join_blocks(&del_close), "A:B | A:C");
+
+        let mut del_count = blocks("count()");
+        normalize_blocks(&mut del_count);
+        assert_eq!(join_blocks(&del_count), "count()");
+    }
+
+    #[test]
+    fn apply_func_to_block_wraps_operands_parens_and_functions() {
+        assert_eq!(
+            apply_func_to_block(&blocks("A:B"), 0, QueryFunc::Sum).as_deref(),
+            Some("sum(A:B)")
+        );
+        assert_eq!(
+            apply_func_to_block(&blocks("A:B"), 0, QueryFunc::Paren).as_deref(),
+            Some("(A:B)")
+        );
+        assert_eq!(
+            apply_func_to_block(&blocks("(A:B | A:C)"), 0, QueryFunc::Avg)
+                .as_deref(),
+            Some("avg(A:B | A:C)")
+        );
+        assert_eq!(
+            apply_func_to_block(&blocks("(A:B | A:C)"), 4, QueryFunc::Avg)
+                .as_deref(),
+            Some("avg(A:B | A:C)")
+        );
+        assert_eq!(
+            apply_func_to_block(&blocks("(A:B | A:C)"), 0, QueryFunc::Paren)
+                .as_deref(),
+            Some("((A:B | A:C))")
+        );
+        assert_eq!(
+            apply_func_to_block(&blocks("sum(A:B)"), 0, QueryFunc::Avg)
+                .as_deref(),
+            Some("avg(sum(A:B))")
+        );
+        assert_eq!(
+            apply_func_to_block(&blocks("sum(A:B)"), 2, QueryFunc::Avg)
+                .as_deref(),
+            Some("avg(sum(A:B))")
+        );
+        assert_eq!(
+            apply_func_to_block(&blocks("sum(A:B)"), 0, QueryFunc::Paren)
+                .as_deref(),
+            Some("(sum(A:B))")
+        );
+        assert_eq!(
+            apply_func_to_block(&blocks("A:B & C:D"), 1, QueryFunc::Sum),
+            None
+        );
+        assert_eq!(apply_func_to_block(&blocks("A:B"), 0, QueryFunc::Id), None);
     }
 
     #[test]
@@ -3132,7 +3323,8 @@ mod ui_prefs_tests {
     use crate::model::pane_layout::PaneSplit;
     use crate::model::preview::{FocusPreviewMode, PreviewKind};
     use crate::model::ui_prefs::{
-        focus_preview_enabled_in, UiPrefsStore, UI_PREFS_FILE,
+        focus_preview_enabled_in, ClickMode, ClickModePrefs, UiPrefsStore,
+        UI_PREFS_FILE,
     };
     use crate::test_support::TempHome;
 
@@ -3261,6 +3453,65 @@ mod ui_prefs_tests {
             .unwrap();
         let clamped_font = UiPrefsStore::load(dir.to_path_buf()).unwrap();
         assert_eq!(clamped_font.data.focus_text_font_size, 28);
+    }
+
+    #[test]
+    fn click_mode_prefs_normalize_roundtrip_and_preserve_legacy_toml() {
+        let dir = TempHome::new("ui-prefs-click-mode");
+        let mut store = UiPrefsStore::load(dir.to_path_buf()).unwrap();
+        assert_eq!(
+            store.data.click_mode,
+            ClickModePrefs {
+                cycle: vec![ClickMode::Replace, ClickMode::Or, ClickMode::And],
+                ctrl: ClickMode::Or,
+                alt: ClickMode::And,
+            }
+        );
+        assert!(!ClickMode::Replace.requires_type());
+        assert!(!ClickMode::Or.requires_type());
+        assert!(!ClickMode::And.requires_type());
+        assert!(!ClickMode::Diff.requires_type());
+        assert!(ClickMode::Nest.requires_type());
+
+        let dirty = ClickModePrefs {
+            cycle: vec![
+                ClickMode::Nest,
+                ClickMode::Or,
+                ClickMode::Nest,
+                ClickMode::Replace,
+            ],
+            ctrl: ClickMode::Diff,
+            alt: ClickMode::Nest,
+        };
+        assert_eq!(
+            dirty.clone().normalized().cycle,
+            vec![ClickMode::Replace, ClickMode::Or, ClickMode::Nest]
+        );
+        let empty = ClickModePrefs {
+            cycle: Vec::new(),
+            ctrl: ClickMode::Or,
+            alt: ClickMode::And,
+        };
+        assert_eq!(empty.normalized().cycle, vec![ClickMode::Replace]);
+
+        store.set_click_mode(dirty).unwrap();
+        let reloaded = UiPrefsStore::load(dir.to_path_buf()).unwrap();
+        assert_eq!(
+            reloaded.data.click_mode.cycle,
+            vec![ClickMode::Replace, ClickMode::Or, ClickMode::Nest]
+        );
+        assert_eq!(reloaded.data.click_mode.ctrl, ClickMode::Diff);
+        assert_eq!(reloaded.data.click_mode.alt, ClickMode::Nest);
+
+        fs::write(
+            dir.join(UI_PREFS_FILE),
+            "show_headers = false\n[click_mode]\ncycle = []\n",
+        )
+        .unwrap();
+        let legacy = UiPrefsStore::load(dir.to_path_buf()).unwrap();
+        assert_eq!(legacy.data.click_mode.cycle, vec![ClickMode::Replace]);
+        assert_eq!(legacy.data.click_mode.ctrl, ClickMode::Or);
+        assert_eq!(legacy.data.click_mode.alt, ClickMode::And);
     }
 }
 

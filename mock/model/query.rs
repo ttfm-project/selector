@@ -2,7 +2,8 @@ use ttfm::autocomplete::{
     fetch_operator_candidates, parse_ttql_context, tokenize_query, TtqlRole,
 };
 use ttfm::query::{
-    parse_nowarn, BasicOp, ComparisonNode, ComparisonOp, Operand,
+    parse_nowarn, AggregationNode, ArithmeticAggOp, BasicOp, ComparisonNode,
+    ComparisonOp, Operand,
 };
 use ttfm::{QueryNode, TagType, TypedTag};
 
@@ -254,12 +255,140 @@ impl QueryBar {
         join_all_or(self.base(), operands)
     }
 
+    pub fn appended_diff(&self, operands: &[String]) -> String {
+        join_all_diff(self.base(), operands)
+    }
+
+    pub fn prepended_nest(&self, operands: &[String]) -> String {
+        join_all_nest(self.base(), operands)
+    }
+
     pub fn is_blank(&self) -> bool {
         self.base().trim() == STAR_QUERY
     }
 
     pub fn joined(&self, operator: &str, operand: &str) -> String {
         join_with(self.base(), operator, operand)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum QueryFunc {
+    #[default]
+    Id,
+    Count,
+    Sum,
+    Avg,
+    Max,
+    Min,
+    Eval,
+    Paren,
+}
+
+impl QueryFunc {
+    pub const ALL: [Self; 8] = [
+        Self::Id,
+        Self::Count,
+        Self::Sum,
+        Self::Avg,
+        Self::Max,
+        Self::Min,
+        Self::Eval,
+        Self::Paren,
+    ];
+
+    pub fn next(self) -> Self {
+        let idx = Self::ALL.iter().position(|f| *f == self).unwrap_or(0);
+        Self::ALL[(idx + 1) % Self::ALL.len()]
+    }
+
+    pub fn requires_type(self) -> bool {
+        matches!(self, Self::Sum | Self::Avg | Self::Max | Self::Min)
+    }
+
+    pub fn button_label(self) -> &'static str {
+        match self {
+            Self::Id => "id",
+            Self::Count => "n",
+            Self::Sum => "Σ",
+            Self::Avg => "μ",
+            Self::Max => "⤒",
+            Self::Min => "⤓",
+            Self::Eval => "q",
+            Self::Paren => "()",
+        }
+    }
+
+    pub fn menu_label(self) -> &'static str {
+        match self {
+            Self::Id => "id (無し)",
+            Self::Count => "n (count)",
+            Self::Sum => "Σ (sum)",
+            Self::Avg => "μ (avg)",
+            Self::Max => "⤒ (max)",
+            Self::Min => "⤓ (min)",
+            Self::Eval => "q (Eval)",
+            Self::Paren => "() (括弧)",
+        }
+    }
+
+    pub fn open_token(self) -> Option<&'static str> {
+        match self {
+            Self::Id => None,
+            Self::Count => Some("count("),
+            Self::Sum => Some("sum("),
+            Self::Avg => Some("avg("),
+            Self::Max => Some("max("),
+            Self::Min => Some("min("),
+            Self::Eval => Some("q("),
+            Self::Paren => Some("("),
+        }
+    }
+
+    pub fn from_open_token(token: &str) -> Option<Self> {
+        match token {
+            "count(" => Some(Self::Count),
+            "sum(" => Some(Self::Sum),
+            "avg(" => Some(Self::Avg),
+            "max(" => Some(Self::Max),
+            "min(" => Some(Self::Min),
+            "q(" => Some(Self::Eval),
+            "(" => Some(Self::Paren),
+            _ => None,
+        }
+    }
+
+    pub fn block_open_display(self) -> &'static str {
+        match self {
+            Self::Id => "",
+            Self::Count => "n(",
+            Self::Sum => "Σ(",
+            Self::Avg => "μ(",
+            Self::Max => "⤒(",
+            Self::Min => "⤓(",
+            Self::Eval => "q(",
+            Self::Paren => "(",
+        }
+    }
+
+    pub fn apply(self, expr: &str) -> String {
+        match self.open_token() {
+            Some(open) => format!("{open}{expr})"),
+            None => expr.to_string(),
+        }
+    }
+
+    pub fn display_chip(self, base: &str) -> String {
+        match self {
+            Self::Id => base.to_string(),
+            Self::Count => format!("n({base})"),
+            Self::Sum => format!("Σ({base})"),
+            Self::Avg => format!("μ({base})"),
+            Self::Max => format!("⤒({base})"),
+            Self::Min => format!("⤓({base})"),
+            Self::Eval => format!("q({base})"),
+            Self::Paren => format!("({base})"),
+        }
     }
 }
 
@@ -291,16 +420,35 @@ pub fn partial_type(text: &str) -> Option<&str> {
     }
 }
 
+const FUNC_OPENS: [&str; 6] = ["count(", "sum(", "avg(", "max(", "min(", "q("];
+
 pub fn is_operator(token: &str) -> bool {
     matches!(token, "&" | "|" | "-" | "-:" | "&:")
 }
 
+pub fn is_func_open(token: &str) -> bool {
+    FUNC_OPENS.contains(&token)
+}
+
+pub fn is_open_paren(token: &str) -> bool {
+    token == "(" || is_func_open(token)
+}
+
 pub fn is_paren(token: &str) -> bool {
-    matches!(token, "(" | ")")
+    is_open_paren(token) || token == ")"
 }
 
 fn is_operand(token: &str) -> bool {
     !is_operator(token) && !is_paren(token)
+}
+
+fn strip_open_prefix(rest: &str) -> Option<(&'static str, &str)> {
+    if let Some(tail) = rest.strip_prefix('(') {
+        return Some(("(", tail));
+    }
+    FUNC_OPENS
+        .into_iter()
+        .find_map(|open| rest.strip_prefix(open).map(|tail| (open, tail)))
 }
 
 fn surplus_closing_parens(token: &str) -> usize {
@@ -329,8 +477,8 @@ fn surplus_closing_parens(token: &str) -> usize {
 
 fn split_parens(token: &str, output: &mut Vec<String>) {
     let mut rest = token;
-    while let Some(tail) = rest.strip_prefix('(') {
-        output.push("(".to_string());
+    while let Some((open, tail)) = strip_open_prefix(rest) {
+        output.push(open.to_string());
         rest = tail;
     }
     let closing = surplus_closing_parens(rest);
@@ -410,7 +558,8 @@ pub fn join_blocks(tokens: &[String]) -> String {
     }
     let mut text = String::new();
     for (index, token) in tokens.iter().enumerate() {
-        let tight = index == 0 || tokens[index - 1] == "(" || token == ")";
+        let prev_open = index > 0 && is_open_paren(&tokens[index - 1]);
+        let tight = index == 0 || prev_open || token == ")";
         if !tight {
             text.push(' ');
         }
@@ -492,9 +641,123 @@ pub fn join_all_or(query: &str, operands: &[String]) -> String {
     format!("{base} | {right}")
 }
 
+fn is_projection_or_nest_node(node: &QueryNode) -> bool {
+    match node {
+        QueryNode::Nest(_) => true,
+        QueryNode::And(children) => {
+            children.iter().any(is_projection_or_nest_node)
+        }
+        QueryNode::Or(children) => {
+            !children.is_empty()
+                && children.iter().all(is_projection_or_nest_node)
+        }
+        QueryNode::Difference(left, _) => is_projection_or_nest_node(left),
+        _ => false,
+    }
+}
+
+pub fn is_projection_or_nest_expr(expr: &str) -> bool {
+    let trimmed = expr.trim();
+    if trimmed.is_empty() || trimmed == STAR_QUERY {
+        return false;
+    }
+    let Ok(node) = parse_nowarn(trimmed) else {
+        return false;
+    };
+    is_projection_or_nest_node(&node)
+}
+
+pub fn join_diff(query: &str, operand: &str) -> String {
+    let left = normalized(query);
+    let right = operand.trim();
+    let op = if is_projection_or_nest_expr(left)
+        && is_projection_or_nest_expr(right)
+    {
+        "-:"
+    } else {
+        "-"
+    };
+    format!("{left} {op} {right}")
+}
+
+pub fn join_all_diff(query: &str, operands: &[String]) -> String {
+    let base = normalized(query);
+    if operands.is_empty() {
+        return base.to_string();
+    }
+    operands
+        .iter()
+        .fold(base.to_string(), |acc, operand| join_diff(&acc, operand))
+}
+
+pub fn join_nest(query: &str, left_proj: &str) -> String {
+    let right = query.trim();
+    let left = left_proj.trim();
+    if right.is_empty() || right == STAR_QUERY {
+        return left.to_string();
+    }
+    let mut tokens = blocks(right);
+    let mut depth = 0i32;
+    let mut has_top_set_op = false;
+    let mut last_nest = None;
+    for (idx, token) in tokens.iter().enumerate() {
+        depth += paren_delta(token);
+        if depth != 0 {
+            continue;
+        }
+        match token.as_str() {
+            "&:" => last_nest = Some(idx),
+            "&" | "|" | "-" | "-:" => has_top_set_op = true,
+            _ => {}
+        }
+    }
+    if has_top_set_op {
+        return format!("{left} &: ({right})");
+    }
+    if let Some(idx) = last_nest {
+        tokens.insert(idx + 1, left.to_string());
+        tokens.insert(idx + 2, "&:".to_string());
+        return join_blocks(&tokens);
+    }
+    format!("{left} &: {right}")
+}
+
+pub fn join_all_nest(query: &str, operands: &[String]) -> String {
+    let base = normalized(query);
+    operands
+        .iter()
+        .fold(base.to_string(), |acc, operand| join_nest(&acc, operand))
+}
+
+pub fn apply_func_to_block(
+    tokens: &[String],
+    index: usize,
+    func: QueryFunc,
+) -> Option<String> {
+    let open_tok = func.open_token()?;
+    let token = tokens.get(index)?.as_str();
+    if is_operator(token) {
+        return None;
+    }
+    let mut next = tokens.to_vec();
+    if is_paren(token) {
+        let partner = partner_of(tokens, index)?;
+        let (open_idx, close_idx) = (index.min(partner), index.max(partner));
+        if tokens[open_idx] == "(" && func != QueryFunc::Paren {
+            next[open_idx] = open_tok.to_string();
+        } else {
+            next.insert(close_idx + 1, ")".to_string());
+            next.insert(open_idx, open_tok.to_string());
+        }
+        return Some(join_blocks(&next));
+    }
+    next[index] = func.apply(token);
+    Some(join_blocks(&next))
+}
+
 fn partner_of(tokens: &[String], index: usize) -> Option<usize> {
     let mut depth = 0i32;
-    if tokens[index] == "(" {
+    if is_open_paren(&tokens[index]) {
         for (i, token) in tokens.iter().enumerate().skip(index) {
             depth += paren_delta(token);
             if depth == 0 {
@@ -513,10 +776,12 @@ fn partner_of(tokens: &[String], index: usize) -> Option<usize> {
 }
 
 fn paren_delta(token: &str) -> i32 {
-    match token {
-        "(" => 1,
-        ")" => -1,
-        _ => 0,
+    if is_open_paren(token) {
+        1
+    } else if token == ")" {
+        -1
+    } else {
+        0
     }
 }
 
@@ -557,15 +822,20 @@ fn normalize_once(tokens: &mut Vec<String>) -> bool {
         let token = tokens[index].as_str();
         let previous = index.checked_sub(1).map(|i| tokens[i].as_str());
         let next = tokens.get(index + 1).map(String::as_str);
+        let prev_is_open = previous.is_some_and(is_open_paren);
         let dangling_operator = is_operator(token)
-            && (matches!(previous, None | Some("("))
+            && (previous.is_none()
+                || prev_is_open
                 || matches!(next, None | Some(")"))
                 || next.is_some_and(is_operator));
         if dangling_operator {
             tokens.remove(index);
             return true;
         }
-        if token == "(" && next == Some(")") {
+        let empty_non_count = (token == "("
+            || (is_func_open(token) && token != "count("))
+            && next == Some(")");
+        if empty_non_count {
             tokens.drain(index..=index + 1);
             return true;
         }
@@ -585,7 +855,8 @@ fn insert_implicit_and(tokens: &mut Vec<String>) {
     let mut index = 0;
     while index + 1 < tokens.len() {
         let closes = is_operand(&tokens[index]) || tokens[index] == ")";
-        let opens = is_operand(&tokens[index + 1]) || tokens[index + 1] == "(";
+        let opens =
+            is_operand(&tokens[index + 1]) || is_open_paren(&tokens[index + 1]);
         if closes && opens {
             tokens.insert(index + 1, "&".to_string());
             index += 1;
@@ -607,12 +878,15 @@ fn delete_operand(tokens: &mut Vec<String>, index: usize) {
     let next = tokens.get(index + 1).cloned();
     let previous = previous.as_deref();
     let next = next.as_deref();
-    let starts_group = matches!(previous, None | Some("("));
+    let starts_group =
+        previous.is_none() || previous.is_some_and(is_open_paren);
     if starts_group && matches!(next, Some("-" | "-:")) {
         tokens[index] = STAR_QUERY.to_string();
         return;
     }
-    if (starts_group || previous == Some("|")) && next == Some("&") {
+    if (starts_group || previous == Some("|"))
+        && matches!(next, Some("&" | "&:"))
+    {
         tokens.drain(index..=index + 1);
         return;
     }
@@ -649,6 +923,7 @@ pub enum ChipQueryRole {
     Or,
     And,
     Not,
+    Nest,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -660,6 +935,35 @@ pub struct QueryChipStates {
     pub or_types: Vec<TagType>,
     pub and_types: Vec<TagType>,
     pub not_types: Vec<TagType>,
+    pub nest_types: Vec<TagType>,
+    pub func_tags: Vec<(QueryFunc, TypedTag, ChipQueryRole)>,
+    pub func_types: Vec<(QueryFunc, TagType, ChipQueryRole)>,
+}
+
+fn pick_role_priority<T: PartialEq>(
+    entries: &[(QueryFunc, T, ChipQueryRole)],
+    func: QueryFunc,
+    key: &T,
+) -> Option<ChipQueryRole> {
+    let mut best: Option<ChipQueryRole> = None;
+    for (entry_func, entry_key, role) in entries {
+        if *entry_func != func || entry_key != key {
+            continue;
+        }
+        best = match (best, role) {
+            (Some(ChipQueryRole::Or), _) | (_, ChipQueryRole::Or) => {
+                Some(ChipQueryRole::Or)
+            }
+            (Some(ChipQueryRole::And), _) | (_, ChipQueryRole::And) => {
+                Some(ChipQueryRole::And)
+            }
+            (Some(ChipQueryRole::Not), _) | (_, ChipQueryRole::Not) => {
+                Some(ChipQueryRole::Not)
+            }
+            (_, ChipQueryRole::Nest) => Some(ChipQueryRole::Nest),
+        };
+    }
+    best
 }
 
 impl QueryChipStates {
@@ -668,7 +972,11 @@ impl QueryChipStates {
             || !self.not_tags.is_empty()
             || !self.and_types.is_empty()
             || !self.not_types.is_empty()
+            || !self.nest_types.is_empty()
+            || !self.func_tags.is_empty()
+            || !self.func_types.is_empty()
     }
+
     pub fn tag_role(&self, tag: &TypedTag) -> Option<ChipQueryRole> {
         if self.or_tags.contains(tag) {
             Some(ChipQueryRole::Or)
@@ -688,8 +996,34 @@ impl QueryChipStates {
             Some(ChipQueryRole::And)
         } else if self.not_types.contains(tag_type) {
             Some(ChipQueryRole::Not)
+        } else if self.nest_types.contains(tag_type) {
+            Some(ChipQueryRole::Nest)
         } else {
             None
+        }
+    }
+
+    pub fn tag_role_for(
+        &self,
+        func: QueryFunc,
+        tag: &TypedTag,
+    ) -> Option<ChipQueryRole> {
+        if func == QueryFunc::Id {
+            self.tag_role(tag)
+        } else {
+            pick_role_priority(&self.func_tags, func, tag)
+        }
+    }
+
+    pub fn type_role_for(
+        &self,
+        func: QueryFunc,
+        tag_type: &TagType,
+    ) -> Option<ChipQueryRole> {
+        if func == QueryFunc::Id {
+            self.type_role(tag_type)
+        } else {
+            pick_role_priority(&self.func_types, func, tag_type)
         }
     }
 
@@ -698,6 +1032,7 @@ impl QueryChipStates {
             ChipQueryRole::Or => &mut self.or_tags,
             ChipQueryRole::And => &mut self.and_tags,
             ChipQueryRole::Not => &mut self.not_tags,
+            ChipQueryRole::Nest => return,
         };
         push_unique(target, tag);
     }
@@ -707,8 +1042,30 @@ impl QueryChipStates {
             ChipQueryRole::Or => &mut self.or_types,
             ChipQueryRole::And => &mut self.and_types,
             ChipQueryRole::Not => &mut self.not_types,
+            ChipQueryRole::Nest => &mut self.nest_types,
         };
         push_unique(target, tag_type);
+    }
+
+    fn push_func_tag(
+        &mut self,
+        func: QueryFunc,
+        tag: TypedTag,
+        role: ChipQueryRole,
+    ) {
+        if role == ChipQueryRole::Nest {
+            return;
+        }
+        push_unique(&mut self.func_tags, (func, tag, role));
+    }
+
+    fn push_func_type(
+        &mut self,
+        func: QueryFunc,
+        tag_type: TagType,
+        role: ChipQueryRole,
+    ) {
+        push_unique(&mut self.func_types, (func, tag_type, role));
     }
 }
 
@@ -769,12 +1126,17 @@ fn parsed_chip_from_node(node: &QueryNode) -> Option<ParsedChip> {
     }
 }
 
-fn collect_or_token_indices(
+struct TopOps<'a> {
+    seps: Vec<(usize, &'a str)>,
+    ands: Vec<usize>,
+    nests: Vec<usize>,
+}
+
+fn strip_outer_parens(
     tokens: &[String],
     mut start: usize,
     mut end: usize,
-    out: &mut Vec<usize>,
-) {
+) -> (usize, usize) {
     while start + 1 < end && tokens[start] == "(" {
         if partner_of(tokens, start) != Some(end - 1) {
             break;
@@ -782,35 +1144,69 @@ fn collect_or_token_indices(
         start += 1;
         end -= 1;
     }
-    if start >= end {
-        return;
-    }
+    (start, end)
+}
+
+fn scan_top_ops(tokens: &[String], start: usize, end: usize) -> TopOps<'_> {
     let mut depth = 0i32;
-    let mut seps = Vec::new();
-    let mut has_and = false;
+    let mut ops = TopOps {
+        seps: Vec::new(),
+        ands: Vec::new(),
+        nests: Vec::new(),
+    };
     for (idx, token) in tokens.iter().enumerate().take(end).skip(start) {
         depth += paren_delta(token);
         if depth != 0 {
             continue;
         }
         match token.as_str() {
-            "|" | "-" | "-:" => seps.push((idx, token.as_str())),
-            "&" | "&:" => has_and = true,
+            "|" | "-" | "-:" => ops.seps.push((idx, token.as_str())),
+            "&" => ops.ands.push(idx),
+            "&:" => ops.nests.push(idx),
             _ => {}
         }
     }
-    if !seps.is_empty() {
-        collect_or_token_indices(tokens, start, seps[0].0, out);
-        for pair_idx in 0..seps.len() {
-            let (op_idx, op) = seps[pair_idx];
-            let seg_end = seps.get(pair_idx + 1).map_or(end, |(next, _)| *next);
+    ops
+}
+
+fn visit_and_segments(
+    start: usize,
+    end: usize,
+    op_indices: &[usize],
+    mut visit: impl FnMut(usize, usize),
+) {
+    let mut seg_start = start;
+    for &idx in op_indices {
+        visit(seg_start, idx);
+        seg_start = idx + 1;
+    }
+    visit(seg_start, end);
+}
+
+fn collect_or_token_indices(
+    tokens: &[String],
+    start: usize,
+    end: usize,
+    out: &mut Vec<usize>,
+) {
+    let (start, end) = strip_outer_parens(tokens, start, end);
+    if start >= end {
+        return;
+    }
+    let ops = scan_top_ops(tokens, start, end);
+    if !ops.seps.is_empty() {
+        collect_or_token_indices(tokens, start, ops.seps[0].0, out);
+        for pair_idx in 0..ops.seps.len() {
+            let (op_idx, op) = ops.seps[pair_idx];
+            let seg_end =
+                ops.seps.get(pair_idx + 1).map_or(end, |(next, _)| *next);
             if op == "|" {
                 collect_or_token_indices(tokens, op_idx + 1, seg_end, out);
             }
         }
         return;
     }
-    if has_and {
+    if !ops.ands.is_empty() || !ops.nests.is_empty() {
         return;
     }
     if start + 1 == end {
@@ -818,11 +1214,186 @@ fn collect_or_token_indices(
     }
 }
 
-fn remove_or_matching(query: &str, matches: impl Fn(&str) -> bool) -> String {
+fn collect_and_token_indices(
+    tokens: &[String],
+    start: usize,
+    end: usize,
+    out: &mut Vec<usize>,
+) {
+    collect_and_indices_inner(tokens, start, end, false, out);
+}
+
+fn collect_and_indices_inner(
+    tokens: &[String],
+    start: usize,
+    end: usize,
+    in_and: bool,
+    out: &mut Vec<usize>,
+) {
+    let (start, end) = strip_outer_parens(tokens, start, end);
+    if start >= end {
+        return;
+    }
+    let ops = scan_top_ops(tokens, start, end);
+    if !ops.seps.is_empty() {
+        collect_and_indices_inner(tokens, start, ops.seps[0].0, in_and, out);
+        for pair_idx in 0..ops.seps.len() {
+            let (op_idx, op) = ops.seps[pair_idx];
+            let seg_end =
+                ops.seps.get(pair_idx + 1).map_or(end, |(next, _)| *next);
+            if op == "|" {
+                collect_and_indices_inner(
+                    tokens,
+                    op_idx + 1,
+                    seg_end,
+                    in_and,
+                    out,
+                );
+            }
+        }
+        return;
+    }
+    if !ops.ands.is_empty() {
+        visit_and_segments(start, end, &ops.ands, |s, e| {
+            collect_and_indices_inner(tokens, s, e, true, out);
+        });
+        return;
+    }
+    if !ops.nests.is_empty() {
+        let last = *ops.nests.last().unwrap_or(&start);
+        collect_and_indices_inner(tokens, last + 1, end, in_and, out);
+        return;
+    }
+    if in_and && start + 1 == end {
+        out.push(start);
+    }
+}
+
+fn collect_diff_rhs_indices(
+    tokens: &[String],
+    start: usize,
+    end: usize,
+    out: &mut Vec<usize>,
+) {
+    let (start, end) = strip_outer_parens(tokens, start, end);
+    if start >= end {
+        return;
+    }
+    let ops = scan_top_ops(tokens, start, end);
+    if !ops.seps.is_empty() {
+        collect_diff_rhs_indices(tokens, start, ops.seps[0].0, out);
+        for pair_idx in 0..ops.seps.len() {
+            let (op_idx, _) = ops.seps[pair_idx];
+            let seg_end =
+                ops.seps.get(pair_idx + 1).map_or(end, |(next, _)| *next);
+            collect_diff_rhs_indices(tokens, op_idx + 1, seg_end, out);
+        }
+        return;
+    }
+    if !ops.ands.is_empty() {
+        visit_and_segments(start, end, &ops.ands, |s, e| {
+            collect_diff_rhs_indices(tokens, s, e, out);
+        });
+        return;
+    }
+    if !ops.nests.is_empty() {
+        let last = *ops.nests.last().unwrap_or(&start);
+        collect_diff_rhs_indices(tokens, last + 1, end, out);
+        return;
+    }
+    if start + 1 == end {
+        out.push(start);
+    }
+}
+
+fn collect_diff_token_indices(
+    tokens: &[String],
+    start: usize,
+    end: usize,
+    out: &mut Vec<usize>,
+) {
+    let (start, end) = strip_outer_parens(tokens, start, end);
+    if start >= end {
+        return;
+    }
+    let ops = scan_top_ops(tokens, start, end);
+    if !ops.seps.is_empty() {
+        collect_diff_token_indices(tokens, start, ops.seps[0].0, out);
+        for pair_idx in 0..ops.seps.len() {
+            let (op_idx, op) = ops.seps[pair_idx];
+            let seg_end =
+                ops.seps.get(pair_idx + 1).map_or(end, |(next, _)| *next);
+            if op == "|" {
+                collect_diff_token_indices(tokens, op_idx + 1, seg_end, out);
+            } else {
+                collect_diff_rhs_indices(tokens, op_idx + 1, seg_end, out);
+            }
+        }
+        return;
+    }
+    if !ops.ands.is_empty() {
+        visit_and_segments(start, end, &ops.ands, |s, e| {
+            collect_diff_token_indices(tokens, s, e, out);
+        });
+        return;
+    }
+    if !ops.nests.is_empty() {
+        let last = *ops.nests.last().unwrap_or(&start);
+        collect_diff_token_indices(tokens, last + 1, end, out);
+    }
+}
+
+fn collect_nest_token_indices(
+    tokens: &[String],
+    start: usize,
+    end: usize,
+    out: &mut Vec<usize>,
+) {
+    let (start, end) = strip_outer_parens(tokens, start, end);
+    if start >= end {
+        return;
+    }
+    let ops = scan_top_ops(tokens, start, end);
+    if !ops.seps.is_empty() {
+        collect_nest_token_indices(tokens, start, ops.seps[0].0, out);
+        for pair_idx in 0..ops.seps.len() {
+            let (op_idx, op) = ops.seps[pair_idx];
+            let seg_end =
+                ops.seps.get(pair_idx + 1).map_or(end, |(next, _)| *next);
+            if op == "|" {
+                collect_nest_token_indices(tokens, op_idx + 1, seg_end, out);
+            }
+        }
+        return;
+    }
+    if !ops.ands.is_empty() {
+        visit_and_segments(start, end, &ops.ands, |s, e| {
+            collect_nest_token_indices(tokens, s, e, out);
+        });
+        return;
+    }
+    if ops.nests.is_empty() {
+        return;
+    }
+    let mut seg_start = start;
+    for &nest_idx in &ops.nests {
+        let (s, e) = strip_outer_parens(tokens, seg_start, nest_idx);
+        if s + 1 == e {
+            out.push(s);
+        }
+        seg_start = nest_idx + 1;
+    }
+}
+
+fn remove_matching_with(
+    query: &str,
+    collect: fn(&[String], usize, usize, &mut Vec<usize>),
+    matches: impl Fn(&str) -> bool,
+) -> String {
     let mut tokens = blocks(query);
     loop {
         let mut indices = Vec::new();
-        collect_or_token_indices(&tokens, 0, tokens.len(), &mut indices);
+        collect(&tokens, 0, tokens.len(), &mut indices);
         let Some(hit) =
             indices.into_iter().rev().find(|&idx| matches(&tokens[idx]))
         else {
@@ -837,22 +1408,406 @@ fn remove_or_matching(query: &str, matches: impl Fn(&str) -> bool) -> String {
     join_blocks(&tokens)
 }
 
+fn token_matches_tag(token: &str, target: &TypedTag) -> bool {
+    let Ok(node) = parse_nowarn(token) else {
+        return false;
+    };
+    matches!(
+        parsed_chip_from_node(&node),
+        Some(ParsedChip::Tag(tag)) if &tag == target
+    )
+}
+
+fn token_matches_type(token: &str, target: &TagType) -> bool {
+    let Ok(node) = parse_nowarn(token) else {
+        return false;
+    };
+    matches!(
+        parsed_chip_from_node(&node),
+        Some(ParsedChip::Type(ty)) if &ty == target
+    )
+}
+
 pub fn remove_or_tag(query: &str, target: &TypedTag) -> String {
-    remove_or_matching(query, |token| {
-        let Ok(node) = parse_nowarn(token) else {
-            return false;
-        };
-        matches!(parsed_chip_from_node(&node), Some(ParsedChip::Tag(tag)) if &tag == target)
+    remove_matching_with(query, collect_or_token_indices, |token| {
+        token_matches_tag(token, target)
     })
 }
 
 pub fn remove_or_type(query: &str, target: &TagType) -> String {
-    remove_or_matching(query, |token| {
-        let Ok(node) = parse_nowarn(token) else {
-            return false;
-        };
-        matches!(parsed_chip_from_node(&node), Some(ParsedChip::Type(ty)) if &ty == target)
+    remove_matching_with(query, collect_or_token_indices, |token| {
+        token_matches_type(token, target)
     })
+}
+
+pub fn remove_and_tag(query: &str, target: &TypedTag) -> String {
+    remove_matching_with(query, collect_and_token_indices, |token| {
+        token_matches_tag(token, target)
+    })
+}
+
+pub fn remove_and_type(query: &str, target: &TagType) -> String {
+    remove_matching_with(query, collect_and_token_indices, |token| {
+        token_matches_type(token, target)
+    })
+}
+
+pub fn remove_diff_tag(query: &str, target: &TypedTag) -> String {
+    remove_matching_with(query, collect_diff_token_indices, |token| {
+        token_matches_tag(token, target)
+    })
+}
+
+pub fn remove_diff_type(query: &str, target: &TagType) -> String {
+    remove_matching_with(query, collect_diff_token_indices, |token| {
+        token_matches_type(token, target)
+    })
+}
+
+pub fn remove_nest_type(query: &str, target: &TagType) -> String {
+    remove_matching_with(query, collect_nest_token_indices, |token| {
+        token_matches_type(token, target)
+    })
+}
+
+fn maybe_push_func_span(
+    tokens: &[String],
+    start: usize,
+    end: usize,
+    out: &mut Vec<(usize, usize)>,
+) {
+    if start + 2 < end
+        && is_open_paren(&tokens[start])
+        && partner_of(tokens, start) == Some(end - 1)
+    {
+        out.push((start, end - 1));
+    }
+}
+
+fn collect_func_or(
+    tokens: &[String],
+    start: usize,
+    end: usize,
+    out: &mut Vec<(usize, usize)>,
+) {
+    let (start, end) = strip_outer_parens(tokens, start, end);
+    if start >= end {
+        return;
+    }
+    let ops = scan_top_ops(tokens, start, end);
+    if !ops.seps.is_empty() {
+        collect_func_or(tokens, start, ops.seps[0].0, out);
+        for pair_idx in 0..ops.seps.len() {
+            let (op_idx, op) = ops.seps[pair_idx];
+            let seg_end =
+                ops.seps.get(pair_idx + 1).map_or(end, |(next, _)| *next);
+            if op == "|" {
+                collect_func_or(tokens, op_idx + 1, seg_end, out);
+            }
+        }
+        return;
+    }
+    if !ops.ands.is_empty() {
+        return;
+    }
+    if !ops.nests.is_empty() {
+        let last = *ops.nests.last().unwrap_or(&start);
+        collect_func_or(tokens, last + 1, end, out);
+        return;
+    }
+    maybe_push_func_span(tokens, start, end, out);
+}
+
+fn collect_func_and(
+    tokens: &[String],
+    start: usize,
+    end: usize,
+    in_and: bool,
+    out: &mut Vec<(usize, usize)>,
+) {
+    let (start, end) = strip_outer_parens(tokens, start, end);
+    if start >= end {
+        return;
+    }
+    let ops = scan_top_ops(tokens, start, end);
+    if !ops.seps.is_empty() {
+        collect_func_and(tokens, start, ops.seps[0].0, in_and, out);
+        for pair_idx in 0..ops.seps.len() {
+            let (op_idx, op) = ops.seps[pair_idx];
+            let seg_end =
+                ops.seps.get(pair_idx + 1).map_or(end, |(next, _)| *next);
+            if op == "|" {
+                collect_func_and(tokens, op_idx + 1, seg_end, in_and, out);
+            }
+        }
+        return;
+    }
+    if !ops.ands.is_empty() {
+        visit_and_segments(start, end, &ops.ands, |s, e| {
+            collect_func_and(tokens, s, e, true, out);
+        });
+        return;
+    }
+    if !ops.nests.is_empty() {
+        let last = *ops.nests.last().unwrap_or(&start);
+        collect_func_and(tokens, last + 1, end, in_and, out);
+        return;
+    }
+    if in_and {
+        maybe_push_func_span(tokens, start, end, out);
+    }
+}
+
+fn collect_func_diff_rhs(
+    tokens: &[String],
+    start: usize,
+    end: usize,
+    out: &mut Vec<(usize, usize)>,
+) {
+    let (start, end) = strip_outer_parens(tokens, start, end);
+    if start >= end {
+        return;
+    }
+    let ops = scan_top_ops(tokens, start, end);
+    if !ops.seps.is_empty() {
+        collect_func_diff_rhs(tokens, start, ops.seps[0].0, out);
+        for pair_idx in 0..ops.seps.len() {
+            let (op_idx, _) = ops.seps[pair_idx];
+            let seg_end =
+                ops.seps.get(pair_idx + 1).map_or(end, |(next, _)| *next);
+            collect_func_diff_rhs(tokens, op_idx + 1, seg_end, out);
+        }
+        return;
+    }
+    if !ops.ands.is_empty() {
+        visit_and_segments(start, end, &ops.ands, |s, e| {
+            collect_func_diff_rhs(tokens, s, e, out);
+        });
+        return;
+    }
+    if !ops.nests.is_empty() {
+        let last = *ops.nests.last().unwrap_or(&start);
+        collect_func_diff_rhs(tokens, last + 1, end, out);
+        return;
+    }
+    maybe_push_func_span(tokens, start, end, out);
+}
+
+fn collect_func_diff(
+    tokens: &[String],
+    start: usize,
+    end: usize,
+    out: &mut Vec<(usize, usize)>,
+) {
+    let (start, end) = strip_outer_parens(tokens, start, end);
+    if start >= end {
+        return;
+    }
+    let ops = scan_top_ops(tokens, start, end);
+    if !ops.seps.is_empty() {
+        collect_func_diff(tokens, start, ops.seps[0].0, out);
+        for pair_idx in 0..ops.seps.len() {
+            let (op_idx, op) = ops.seps[pair_idx];
+            let seg_end =
+                ops.seps.get(pair_idx + 1).map_or(end, |(next, _)| *next);
+            if op == "|" {
+                collect_func_diff(tokens, op_idx + 1, seg_end, out);
+            } else {
+                collect_func_diff_rhs(tokens, op_idx + 1, seg_end, out);
+            }
+        }
+        return;
+    }
+    if !ops.ands.is_empty() {
+        visit_and_segments(start, end, &ops.ands, |s, e| {
+            collect_func_diff(tokens, s, e, out);
+        });
+        return;
+    }
+    if !ops.nests.is_empty() {
+        let last = *ops.nests.last().unwrap_or(&start);
+        collect_func_diff(tokens, last + 1, end, out);
+    }
+}
+
+fn collect_func_nest(
+    tokens: &[String],
+    start: usize,
+    end: usize,
+    out: &mut Vec<(usize, usize)>,
+) {
+    let (start, end) = strip_outer_parens(tokens, start, end);
+    if start >= end {
+        return;
+    }
+    let ops = scan_top_ops(tokens, start, end);
+    if !ops.seps.is_empty() {
+        collect_func_nest(tokens, start, ops.seps[0].0, out);
+        for pair_idx in 0..ops.seps.len() {
+            let (op_idx, op) = ops.seps[pair_idx];
+            let seg_end =
+                ops.seps.get(pair_idx + 1).map_or(end, |(next, _)| *next);
+            if op == "|" {
+                collect_func_nest(tokens, op_idx + 1, seg_end, out);
+            }
+        }
+        return;
+    }
+    if !ops.ands.is_empty() {
+        visit_and_segments(start, end, &ops.ands, |s, e| {
+            collect_func_nest(tokens, s, e, out);
+        });
+        return;
+    }
+    if ops.nests.is_empty() {
+        return;
+    }
+    let mut seg_start = start;
+    for &nest_idx in &ops.nests {
+        let (s, e) = strip_outer_parens(tokens, seg_start, nest_idx);
+        maybe_push_func_span(tokens, s, e, out);
+        seg_start = nest_idx + 1;
+    }
+}
+
+fn collect_func_spans_for_role(
+    tokens: &[String],
+    role: ChipQueryRole,
+    out: &mut Vec<(usize, usize)>,
+) {
+    match role {
+        ChipQueryRole::Or => collect_func_or(tokens, 0, tokens.len(), out),
+        ChipQueryRole::And => {
+            collect_func_and(tokens, 0, tokens.len(), false, out);
+        }
+        ChipQueryRole::Not => collect_func_diff(tokens, 0, tokens.len(), out),
+        ChipQueryRole::Nest => collect_func_nest(tokens, 0, tokens.len(), out),
+    }
+}
+
+fn delete_span(tokens: &mut Vec<String>, start: usize, end: usize) {
+    if start >= tokens.len() || end >= tokens.len() || end < start {
+        return;
+    }
+    if end > start {
+        tokens.drain(start + 1..=end);
+    }
+    delete_operand(tokens, start);
+    normalize_blocks(tokens);
+}
+
+fn span_matches_func(
+    tokens: &[String],
+    start: usize,
+    end: usize,
+    func: QueryFunc,
+    matches_inner: impl Fn(&str) -> bool,
+) -> bool {
+    let Some(open) = func.open_token() else {
+        return false;
+    };
+    start + 2 == end
+        && tokens[start] == open
+        && tokens[end] == ")"
+        && matches_inner(&tokens[start + 1])
+}
+
+fn remove_func_matching(
+    query: &str,
+    role: ChipQueryRole,
+    func: QueryFunc,
+    matches_inner: impl Fn(&str) -> bool,
+) -> String {
+    if func == QueryFunc::Id {
+        return query.to_string();
+    }
+    let mut tokens = blocks(query);
+    loop {
+        let mut spans = Vec::new();
+        collect_func_spans_for_role(&tokens, role, &mut spans);
+        let hit = spans.into_iter().rev().find(|&(s, e)| {
+            span_matches_func(&tokens, s, e, func, &matches_inner)
+        });
+        let Some((s, e)) = hit else {
+            break;
+        };
+        let before = tokens.clone();
+        delete_span(&mut tokens, s, e);
+        if tokens == before {
+            break;
+        }
+    }
+    join_blocks(&tokens)
+}
+
+pub fn remove_func_tag(
+    query: &str,
+    role: ChipQueryRole,
+    func: QueryFunc,
+    target: &TypedTag,
+) -> String {
+    remove_func_matching(query, role, func, |tok| {
+        token_matches_tag(tok, target)
+    })
+}
+
+pub fn remove_func_type(
+    query: &str,
+    role: ChipQueryRole,
+    func: QueryFunc,
+    target: &TagType,
+) -> String {
+    remove_func_matching(query, role, func, |tok| {
+        token_matches_type(tok, target)
+    })
+}
+
+fn agg_query_func(agg: &AggregationNode) -> (QueryFunc, &QueryNode) {
+    match agg {
+        AggregationNode::Count(inner) => (QueryFunc::Count, inner),
+        AggregationNode::Arithmetic { op, inner } => {
+            let func = match op {
+                ArithmeticAggOp::Sum => QueryFunc::Sum,
+                ArithmeticAggOp::Avg => QueryFunc::Avg,
+                ArithmeticAggOp::Max => QueryFunc::Max,
+                ArithmeticAggOp::Min => QueryFunc::Min,
+            };
+            (func, inner)
+        }
+    }
+}
+
+fn collect_wrapped_node(
+    func: QueryFunc,
+    inner: &QueryNode,
+    role: ChipQueryRole,
+    out: &mut QueryChipStates,
+) {
+    match parsed_chip_from_node(inner) {
+        Some(ParsedChip::Tag(tag)) => out.push_func_tag(func, tag, role),
+        Some(ParsedChip::Type(ty)) => out.push_func_type(func, ty, role),
+        None => {}
+    }
+}
+
+fn collect_nest_operand(
+    operand: &Operand,
+    role: ChipQueryRole,
+    out: &mut QueryChipStates,
+) {
+    match operand {
+        Operand::TypeRef(tag_type) if tag_type.as_str() != "*" => {
+            out.push_type(tag_type.clone(), role);
+        }
+        Operand::Aggregation(agg) => {
+            let (func, inner) = agg_query_func(agg);
+            collect_wrapped_node(func, inner, role, out);
+        }
+        Operand::Query(inner) => {
+            collect_query_chips(inner, role, out);
+        }
+        _ => {}
+    }
 }
 
 fn collect_query_chips(
@@ -869,6 +1824,7 @@ fn collect_query_chips(
         QueryNode::And(children) => {
             let child_role = match role {
                 ChipQueryRole::Not => ChipQueryRole::Not,
+                ChipQueryRole::Nest => ChipQueryRole::Nest,
                 ChipQueryRole::Or | ChipQueryRole::And => ChipQueryRole::And,
             };
             for child in children {
@@ -878,6 +1834,19 @@ fn collect_query_chips(
         QueryNode::Difference(left, right) => {
             collect_query_chips(left, role, out);
             collect_query_chips(right, ChipQueryRole::Not, out);
+        }
+        QueryNode::Nest(nest) if nest.left.is_some() => {
+            if let Some(left) = nest.left.as_deref() {
+                collect_query_chips(left, ChipQueryRole::Nest, out);
+            }
+            collect_nest_operand(&nest.right, role, out);
+        }
+        QueryNode::Aggregation(agg) => {
+            let (func, inner) = agg_query_func(agg);
+            collect_wrapped_node(func, inner, role, out);
+        }
+        QueryNode::Eval(inner) => {
+            collect_wrapped_node(QueryFunc::Eval, inner, role, out);
         }
         QueryNode::Comparison(comparison) => {
             collect_ne_comparison(comparison, out);
@@ -918,8 +1887,10 @@ fn collect_ne_comparison(
 #[cfg(test)]
 mod tests {
     use super::{
-        analyze_query_chips, join_all_or, remove_or_tag, remove_or_type,
-        ChipQueryRole, STAR_QUERY,
+        analyze_query_chips, join_all_or, remove_and_tag, remove_and_type,
+        remove_diff_tag, remove_diff_type, remove_func_tag, remove_func_type,
+        remove_nest_type, remove_or_tag, remove_or_type, ChipQueryRole,
+        QueryFunc, STAR_QUERY,
     };
     use crate::model::tags::parse_tag;
     use ttfm::TagType;
@@ -979,13 +1950,28 @@ mod tests {
             "(project:selector & status:todo) - status:done",
         );
         assert!(and_diff.or_tags.is_empty());
-        assert_eq!(and_diff.and_tags, vec![a.clone(), b]);
+        assert_eq!(and_diff.and_tags, vec![a.clone(), b.clone()]);
         assert_eq!(and_diff.not_tags, vec![c]);
 
         let priority = analyze_query_chips(
             "(project:selector | status:todo) - project:selector",
         );
         assert_eq!(priority.tag_role(&a), Some(ChipQueryRole::Or));
+
+        let t_ext = TagType::from("extension");
+        let t_size = TagType::from("size");
+        let nest_tag = analyze_query_chips("project: &: (status:todo)");
+        assert_eq!(nest_tag.nest_types, vec![t_proj.clone()]);
+        assert_eq!(nest_tag.or_tags, vec![b.clone()]);
+        assert_eq!(nest_tag.type_role(&t_proj), Some(ChipQueryRole::Nest));
+        assert!(nest_tag.has_non_or());
+
+        let nest_chain =
+            analyze_query_chips("project: &: extension: &: sum(size:)");
+        assert_eq!(nest_chain.nest_types, vec![t_proj.clone(), t_ext.clone()]);
+        assert_eq!(nest_chain.type_role(&t_proj), Some(ChipQueryRole::Nest));
+        assert_eq!(nest_chain.type_role(&t_ext), Some(ChipQueryRole::Nest));
+        assert_eq!(nest_chain.type_role(&t_size), None);
     }
 
     #[test]
@@ -1056,6 +2042,151 @@ mod tests {
         assert_eq!(
             remove_or_type("project:* - status:*", &proj),
             "*:* - status:*"
+        );
+    }
+
+    #[test]
+    fn remove_and_diff_and_nest_remove_matching_operands() {
+        let a = parse_tag("a:1").unwrap();
+        let b = parse_tag("b:2").unwrap();
+        let c = parse_tag("c:3").unwrap();
+        let proj = TagType::from("project");
+        let ext = TagType::from("extension");
+        let status = TagType::from("status");
+
+        assert_eq!(remove_and_tag("a:1 & b:2", &a), "b:2");
+        assert_eq!(remove_and_tag("a:1 & b:2", &b), "a:1");
+        assert_eq!(remove_and_tag("a:1 & b:2 & c:3", &b), "a:1 & c:3");
+        assert_eq!(remove_and_tag("(a:1 | b:2) & c:3", &c), "(a:1 | b:2)");
+        assert_eq!(remove_and_tag("a:1 & b:2 | c:3", &a), "b:2 | c:3");
+        assert_eq!(remove_and_type("project: & status:", &proj), "status:");
+
+        assert_eq!(remove_diff_tag("a:1 - b:2", &b), "a:1");
+        assert_eq!(remove_diff_tag("*:* - b:2", &b), STAR_QUERY);
+        assert_eq!(remove_diff_tag("a:1 - b:2 - c:3", &b), "a:1 - c:3");
+        assert_eq!(remove_diff_tag("a:1 - (b:2 | c:3)", &b), "a:1 - c:3");
+        assert_eq!(
+            remove_diff_type("project: -: status:", &status),
+            "project:"
+        );
+
+        assert_eq!(
+            remove_nest_type("project: &: status:todo", &proj),
+            "status:todo"
+        );
+        assert_eq!(
+            remove_nest_type("project: &: extension: &: sum(size:)", &ext),
+            "project: &: sum(size:)"
+        );
+        assert_eq!(
+            remove_nest_type("project: &: extension: &: sum(size:)", &proj),
+            "extension: &: sum(size:)"
+        );
+        assert_eq!(
+            remove_nest_type("a:1 | project: &: status:todo", &proj),
+            "a:1 | status:todo"
+        );
+    }
+
+    #[test]
+    fn analyze_and_remove_func_operands_keep_bare_and_func_distinct() {
+        let todo = parse_tag("status:todo").unwrap();
+        let done = parse_tag("status:done").unwrap();
+        let proj = TagType::from("project");
+        let size = TagType::from("size");
+
+        let mixed = analyze_query_chips("status:todo | count(status:todo)");
+        assert!(mixed.has_non_or());
+        assert_eq!(
+            mixed.tag_role_for(QueryFunc::Id, &todo),
+            Some(ChipQueryRole::Or)
+        );
+        assert_eq!(
+            mixed.tag_role_for(QueryFunc::Count, &todo),
+            Some(ChipQueryRole::Or)
+        );
+
+        let and_q = analyze_query_chips("status:todo & count(status:done)");
+        assert_eq!(
+            and_q.tag_role_for(QueryFunc::Count, &done),
+            Some(ChipQueryRole::And)
+        );
+
+        let diff_q = analyze_query_chips("status:todo - count(status:done)");
+        assert_eq!(
+            diff_q.tag_role_for(QueryFunc::Count, &done),
+            Some(ChipQueryRole::Not)
+        );
+
+        let nest_sum = analyze_query_chips("project: &: sum(size:)");
+        assert_eq!(
+            nest_sum.type_role_for(QueryFunc::Id, &proj),
+            Some(ChipQueryRole::Nest)
+        );
+        assert_eq!(
+            nest_sum.type_role_for(QueryFunc::Sum, &size),
+            Some(ChipQueryRole::Or)
+        );
+
+        let eval_q = analyze_query_chips("q(status:todo)");
+        assert_eq!(
+            eval_q.tag_role_for(QueryFunc::Eval, &todo),
+            Some(ChipQueryRole::Or)
+        );
+
+        assert_eq!(
+            remove_func_tag(
+                "status:todo | count(status:todo)",
+                ChipQueryRole::Or,
+                QueryFunc::Count,
+                &todo,
+            ),
+            "status:todo"
+        );
+        assert_eq!(
+            remove_func_tag(
+                "count(status:todo)",
+                ChipQueryRole::Or,
+                QueryFunc::Count,
+                &todo,
+            ),
+            STAR_QUERY
+        );
+        assert_eq!(
+            remove_func_tag(
+                "status:todo & count(status:done)",
+                ChipQueryRole::And,
+                QueryFunc::Count,
+                &done,
+            ),
+            "status:todo"
+        );
+        assert_eq!(
+            remove_func_tag(
+                "status:todo - count(status:done)",
+                ChipQueryRole::Not,
+                QueryFunc::Count,
+                &done,
+            ),
+            "status:todo"
+        );
+        assert_eq!(
+            remove_func_type(
+                "project: &: sum(size:)",
+                ChipQueryRole::Or,
+                QueryFunc::Sum,
+                &size,
+            ),
+            "project:"
+        );
+        assert_eq!(
+            remove_func_tag(
+                "q(status:todo) | status:todo",
+                ChipQueryRole::Or,
+                QueryFunc::Eval,
+                &todo,
+            ),
+            "status:todo"
         );
     }
 }

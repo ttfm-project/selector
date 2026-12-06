@@ -5,6 +5,7 @@ use ttfm::TypedTag;
 
 use crate::app::{App, Outcome, StageClickOutcome, StageId, Staged};
 use crate::model::drop_plan::{drop_branches, merged};
+use crate::model::query::{apply_func_to_block, QueryFunc};
 use crate::model::stage::tags_query;
 use crate::model::tags::{id_query, item_title, tag_text};
 use crate::ui::dnd::{extract_cut_types, Origin, Payload, Zone};
@@ -32,7 +33,8 @@ pub(crate) fn staged_payload_id(payload: &Payload) -> Option<StageId> {
 pub(crate) fn cut_type_payload_id(payload: &Payload) -> Option<u64> {
     match payload {
         Payload::Type(_, Origin::CutType(id))
-        | Payload::Types(_, Origin::CutType(id)) => Some(*id),
+        | Payload::Types(_, Origin::CutType(id))
+        | Payload::CutOperand(_, id) => Some(*id),
         _ => None,
     }
 }
@@ -47,6 +49,7 @@ pub(crate) fn should_auto_clear_finder_drop(zone: &Zone) -> bool {
         Zone::Side
             | Zone::SideSelected
             | Zone::SideTypeTab
+            | Zone::SideFuncButton
             | Zone::SideFinder
             | Zone::Chip(..)
     )
@@ -204,7 +207,8 @@ impl App {
                 self.delete_block(index)
             }
             Payload::Type(_, Origin::CutType(id))
-            | Payload::Types(_, Origin::CutType(id)) => {
+            | Payload::Types(_, Origin::CutType(id))
+            | Payload::CutOperand(_, id) => {
                 self.side.remove_cut_type(id);
                 Ok(())
             }
@@ -228,6 +232,7 @@ impl App {
             | Payload::Types(..)
             | Payload::Query(_)
             | Payload::Operand(_)
+            | Payload::Func(_)
             | Payload::Favorite(_) => {
                 Err("選択された項目は削除できません".into())
             }
@@ -274,7 +279,11 @@ impl App {
                 self.side.clear_type_selection();
                 self.note(format!("下ペインへ仮置きしました ({count} 件)"));
             }
-            Payload::Query(_) | Payload::Operand(_) | Payload::Favorite(_) => {}
+            Payload::Query(_)
+            | Payload::Operand(_)
+            | Payload::CutOperand(_, _)
+            | Payload::Func(_)
+            | Payload::Favorite(_) => {}
         }
     }
 
@@ -342,7 +351,12 @@ impl App {
                 return self.set_query(&next);
             }
             Payload::Query(query) => return self.set_query(&query),
-            Payload::Operand(operand) => return self.append_query(operand),
+            Payload::Operand(operand) | Payload::CutOperand(operand, _) => {
+                self.append_query(operand)?;
+                self.side.consume_func_oneshot();
+                return Ok(());
+            }
+            Payload::Func(_) => return Ok(()),
             Payload::Favorite(_) => return Err(UNKNOWN_FAVORITE.into()),
             Payload::Items(ids) | Payload::StagedItems(_, ids) => ids,
         };
@@ -367,7 +381,9 @@ impl App {
                 Err("Type はアイテムに付与できません".into())
             }
             Payload::Query(query) => self.set_query(&query),
-            Payload::Operand(_) => Ok(()),
+            Payload::Operand(_)
+            | Payload::CutOperand(_, _)
+            | Payload::Func(_) => Ok(()),
             Payload::Favorite(_) => Err(UNKNOWN_FAVORITE.into()),
         }
     }
@@ -401,8 +417,52 @@ impl App {
             | Payload::Types(..)
             | Payload::Query(_)
             | Payload::Operand(_)
+            | Payload::CutOperand(_, _)
+            | Payload::Func(_)
             | Payload::Favorite(_) => Ok(()),
             other => self.drop_on_items(other, self.inspector_targets()),
+        }
+    }
+
+    fn drop_on_query_block(
+        &mut self,
+        payload: Payload,
+        index: usize,
+    ) -> Outcome {
+        let Payload::Func(func) = payload else {
+            return Ok(());
+        };
+        let tokens = self.query.blocks();
+        let Some(next) = apply_func_to_block(&tokens, index, func) else {
+            return Ok(());
+        };
+        self.set_query(&next)?;
+        self.side.consume_func_oneshot();
+        Ok(())
+    }
+
+    fn drop_on_side_func_button(&mut self, payload: Payload) {
+        let func = self.side.current_func();
+        let expr = match &payload {
+            Payload::Tag(tag, _) => Some(tag_text(tag)),
+            Payload::Tags(tags, _) if !tags.is_empty() => {
+                Some(tags_query(tags))
+            }
+            Payload::Type(ty, _) => Some(format!("{ty}:")),
+            Payload::Types(tys, _) if !tys.is_empty() => Some(
+                tys.iter()
+                    .map(|t| format!("{t}:"))
+                    .collect::<Vec<_>>()
+                    .join(" | "),
+            ),
+            _ => None,
+        };
+        let Some(expr) = expr else {
+            return;
+        };
+        self.side.add_cut_operand(func.apply(&expr));
+        if func != QueryFunc::Id {
+            self.side.consume_func_oneshot();
         }
     }
 
@@ -420,6 +480,9 @@ impl App {
             Zone::Pinned(slot) => self.drop_on_pinned(payload, *slot),
             Zone::Favorites => self.drop_on_favorites(payload),
             Zone::Query => self.drop_on_query(payload),
+            Zone::QueryBlock(index) => {
+                self.drop_on_query_block(payload, *index)
+            }
             Zone::Center => self.drop_on_items(payload, self.targets()),
             Zone::Item(id) => {
                 self.drop_on_items(payload, self.drag_targets(*id))
@@ -430,6 +493,10 @@ impl App {
                 if let Some(types) = extract_cut_types(&payload) {
                     self.side.add_cut_types(types);
                 }
+                Ok(())
+            }
+            Zone::SideFuncButton => {
+                self.drop_on_side_func_button(payload);
                 Ok(())
             }
             Zone::SideFinder => {
@@ -465,7 +532,10 @@ fn payload_query_with(
     favorite: impl FnOnce(usize) -> Option<String>,
 ) -> Option<String> {
     let query = match payload {
-        Payload::Query(query) | Payload::Operand(query) => query.clone(),
+        Payload::Query(query)
+        | Payload::Operand(query)
+        | Payload::CutOperand(query, _) => query.clone(),
+        Payload::Func(_) => return None,
         Payload::Favorite(index) => favorite(*index)?,
         Payload::Tag(tag, _) => tag_text(tag),
         Payload::Tags(tags, _) => tags_query(tags),
@@ -774,5 +844,11 @@ mod tests {
         assert!(should_auto_clear_finder_drop(&Zone::Trash));
         assert!(should_auto_clear_finder_drop(&Zone::Favorites));
         assert!(should_auto_clear_finder_drop(&Zone::Home));
+        assert!(!should_auto_clear_finder_drop(&Zone::SideFuncButton));
+        assert!(should_auto_clear_finder_drop(&Zone::QueryBlock(0)));
+        assert_eq!(
+            cut_type_payload_id(&Payload::CutOperand("sum(size:)".into(), 12)),
+            Some(12)
+        );
     }
 }

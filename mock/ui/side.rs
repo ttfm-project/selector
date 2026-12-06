@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use relm4::gtk;
 use relm4::gtk::gdk;
+use relm4::gtk::gio;
 use relm4::gtk::glib;
 use relm4::gtk::graphene;
 use relm4::gtk::prelude::*;
@@ -22,7 +23,7 @@ use crate::model::identicon::{
     is_always_icon_type, plan_label_compaction, should_compact_single,
     CompactSlot,
 };
-use crate::model::query::{ChipQueryRole, QueryChipStates};
+use crate::model::query::{ChipQueryRole, QueryChipStates, QueryFunc};
 use crate::model::stage::{
     is_collapsed_stage_visible, rects_overlap, stage_temp_rank_class,
     visible_stage_chip_count, ChipSelection, Rect, StageEntry, StageId,
@@ -30,9 +31,11 @@ use crate::model::stage::{
 };
 use crate::model::tags::{
     can_untag, definable_tag, definable_type, format_tag_display,
-    format_tag_label, format_tags_for_clipboard, is_editable,
+    format_tag_label, format_tags_for_clipboard, is_editable, tag_text,
     tags_definition_query, types_definition_query,
 };
+pub use crate::model::ui_prefs::ClickMode;
+use crate::model::ui_prefs::ClickModePrefs;
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +64,8 @@ struct ChipEntry {
     tag: TypedTag,
     compact: CompactTagChip,
     base_class: &'static str,
+    base_display: String,
+    base_tooltip: String,
 }
 
 struct Listing {
@@ -537,6 +542,11 @@ fn apply_chip_visual(
         "tag-chip-query-not",
         role == Some(ChipQueryRole::Not),
     );
+    set_class(
+        widget,
+        "tag-chip-query-nest",
+        role == Some(ChipQueryRole::Nest),
+    );
 }
 
 trait SelectableChip<T> {
@@ -600,17 +610,20 @@ fn sync_chip_classes<T: Clone + PartialEq, C: SelectableChip<T>>(
     chips: &[C],
     selection: &ChipSelection<T>,
     focus_active: bool,
+    use_selection: bool,
     query_role: impl Fn(&T) -> Option<ChipQueryRole>,
     exact_match: impl Fn(&T) -> bool,
 ) {
     for entry in chips {
         let key = entry.key();
-        let role = if selection.contains(key) {
+        let role = if focus_active {
+            selection.contains(key).then_some(ChipQueryRole::Or)
+        } else if !use_selection {
+            query_role(key)
+        } else if selection.contains(key) {
             Some(ChipQueryRole::Or)
-        } else if !focus_active {
-            query_role(key).filter(|r| *r != ChipQueryRole::Or)
         } else {
-            None
+            query_role(key).filter(|r| *r != ChipQueryRole::Or)
         };
         entry.set_visual(role, exact_match(key));
     }
@@ -845,14 +858,6 @@ trait RubberbandTarget: Clone + 'static {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ClickMode {
-    #[default]
-    Replace,
-    Or,
-    And,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ClickMods {
     pub ctrl: bool,
     pub alt: bool,
@@ -869,17 +874,23 @@ impl ClickMods {
     }
 }
 
-fn next_click_mode(current: ClickMode, focused: bool) -> ClickMode {
+fn next_click_mode(
+    current: ClickMode,
+    focused: bool,
+    cycle: &[ClickMode],
+) -> ClickMode {
     if focused {
         return match current {
             ClickMode::Replace => ClickMode::Or,
-            ClickMode::Or | ClickMode::And => ClickMode::Replace,
+            _ => ClickMode::Replace,
         };
     }
-    match current {
-        ClickMode::Replace => ClickMode::Or,
-        ClickMode::Or => ClickMode::And,
-        ClickMode::And => ClickMode::Replace,
+    if cycle.is_empty() {
+        return ClickMode::Replace;
+    }
+    match cycle.iter().position(|mode| *mode == current) {
+        Some(idx) => cycle[(idx + 1) % cycle.len()],
+        None => cycle[0],
     }
 }
 
@@ -888,20 +899,21 @@ fn effective_click_mode(
     focused: bool,
     ctrl: bool,
     alt: bool,
+    prefs: &ClickModePrefs,
 ) -> ClickMode {
     if focused {
         if ctrl {
             return ClickMode::Or;
         }
         return match base {
-            ClickMode::And => ClickMode::Replace,
-            other => other,
+            ClickMode::Or => ClickMode::Or,
+            _ => ClickMode::Replace,
         };
     }
     if ctrl {
-        ClickMode::Or
+        prefs.ctrl
     } else if alt {
-        ClickMode::And
+        prefs.alt
     } else {
         base
     }
@@ -915,24 +927,123 @@ fn click_mode_visual(
         (ClickMode::Or, true) => (
             "|",
             Some("click-mode-or"),
-            "クリック動作: 複数選択 (| / Ctrlで切替)",
+            "クリック動作: 複数選択 (| / Ctrlで切替 / 右クリックで設定)",
         ),
         (ClickMode::Or, false) => (
             "|",
             Some("click-mode-or"),
-            "クリック動作: OR 追加 (| / Ctrlで切替)",
+            "クリック動作: OR 追加 (| / 右クリックで設定)",
         ),
         (ClickMode::And, false) => (
             "&",
             Some("click-mode-and"),
-            "クリック動作: AND 追加 (& / Altで切替)",
+            "クリック動作: AND 追加 (& / 右クリックで設定)",
         ),
-        (ClickMode::Replace | ClickMode::And, true) => {
-            (".", None, "クリック動作: 単一選択 (. / クリックで切替)")
-        }
+        (ClickMode::Diff, false) => (
+            "-",
+            Some("click-mode-diff"),
+            "クリック動作: 差集合 (- / -:) (右クリックで設定)",
+        ),
+        (ClickMode::Nest, false) => (
+            "&:",
+            Some("click-mode-nest"),
+            "クリック動作: ネスト (&: / Type専用 / 右クリックで設定)",
+        ),
+        (
+            ClickMode::Replace
+            | ClickMode::And
+            | ClickMode::Diff
+            | ClickMode::Nest,
+            true,
+        ) => (".", None, "クリック動作: 単一選択 (. / クリックで切替)"),
         (ClickMode::Replace, false) => {
-            ("↑", None, "クリック動作: 置換 (↑ / クリックで切替)")
+            ("🡔", None, "クリック動作: 置換 (🡔 / 右クリックで設定)")
         }
+    }
+}
+
+fn click_mode_key(mode: ClickMode) -> &'static str {
+    match mode {
+        ClickMode::Replace => "replace",
+        ClickMode::Or => "or",
+        ClickMode::And => "and",
+        ClickMode::Diff => "diff",
+        ClickMode::Nest => "nest",
+    }
+}
+
+fn click_mode_menu_label(mode: ClickMode) -> &'static str {
+    match mode {
+        ClickMode::Replace => "🡔 置換",
+        ClickMode::Or => "| OR",
+        ClickMode::And => "& AND",
+        ClickMode::Diff => "- 差集合",
+        ClickMode::Nest => "&: ネスト",
+    }
+}
+
+fn func_key(func: QueryFunc) -> &'static str {
+    match func {
+        QueryFunc::Id => "id",
+        QueryFunc::Count => "count",
+        QueryFunc::Sum => "sum",
+        QueryFunc::Avg => "avg",
+        QueryFunc::Max => "max",
+        QueryFunc::Min => "min",
+        QueryFunc::Eval => "q",
+        QueryFunc::Paren => "paren",
+    }
+}
+
+fn sync_click_button_visual(
+    button: &gtk::Button,
+    base: ClickMode,
+    focused: bool,
+    ctrl: bool,
+    alt: bool,
+    prefs: &ClickModePrefs,
+) {
+    let mode = effective_click_mode(base, focused, ctrl, alt, prefs);
+    let (label, class, tip) = click_mode_visual(mode, focused);
+    button.set_label(label);
+    button.set_tooltip_text(Some(tip));
+    set_class(button, "click-mode-or", class == Some("click-mode-or"));
+    set_class(button, "click-mode-and", class == Some("click-mode-and"));
+    set_class(button, "click-mode-diff", class == Some("click-mode-diff"));
+    set_class(button, "click-mode-nest", class == Some("click-mode-nest"));
+}
+
+fn sync_func_button_visual(button: &gtk::Button, func: QueryFunc) {
+    button.set_label(func.button_label());
+    set_class(button, "func-mode-active", func != QueryFunc::Id);
+    let tip = match func {
+        QueryFunc::Id => {
+            "関数: なし (左クリックで切替 / 右クリックで一覧 / タグドロップでラップ)"
+                .to_string()
+        }
+        other => format!(
+            "関数: {} (1回使用で id に戻る / ドラッグでブロックを囲む)",
+            other.menu_label()
+        ),
+    };
+    button.set_tooltip_text(Some(&tip));
+}
+
+fn sync_func_chip_labels(
+    func: QueryFunc,
+    tag_chips: &[ChipEntry],
+    type_chips: &[TypeChipEntry],
+) {
+    for entry in tag_chips {
+        let display = func.display_chip(&entry.base_display);
+        let tip = func.display_chip(&entry.base_tooltip);
+        entry.compact.set_display(&display, &tip);
+    }
+    for entry in type_chips {
+        let base = type_chip_text(&entry.tag_type);
+        let display = func.display_chip(&base);
+        entry.widget.set_label(&display);
+        entry.widget.set_tooltip_text(Some(&display));
     }
 }
 
@@ -974,10 +1085,52 @@ fn chip_range<T: Clone + PartialEq>(
 }
 
 #[derive(Clone)]
+struct TypeModeSync {
+    type_mode: Rc<Cell<bool>>,
+    manual_type_mode: Rc<Cell<bool>>,
+    syncing: Rc<Cell<bool>>,
+    type_toggle: gtk::ToggleButton,
+    focus_active: Rc<Cell<bool>>,
+    click_base: Rc<Cell<ClickMode>>,
+    ctrl_held: Rc<Cell<bool>>,
+    alt_held: Rc<Cell<bool>>,
+    prefs: Rc<RefCell<ClickModePrefs>>,
+    func: Rc<Cell<QueryFunc>>,
+    click_button: gtk::Button,
+    func_button: gtk::Button,
+}
+
+impl TypeModeSync {
+    fn forced_type(&self) -> bool {
+        if self.focus_active.get() {
+            return false;
+        }
+        let eff = effective_click_mode(
+            self.click_base.get(),
+            false,
+            self.ctrl_held.get(),
+            self.alt_held.get(),
+            &self.prefs.borrow(),
+        );
+        eff.requires_type() || self.func.get().requires_type()
+    }
+
+    fn sync(&self) {
+        let desired = self.forced_type() || self.manual_type_mode.get();
+        if self.type_toggle.is_active() != desired {
+            self.syncing.set(true);
+            self.type_toggle.set_active(desired);
+            self.syncing.set(false);
+        }
+    }
+}
+
+#[derive(Clone)]
 struct ClickModeState {
     base: Rc<Cell<ClickMode>>,
     ctrl_held: Rc<Cell<bool>>,
     alt_held: Rc<Cell<bool>>,
+    prefs: Rc<RefCell<ClickModePrefs>>,
     focus_active: Rc<Cell<bool>>,
     preview_readonly: Rc<Cell<bool>>,
     query_chips: Rc<RefCell<QueryChipStates>>,
@@ -985,6 +1138,8 @@ struct ClickModeState {
     type_sel: Rc<RefCell<TypeSelection>>,
     button: gtk::Button,
     clear_button: gtk::Button,
+    type_sync: TypeModeSync,
+    tx: Tx,
 }
 
 impl ClickModeState {
@@ -994,36 +1149,39 @@ impl ClickModeState {
             self.focus_active.get(),
             mods.ctrl,
             mods.alt,
+            &self.prefs.borrow(),
         )
     }
 
     fn sync_visual(&self) {
-        let focused = self.focus_active.get();
-        let mode = effective_click_mode(
+        sync_click_button_visual(
+            &self.button,
             self.base.get(),
-            focused,
+            self.focus_active.get(),
             self.ctrl_held.get(),
             self.alt_held.get(),
+            &self.prefs.borrow(),
         );
-        let (label, class, tip) = click_mode_visual(mode, focused);
-        self.button.set_label(label);
-        self.button.set_tooltip_text(Some(tip));
-        set_class(
-            &self.button,
-            "click-mode-or",
-            class == Some("click-mode-or"),
-        );
-        set_class(
-            &self.button,
-            "click-mode-and",
-            class == Some("click-mode-and"),
-        );
+    }
+
+    fn set_base(&self, mode: ClickMode) {
+        self.base.set(mode);
+        self.sync_visual();
+        self.type_sync.sync();
+    }
+
+    fn apply_prefs(&self, prefs: ClickModePrefs) {
+        let normalized = prefs.normalized();
+        *self.prefs.borrow_mut() = normalized;
+        self.sync_visual();
+        self.type_sync.sync();
     }
 
     fn set_modifiers(&self, ctrl: bool, alt: bool) {
         self.ctrl_held.set(ctrl);
         self.alt_held.set(alt);
         self.sync_visual();
+        self.type_sync.sync();
     }
 
     fn sync_clear(&self) {
@@ -1046,8 +1204,238 @@ impl ClickModeState {
     }
 }
 
+type NotifyCallback = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+
+#[derive(Clone)]
+struct FuncModeState {
+    func: Rc<Cell<QueryFunc>>,
+    focus_active: Rc<Cell<bool>>,
+    button: gtk::Button,
+    type_sync: TypeModeSync,
+    tag_chips: Rc<RefCell<Vec<ChipEntry>>>,
+    type_chips: Rc<RefCell<Vec<TypeChipEntry>>>,
+    on_change: NotifyCallback,
+}
+
+impl FuncModeState {
+    fn current(&self) -> QueryFunc {
+        self.func.get()
+    }
+
+    fn set_func(&self, func: QueryFunc) {
+        if self.func.replace(func) == func {
+            return;
+        }
+        sync_func_button_visual(&self.button, func);
+        sync_func_chip_labels(
+            func,
+            &self.tag_chips.borrow(),
+            &self.type_chips.borrow(),
+        );
+        self.type_sync.sync();
+        if let Some(cb) = self.on_change.borrow().as_ref() {
+            cb();
+        }
+    }
+
+    fn consume_oneshot(&self) {
+        if self.func.get() != QueryFunc::Id {
+            self.set_func(QueryFunc::Id);
+        }
+    }
+
+    fn sync_focus(&self) {
+        let focused = self.focus_active.get();
+        self.button.set_sensitive(!focused);
+        if focused {
+            self.consume_oneshot();
+        }
+    }
+}
+
+fn sync_cycle_checkbox_sensitivity(
+    checks: &[(ClickMode, gtk::CheckButton)],
+    cycle: &[ClickMode],
+) {
+    let lock_last = cycle.len() <= 1;
+    for (mode, cb) in checks {
+        let only_one = lock_last && cycle.contains(mode);
+        cb.set_sensitive(!only_one);
+    }
+}
+
+fn open_click_mode_menu(
+    anchor: &gtk::Button,
+    click_mode: &ClickModeState,
+    ctx: &Ctx,
+) {
+    let focused = click_mode.focus_active.get();
+    let grid = gtk::Grid::new();
+    grid.set_widget_name("click-mode-menu-grid");
+    grid.add_css_class("click-mode-menu-grid");
+    grid.set_column_spacing(8);
+    grid.set_row_spacing(4);
+
+    for (col, title) in ["表示", "Ctrl", "Alt"].iter().enumerate() {
+        let lbl = gtk::Label::new(Some(title));
+        lbl.add_css_class("click-mode-menu-header");
+        grid.attach(&lbl, col as i32, 0, 1, 1);
+    }
+
+    let prefs_now = click_mode.prefs.borrow().clone();
+    let base_now = click_mode.base.get();
+    let mut ctrl_group: Option<gtk::CheckButton> = None;
+    let mut alt_group: Option<gtk::CheckButton> = None;
+    let cycle_checks: Rc<RefCell<Vec<(ClickMode, gtk::CheckButton)>>> =
+        Rc::default();
+
+    for (idx, mode) in ClickMode::ALL.into_iter().enumerate() {
+        let row = (idx + 1) as i32;
+        let key = click_mode_key(mode);
+        let allowed_in_focus =
+            !focused || matches!(mode, ClickMode::Replace | ClickMode::Or);
+
+        let cycle_cb = gtk::CheckButton::new();
+        cycle_cb.set_widget_name(&format!("click-mode-cycle-{key}"));
+        cycle_cb.set_halign(gtk::Align::Center);
+        cycle_cb.set_active(prefs_now.cycle.contains(&mode));
+        cycle_checks.borrow_mut().push((mode, cycle_cb.clone()));
+
+        let ctrl_rb = gtk::CheckButton::new();
+        ctrl_rb.set_widget_name(&format!("click-mode-ctrl-{key}"));
+        ctrl_rb.set_halign(gtk::Align::Center);
+        if let Some(group) = &ctrl_group {
+            ctrl_rb.set_group(Some(group));
+        } else {
+            ctrl_group = Some(ctrl_rb.clone());
+        }
+        ctrl_rb.set_active(prefs_now.ctrl == mode);
+
+        let alt_rb = gtk::CheckButton::new();
+        alt_rb.set_widget_name(&format!("click-mode-alt-{key}"));
+        alt_rb.set_halign(gtk::Align::Center);
+        if let Some(group) = &alt_group {
+            alt_rb.set_group(Some(group));
+        } else {
+            alt_group = Some(alt_rb.clone());
+        }
+        alt_rb.set_active(prefs_now.alt == mode);
+
+        let name_btn = gtk::Button::with_label(click_mode_menu_label(mode));
+        name_btn.set_widget_name(&format!("click-mode-name-{key}"));
+        name_btn.add_css_class("flat");
+        name_btn.set_halign(gtk::Align::Fill);
+        if base_now == mode {
+            name_btn.add_css_class("tag-chip-selected");
+        }
+        name_btn.set_sensitive(allowed_in_focus);
+        let (cm_n, p_n) = (click_mode.clone(), ctx.panel.clone());
+        name_btn.connect_clicked(move |_| {
+            cm_n.set_base(mode);
+            p_n.close();
+        });
+
+        let cm_ctrl = click_mode.clone();
+        ctrl_rb.connect_toggled(move |rb| {
+            if !rb.is_active() {
+                return;
+            }
+            let mut next = cm_ctrl.prefs.borrow().clone();
+            if next.ctrl != mode {
+                next.ctrl = mode;
+                cm_ctrl.apply_prefs(next.clone());
+                cm_ctrl.tx.emit(Msg::UpdateClickModePrefs(next));
+            }
+        });
+
+        let cm_alt = click_mode.clone();
+        alt_rb.connect_toggled(move |rb| {
+            if !rb.is_active() {
+                return;
+            }
+            let mut next = cm_alt.prefs.borrow().clone();
+            if next.alt != mode {
+                next.alt = mode;
+                cm_alt.apply_prefs(next.clone());
+                cm_alt.tx.emit(Msg::UpdateClickModePrefs(next));
+            }
+        });
+
+        grid.attach(&cycle_cb, 0, row, 1, 1);
+        grid.attach(&ctrl_rb, 1, row, 1, 1);
+        grid.attach(&alt_rb, 2, row, 1, 1);
+        grid.attach(&name_btn, 3, row, 1, 1);
+    }
+
+    sync_cycle_checkbox_sensitivity(&cycle_checks.borrow(), &prefs_now.cycle);
+    let checks_vec = cycle_checks.borrow().clone();
+    for (mode, cb) in &checks_vec {
+        let mode = *mode;
+        let cm = click_mode.clone();
+        let all_checks = checks_vec.clone();
+        cb.connect_toggled(move |check| {
+            let active = check.is_active();
+            let mut next = cm.prefs.borrow().clone();
+            if active {
+                if !next.cycle.contains(&mode) {
+                    next.cycle.push(mode);
+                }
+            } else {
+                if next.cycle.len() <= 1 && next.cycle.contains(&mode) {
+                    check.set_active(true);
+                    return;
+                }
+                next.cycle.retain(|m| *m != mode);
+            }
+            let normalized = next.normalized();
+            cm.apply_prefs(normalized.clone());
+            sync_cycle_checkbox_sensitivity(&all_checks, &normalized.cycle);
+            cm.tx.emit(Msg::UpdateClickModePrefs(normalized));
+        });
+    }
+
+    ctx.panel
+        .open(anchor, 0.0, f64::from(anchor.height()), &grid);
+}
+
+fn open_func_mode_menu(
+    anchor: &gtk::Button,
+    func_mode: &FuncModeState,
+    ctx: &Ctx,
+) {
+    if func_mode.focus_active.get() {
+        return;
+    }
+    let menu = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    menu.set_widget_name("func-mode-menu");
+    let current = func_mode.current();
+    for func in QueryFunc::ALL {
+        let item = gtk::Button::with_label(func.menu_label());
+        item.set_widget_name(&format!("func-mode-item-{}", func_key(func)));
+        item.add_css_class("flat");
+        item.set_halign(gtk::Align::Fill);
+        if func == current {
+            item.add_css_class("tag-chip-selected");
+        }
+        let (fm, panel) = (func_mode.clone(), ctx.panel.clone());
+        item.connect_clicked(move |_| {
+            fm.set_func(func);
+            panel.close();
+        });
+        menu.append(&item);
+    }
+    ctx.panel
+        .open(anchor, 0.0, f64::from(anchor.height()), &menu);
+}
+
 trait ChipKind: Clone + PartialEq + 'static {
+    fn expr(item: &Self) -> String;
     fn role_in(query: &QueryChipStates, item: &Self) -> Option<ChipQueryRole>;
+    fn role_for(
+        query: &QueryChipStates,
+        func: QueryFunc,
+        item: &Self,
+    ) -> Option<ChipQueryRole>;
     fn or_items(query: &QueryChipStates) -> &[Self];
     fn set_or_items(query: &mut QueryChipStates, items: Vec<Self>);
     fn exact_in(filter: &TagFilter, item: &Self) -> bool;
@@ -1055,12 +1443,31 @@ trait ChipKind: Clone + PartialEq + 'static {
     fn msg_replace_query(items: Vec<Self>) -> Msg;
     fn msg_append_or(items: Vec<Self>) -> Msg;
     fn msg_append_and(items: Vec<Self>) -> Msg;
+    fn msg_append_diff(items: Vec<Self>) -> Msg;
+    fn msg_prepend_nest(items: Vec<Self>) -> Msg;
     fn msg_remove_or(item: Self) -> Msg;
+    fn msg_remove_and(item: Self) -> Msg;
+    fn msg_remove_diff(item: Self) -> Msg;
+    fn msg_remove_nest(item: Self) -> Option<Msg>;
+    fn msg_remove_func(role: ChipQueryRole, func: QueryFunc, item: Self)
+        -> Msg;
 }
 
 impl ChipKind for TypedTag {
+    fn expr(item: &Self) -> String {
+        tag_text(item)
+    }
+
     fn role_in(query: &QueryChipStates, item: &Self) -> Option<ChipQueryRole> {
         query.tag_role(item)
+    }
+
+    fn role_for(
+        query: &QueryChipStates,
+        func: QueryFunc,
+        item: &Self,
+    ) -> Option<ChipQueryRole> {
+        query.tag_role_for(func, item)
     }
 
     fn or_items(query: &QueryChipStates) -> &[Self] {
@@ -1091,14 +1498,50 @@ impl ChipKind for TypedTag {
         Msg::AppendQueryTags(items)
     }
 
+    fn msg_append_diff(items: Vec<Self>) -> Msg {
+        Msg::AppendQueryDiffTags(items)
+    }
+
+    fn msg_prepend_nest(items: Vec<Self>) -> Msg {
+        Msg::AppendQueryTags(items)
+    }
+
     fn msg_remove_or(item: Self) -> Msg {
         Msg::RemoveQueryOrTag(item)
+    }
+
+    fn msg_remove_and(item: Self) -> Msg {
+        Msg::RemoveQueryAndTag(item)
+    }
+
+    fn msg_remove_diff(item: Self) -> Msg {
+        Msg::RemoveQueryDiffTag(item)
+    }
+
+    fn msg_remove_nest(_item: Self) -> Option<Msg> {
+        None
+    }
+
+    fn msg_remove_func(role: ChipQueryRole, func: QueryFunc, tag: Self) -> Msg {
+        Msg::RemoveQueryFuncTag { role, func, tag }
     }
 }
 
 impl ChipKind for TagType {
+    fn expr(item: &Self) -> String {
+        format!("{item}:")
+    }
+
     fn role_in(query: &QueryChipStates, item: &Self) -> Option<ChipQueryRole> {
         query.type_role(item)
+    }
+
+    fn role_for(
+        query: &QueryChipStates,
+        func: QueryFunc,
+        item: &Self,
+    ) -> Option<ChipQueryRole> {
+        query.type_role_for(func, item)
     }
 
     fn or_items(query: &QueryChipStates) -> &[Self] {
@@ -1129,8 +1572,40 @@ impl ChipKind for TagType {
         Msg::AppendQueryAndTypes(items)
     }
 
+    fn msg_append_diff(items: Vec<Self>) -> Msg {
+        Msg::AppendQueryDiffTypes(items)
+    }
+
+    fn msg_prepend_nest(items: Vec<Self>) -> Msg {
+        Msg::PrependQueryNestTypes(items)
+    }
+
     fn msg_remove_or(item: Self) -> Msg {
         Msg::RemoveQueryOrType(item)
+    }
+
+    fn msg_remove_and(item: Self) -> Msg {
+        Msg::RemoveQueryAndType(item)
+    }
+
+    fn msg_remove_diff(item: Self) -> Msg {
+        Msg::RemoveQueryDiffType(item)
+    }
+
+    fn msg_remove_nest(item: Self) -> Option<Msg> {
+        Some(Msg::RemoveQueryNestType(item))
+    }
+
+    fn msg_remove_func(
+        role: ChipQueryRole,
+        func: QueryFunc,
+        tag_type: Self,
+    ) -> Msg {
+        Msg::RemoveQueryFuncType {
+            role,
+            func,
+            tag_type,
+        }
     }
 }
 
@@ -1146,6 +1621,7 @@ struct SelectionController<K: ChipKind, C: SelectableChip<K>> {
     query_chips: Rc<RefCell<QueryChipStates>>,
     finder: Finder,
     click_mode: ClickModeState,
+    func_mode: FuncModeState,
 }
 
 type TagSelectionController = SelectionController<TypedTag, ChipEntry>;
@@ -1155,11 +1631,19 @@ impl<K: ChipKind, C: SelectableChip<K>> SelectionController<K, C> {
     fn sync_styles(&self) {
         let query = self.query_chips.borrow();
         let filter = self.finder.filter();
+        let focused = self.focus_active.get();
+        let func = if focused {
+            QueryFunc::Id
+        } else {
+            self.func_mode.current()
+        };
+        let use_selection = func == QueryFunc::Id;
         sync_chip_classes(
             &*self.chips.borrow(),
             &self.selection.borrow(),
-            self.focus_active.get(),
-            |item| K::role_in(&query, item),
+            focused,
+            use_selection,
+            |item| K::role_for(&query, func, item),
             |item| K::exact_in(&filter, item),
         );
         self.click_mode.sync_clear();
@@ -1272,14 +1756,36 @@ impl<K: ChipKind, C: SelectableChip<K>> SelectionController<K, C> {
             ClickMode::And => {
                 self.ctx.tx.emit(K::msg_append_and(range));
             }
+            ClickMode::Diff => {
+                self.ctx.tx.emit(K::msg_append_diff(range));
+            }
+            ClickMode::Nest => {
+                self.ctx.tx.emit(K::msg_prepend_nest(range));
+            }
         }
+    }
+
+    fn apply_func_click(&self, items: &[K], mode: ClickMode, func: QueryFunc) {
+        let operands: Vec<String> =
+            items.iter().map(|k| func.apply(&K::expr(k))).collect();
+        if operands.is_empty() {
+            return;
+        }
+        self.ctx.tx.emit(Msg::ApplyFuncQuery { mode, operands });
+        self.func_mode.consume_oneshot();
     }
 
     fn handle_chip_click(&self, key: K, mods: ClickMods) {
         if self.preview_readonly.get() {
             return;
         }
+        let focused = self.focus_active.get();
         let mode = self.click_mode.current(mods);
+        let func = if focused {
+            QueryFunc::Id
+        } else {
+            self.func_mode.current()
+        };
         if mods.shift {
             let ordered = self.ordered_keys();
             let range =
@@ -1287,19 +1793,29 @@ impl<K: ChipKind, C: SelectableChip<K>> SelectionController<K, C> {
             if self.anchor.borrow().is_none() {
                 *self.anchor.borrow_mut() = Some(key);
             }
-            self.apply_range(range, mode);
+            if func != QueryFunc::Id {
+                self.apply_func_click(&range, mode, func);
+            } else {
+                self.apply_range(range, mode);
+            }
             return;
         }
-        let focused = self.focus_active.get();
-        let selected = self.selection.borrow().contains(&key);
-        if selected && (focused || mode != ClickMode::And) {
-            self.selection.borrow_mut().remove(&key);
-            self.sync_styles();
-            if !focused && self.query_chips.borrow().has_non_or() {
-                self.ctx.tx.emit(K::msg_remove_or(key));
-            } else {
-                self.commit_selection();
+        if func != QueryFunc::Id {
+            if self.try_remove_func_role(&key, func) {
+                return;
             }
+            *self.anchor.borrow_mut() = Some(key.clone());
+            self.apply_func_click(&[key], mode, func);
+            return;
+        }
+        if focused {
+            if self.selection.borrow().contains(&key) {
+                self.selection.borrow_mut().remove(&key);
+                self.sync_styles();
+                self.commit_selection();
+                return;
+            }
+        } else if self.try_remove_active_role(&key) {
             return;
         }
         *self.anchor.borrow_mut() = Some(key.clone());
@@ -1320,6 +1836,12 @@ impl<K: ChipKind, C: SelectableChip<K>> SelectionController<K, C> {
             ClickMode::And => {
                 self.ctx.tx.emit(K::msg_append_and(vec![key]));
             }
+            ClickMode::Diff => {
+                self.ctx.tx.emit(K::msg_append_diff(vec![key]));
+            }
+            ClickMode::Nest => {
+                self.ctx.tx.emit(K::msg_prepend_nest(vec![key]));
+            }
         }
     }
 
@@ -1328,6 +1850,53 @@ impl<K: ChipKind, C: SelectableChip<K>> SelectionController<K, C> {
         self.selection.borrow_mut().clear();
         self.sync_styles();
         self.commit_selection();
+    }
+
+    fn try_remove_active_role(&self, key: &K) -> bool {
+        let role = if self.selection.borrow().contains(key) {
+            Some(ChipQueryRole::Or)
+        } else {
+            K::role_in(&self.query_chips.borrow(), key)
+        };
+        match role {
+            Some(ChipQueryRole::Or) => {
+                self.selection.borrow_mut().remove(key);
+                self.sync_styles();
+                if self.query_chips.borrow().has_non_or() {
+                    self.ctx.tx.emit(K::msg_remove_or(key.clone()));
+                } else {
+                    self.commit_selection();
+                }
+                true
+            }
+            Some(ChipQueryRole::And) => {
+                self.ctx.tx.emit(K::msg_remove_and(key.clone()));
+                true
+            }
+            Some(ChipQueryRole::Not) => {
+                self.ctx.tx.emit(K::msg_remove_diff(key.clone()));
+                true
+            }
+            Some(ChipQueryRole::Nest) => {
+                if let Some(msg) = K::msg_remove_nest(key.clone()) {
+                    self.ctx.tx.emit(msg);
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn try_remove_func_role(&self, key: &K, func: QueryFunc) -> bool {
+        let Some(role) = K::role_for(&self.query_chips.borrow(), func, key)
+        else {
+            return false;
+        };
+        self.ctx
+            .tx
+            .emit(K::msg_remove_func(role, func, key.clone()));
+        self.func_mode.consume_oneshot();
+        true
     }
 }
 
@@ -1654,14 +2223,28 @@ fn selectable_tag_chip(
     });
     root.add_controller(click);
 
-    let (sel_drag, attached_drag, tag_drag, text_drag) = (
+    let (sel_drag, attached_drag, tag_drag, text_drag, func_drag, focus_drag) = (
         ctrl.selection.clone(),
         attached_keys.clone(),
         tag.clone(),
         format_tag_display(tag),
+        ctrl.func_mode.clone(),
+        ctrl.focus_active.clone(),
     );
     dnd::drag_source(root, move |_| {
         let targets = sel_drag.borrow().drag_targets(&tag_drag);
+        let func = if focus_drag.get() {
+            QueryFunc::Id
+        } else {
+            func_drag.current()
+        };
+        if func != QueryFunc::Id {
+            let joined =
+                targets.iter().map(tag_text).collect::<Vec<_>>().join(" | ");
+            let expr = func.apply(&joined);
+            let badge = func.display_chip(&joined);
+            return Some((badge, dnd::provider(Payload::Operand(expr), &[])));
+        }
         let eff_origin =
             resolve_drag_origin(&targets, &attached_drag.borrow(), origin);
         let (badge, payload) = match targets.as_slice() {
@@ -2496,9 +3079,15 @@ impl AddButton {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct CutTypeEntry {
+enum CutKind {
+    Types(Vec<TagType>),
+    Operand(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CutEntry {
     id: u64,
-    types: Vec<TagType>,
+    kind: CutKind,
 }
 
 fn cut_type_label(types: &[TagType]) -> String {
@@ -2538,10 +3127,11 @@ pub struct Side {
     #[cfg_attr(not(test), allow(dead_code))]
     type_toggle: gtk::ToggleButton,
     click_mode: ClickModeState,
+    func_mode: FuncModeState,
     trash: gtk::Button,
     cut_type_box: gtk::Box,
     cut_types_flow: WrapBox,
-    cut_types: RefCell<Vec<CutTypeEntry>>,
+    cut_types: RefCell<Vec<CutEntry>>,
     next_cut_id: Cell<u64>,
     filter_box: gtk::Box,
     filter_heading: gtk::Label,
@@ -2574,12 +3164,34 @@ pub struct Side {
     stage_pane: Rc<StagePane>,
 }
 
-fn build_type_toggle(
-    ctx: &Ctx,
-    type_mode: &Rc<Cell<bool>>,
-    tag_ctrl: &TagSelectionController,
-    type_ctrl: &TypeSelectionController,
-) -> gtk::ToggleButton {
+fn resource_icon_image(filename: &str, name: &str, size: i32) -> gtk::Image {
+    let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("resource/icon")
+        .join(filename);
+    let path = if base.exists() {
+        base
+    } else {
+        std::path::PathBuf::from("resource/icon").join(filename)
+    };
+    let file = gio::File::for_path(&path);
+    let icon = gio::FileIcon::new(&file);
+    let img = gtk::Image::from_gicon(&icon);
+    img.set_widget_name(name);
+    img.set_pixel_size(size);
+    img
+}
+
+fn sync_type_toggle_icon(btn: &gtk::ToggleButton, active: bool) {
+    if btn.has_css_class("side-type-scissors") {
+        return;
+    }
+    if let Some(stack) = btn.child().and_downcast::<gtk::Stack>() {
+        let name = if active { "icon-on" } else { "icon-off" };
+        stack.set_visible_child_name(name);
+    }
+}
+
+fn build_type_toggle_button(ctx: &Ctx) -> gtk::ToggleButton {
     let btn = gtk::ToggleButton::new();
     btn.set_widget_name("side-type-toggle");
     btn.add_css_class("side-type-toggle");
@@ -2593,15 +3205,25 @@ fn build_type_toggle(
     stack.set_vhomogeneous(true);
     stack.set_transition_type(gtk::StackTransitionType::None);
 
-    let label = gtk::Label::new(Some("Type:"));
-    label.set_widget_name("type-toggle-label");
-    stack.add_named(&label, Some("label"));
+    let icon_off = resource_icon_image(
+        "typedtag-type-outline-symbolic.svg",
+        "type-toggle-icon-off",
+        22,
+    );
+    stack.add_named(&icon_off, Some("icon-off"));
+
+    let icon_on = resource_icon_image(
+        "typedtag-type-symbolic.svg",
+        "type-toggle-icon-on",
+        22,
+    );
+    stack.add_named(&icon_on, Some("icon-on"));
 
     let scissors = gtk::Image::from_icon_name("edit-cut-symbolic");
     scissors.set_widget_name("type-toggle-scissors");
     scissors.set_pixel_size(14);
     stack.add_named(&scissors, Some("scissors"));
-    stack.set_visible_child_name("label");
+    stack.set_visible_child_name("icon-off");
     btn.set_child(Some(&stack));
 
     dnd::drop_target(&btn, &ctx.tx, || Zone::SideTypeTab);
@@ -2614,29 +3236,137 @@ fn build_type_toggle(
             return false;
         };
         let cut = payload.is_some_and(|p| dnd::extract_cut_types(p).is_some());
-        s.set_visible_child_name(if cut { "scissors" } else { "label" });
+        let child = if cut {
+            "scissors"
+        } else if b.is_active() {
+            "icon-on"
+        } else {
+            "icon-off"
+        };
+        s.set_visible_child_name(child);
         set_class(&b, "side-type-scissors", cut);
         true
     });
 
-    let mode = type_mode.clone();
+    btn
+}
+
+fn wire_type_toggle(
+    btn: &gtk::ToggleButton,
+    ctx: &Ctx,
+    type_sync: &TypeModeSync,
+    tag_ctrl: &TagSelectionController,
+    type_ctrl: &TypeSelectionController,
+) {
     let tx = ctx.tx.clone();
+    let ts = type_sync.clone();
     let t_ctrl = tag_ctrl.clone();
     let k_ctrl = type_ctrl.clone();
     btn.connect_toggled(move |b| {
         let active = b.is_active();
-        if mode.replace(active) == active {
+        if !ts.syncing.get() {
+            if !active && ts.forced_type() {
+                if ts.click_base.get().requires_type() {
+                    ts.click_base.set(ClickMode::Replace);
+                    sync_click_button_visual(
+                        &ts.click_button,
+                        ClickMode::Replace,
+                        false,
+                        false,
+                        false,
+                        &ts.prefs.borrow(),
+                    );
+                }
+                if ts.func.get().requires_type() {
+                    ts.func.set(QueryFunc::Id);
+                    sync_func_button_visual(&ts.func_button, QueryFunc::Id);
+                    sync_func_chip_labels(
+                        QueryFunc::Id,
+                        &t_ctrl.chips.borrow(),
+                        &k_ctrl.chips.borrow(),
+                    );
+                    t_ctrl.sync_styles();
+                    k_ctrl.sync_styles();
+                }
+            }
+            ts.manual_type_mode.set(active);
+        }
+        if ts.type_mode.replace(active) == active {
             return;
         }
         set_class(b, "side-type-active", active);
+        sync_type_toggle_icon(b, active);
         if t_ctrl.focus_active.get() {
             t_ctrl.clear_selection();
             k_ctrl.clear_selection();
         }
         tx.emit(Msg::Refresh);
     });
+}
+
+fn build_func_button_widget(ctx: &Ctx) -> gtk::Button {
+    let btn = gtk::Button::new();
+    btn.set_widget_name("side-func-mode");
+    btn.add_css_class("flat");
+    btn.add_css_class("side-func-mode");
+    btn.set_valign(gtk::Align::Center);
+    sync_func_button_visual(&btn, QueryFunc::Id);
+
+    dnd::drop_target(&btn, &ctx.tx, || Zone::SideFuncButton);
+    let weak_btn = btn.downgrade();
+    dnd::on_active_drag_changed(move |payload| {
+        let Some(b) = weak_btn.upgrade() else {
+            return false;
+        };
+        let ready = payload.is_some_and(|p| {
+            dnd::can_accept_drop(
+                p,
+                &Zone::SideFuncButton,
+                dnd::is_focus_active(),
+            )
+        });
+        set_class(&b, "func-drop-ready", ready);
+        true
+    });
 
     btn
+}
+
+fn wire_func_button(func_mode: &FuncModeState, ctx: &Ctx) {
+    let btn = &func_mode.button;
+    let fm_click = func_mode.clone();
+    btn.connect_clicked(move |_| {
+        if fm_click.focus_active.get() {
+            return;
+        }
+        fm_click.set_func(fm_click.current().next());
+    });
+
+    let right = gtk::GestureClick::new();
+    right.set_button(gdk::BUTTON_SECONDARY);
+    let (fm_menu, ctx_menu) = (func_mode.clone(), ctx.clone());
+    right.connect_pressed(move |gesture, _, _, _| {
+        if fm_menu.focus_active.get() {
+            return;
+        }
+        gesture.set_state(gtk::EventSequenceState::Claimed);
+        open_func_mode_menu(&fm_menu.button, &fm_menu, &ctx_menu);
+    });
+    btn.add_controller(right);
+
+    let (fm_drag, focus_drag) =
+        (func_mode.func.clone(), func_mode.focus_active.clone());
+    dnd::drag_source(btn, move |_| {
+        if focus_drag.get() {
+            return None;
+        }
+        let func = fm_drag.get();
+        if func == QueryFunc::Id {
+            return None;
+        }
+        let label = func.button_label().to_string();
+        Some((label, dnd::provider(Payload::Func(func), &[])))
+    });
 }
 
 fn apply_trash_drag_state(
@@ -2839,11 +3569,19 @@ impl Side {
         let type_sel = Rc::new(RefCell::new(TypeSelection::default()));
         let attached_keys = Rc::new(RefCell::new(Vec::new()));
 
+        let type_mode = Rc::new(Cell::new(false));
+        let manual_type_mode = Rc::new(Cell::new(false));
+        let syncing_type = Rc::new(Cell::new(false));
+        let type_toggle = build_type_toggle_button(ctx);
+        type_toggle.set_valign(gtk::Align::Center);
+
         let click_mode_btn = gtk::Button::new();
         click_mode_btn.set_widget_name("side-click-mode");
         click_mode_btn.add_css_class("flat");
         click_mode_btn.add_css_class("side-click-mode");
         click_mode_btn.set_valign(gtk::Align::Center);
+
+        let func_mode_btn = build_func_button_widget(ctx);
 
         let clear_btn = gtk::Button::from_icon_name("edit-clear-symbolic");
         clear_btn.set_widget_name("side-clear-button");
@@ -2851,10 +3589,34 @@ impl Side {
         clear_btn.add_css_class("side-clear-button");
         clear_btn.set_valign(gtk::Align::Center);
 
+        let click_base = Rc::new(Cell::new(ClickMode::Replace));
+        let ctrl_held = Rc::new(Cell::new(false));
+        let alt_held = Rc::new(Cell::new(false));
+        let click_prefs = Rc::new(RefCell::new(ClickModePrefs::default()));
+        let active_func = Rc::new(Cell::new(QueryFunc::Id));
+        let tag_chips: Rc<RefCell<Vec<ChipEntry>>> = Rc::default();
+        let type_chips: Rc<RefCell<Vec<TypeChipEntry>>> = Rc::default();
+
+        let type_sync = TypeModeSync {
+            type_mode: type_mode.clone(),
+            manual_type_mode,
+            syncing: syncing_type,
+            type_toggle: type_toggle.clone(),
+            focus_active: focus_active.clone(),
+            click_base: click_base.clone(),
+            ctrl_held: ctrl_held.clone(),
+            alt_held: alt_held.clone(),
+            prefs: click_prefs.clone(),
+            func: active_func.clone(),
+            click_button: click_mode_btn.clone(),
+            func_button: func_mode_btn.clone(),
+        };
+
         let click_mode = ClickModeState {
-            base: Rc::new(Cell::new(ClickMode::Replace)),
-            ctrl_held: Rc::new(Cell::new(false)),
-            alt_held: Rc::new(Cell::new(false)),
+            base: click_base,
+            ctrl_held,
+            alt_held,
+            prefs: click_prefs,
             focus_active: focus_active.clone(),
             preview_readonly: preview_readonly.clone(),
             query_chips: query_chips.clone(),
@@ -2862,50 +3624,79 @@ impl Side {
             type_sel: type_sel.clone(),
             button: click_mode_btn.clone(),
             clear_button: clear_btn.clone(),
+            type_sync: type_sync.clone(),
+            tx: tx.clone(),
         };
         click_mode.sync_visual();
         click_mode.sync_clear();
 
+        let func_mode = FuncModeState {
+            func: active_func,
+            focus_active: focus_active.clone(),
+            button: func_mode_btn.clone(),
+            type_sync: type_sync.clone(),
+            tag_chips: tag_chips.clone(),
+            type_chips: type_chips.clone(),
+            on_change: Rc::default(),
+        };
+        wire_func_button(&func_mode, ctx);
+
         let mode_click = click_mode.clone();
         click_mode_btn.connect_clicked(move |_| {
-            let next = next_click_mode(
-                mode_click.base.get(),
-                mode_click.focus_active.get(),
-            );
-            mode_click.base.set(next);
-            mode_click.sync_visual();
+            let next = {
+                let prefs = mode_click.prefs.borrow();
+                next_click_mode(
+                    mode_click.base.get(),
+                    mode_click.focus_active.get(),
+                    &prefs.cycle,
+                )
+            };
+            mode_click.set_base(next);
         });
+        let right_mode = gtk::GestureClick::new();
+        right_mode.set_button(gdk::BUTTON_SECONDARY);
+        let (cm_menu, ctx_cm_menu) = (click_mode.clone(), ctx.clone());
+        right_mode.connect_pressed(move |gesture, _, _, _| {
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+            open_click_mode_menu(&cm_menu.button, &cm_menu, &ctx_cm_menu);
+        });
+        click_mode_btn.add_controller(right_mode);
 
         let tag_ctrl = TagSelectionController {
             ctx: ctx.clone(),
             selection: tag_sel,
             anchor: Rc::default(),
             last_emitted: Rc::default(),
-            chips: Rc::new(RefCell::new(Vec::new())),
+            chips: tag_chips,
             focus_active: focus_active.clone(),
             preview_readonly: preview_readonly.clone(),
             query_chips: query_chips.clone(),
             finder: finder.clone(),
             click_mode: click_mode.clone(),
+            func_mode: func_mode.clone(),
         };
         let type_ctrl = TypeSelectionController {
             ctx: ctx.clone(),
             selection: type_sel,
             anchor: Rc::default(),
             last_emitted: Rc::default(),
-            chips: Rc::default(),
+            chips: type_chips,
             focus_active: focus_active.clone(),
             preview_readonly: preview_readonly.clone(),
             query_chips: query_chips.clone(),
             finder: finder.clone(),
             click_mode: click_mode.clone(),
+            func_mode: func_mode.clone(),
         };
         wire_clear_button(&clear_btn, &tag_ctrl, &type_ctrl, &click_mode);
-
-        let type_mode = Rc::new(Cell::new(false));
-        let type_toggle =
-            build_type_toggle(ctx, &type_mode, &tag_ctrl, &type_ctrl);
-        type_toggle.set_valign(gtk::Align::Center);
+        wire_type_toggle(&type_toggle, ctx, &type_sync, &tag_ctrl, &type_ctrl);
+        {
+            let (t_cb, k_cb) = (tag_ctrl.clone(), type_ctrl.clone());
+            *func_mode.on_change.borrow_mut() = Some(Rc::new(move || {
+                t_cb.sync_styles();
+                k_cb.sync_styles();
+            }));
+        }
 
         let trash = build_trash_button(tx);
 
@@ -2921,6 +3712,7 @@ impl Side {
         let header_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         header_row.append(&type_toggle);
         header_row.append(&click_mode_btn);
+        header_row.append(&func_mode_btn);
         header_row.append(&clear_btn);
         header_row.append(&filter_heading);
         header_row.append(&header_spacer);
@@ -3028,6 +3820,7 @@ impl Side {
             type_mode,
             type_toggle,
             click_mode,
+            func_mode,
             trash,
             cut_type_box,
             cut_types_flow,
@@ -3111,6 +3904,9 @@ impl Side {
             self.tag_ctrl.clear_focus_selection();
             self.type_ctrl.clear_focus_selection();
         }
+        self.func_mode
+            .button
+            .set_sensitive(!readonly && !self.focus_active.get());
         self.refresh_inspector_view();
         self.click_mode.sync_clear();
     }
@@ -3121,6 +3917,10 @@ impl Side {
             return;
         }
         self.click_mode.base.set(ClickMode::Replace);
+        self.func_mode.sync_focus();
+        self.func_mode
+            .button
+            .set_sensitive(!focused && !self.preview_readonly.get());
         self.tag_ctrl.clear_anchor();
         self.type_ctrl.clear_anchor();
         if focused {
@@ -3133,7 +3933,20 @@ impl Side {
             self.type_ctrl.apply_query_chips();
         }
         self.click_mode.sync_visual();
+        self.click_mode.type_sync.sync();
         self.click_mode.sync_clear();
+    }
+
+    pub fn apply_click_mode_prefs(&self, prefs: ClickModePrefs) {
+        self.click_mode.apply_prefs(prefs);
+    }
+
+    pub fn current_func(&self) -> QueryFunc {
+        self.func_mode.current()
+    }
+
+    pub fn consume_func_oneshot(&self) {
+        self.func_mode.consume_oneshot();
     }
 
     pub fn sync_query_chips(&self, states: &QueryChipStates) {
@@ -3269,12 +4082,18 @@ impl Side {
             true => "tag-chip",
             false => "tag-chip-forbidden",
         };
+        let func = if self.focus_active.get() {
+            QueryFunc::Id
+        } else {
+            self.func_mode.current()
+        };
+        let shown_text = func.display_chip(&text);
         let attached = selectable_tag_chip(
             Some(&prefix),
             &label_text,
             suffix.as_deref(),
-            &text,
-            &text,
+            &shown_text,
+            &shown_text,
             base_class,
             tag,
             Origin::Inspector,
@@ -3290,6 +4109,8 @@ impl Side {
             tag: tag.clone(),
             compact: attached,
             base_class,
+            base_display: text.clone(),
+            base_tooltip: text,
         });
     }
 
@@ -3297,12 +4118,18 @@ impl Side {
         let prefix = format!("{}:", tag.tag_type());
         let label_text = format_tag_label(tag);
         let text = format_tag_display(tag);
+        let func = if self.focus_active.get() {
+            QueryFunc::Id
+        } else {
+            self.func_mode.current()
+        };
+        let shown_text = func.display_chip(&text);
         let known = selectable_tag_chip(
             Some(&prefix),
             &label_text,
             None,
-            &text,
-            &text,
+            &shown_text,
+            &shown_text,
             "tag-chip",
             tag,
             Origin::Library,
@@ -3318,12 +4145,20 @@ impl Side {
             tag: tag.clone(),
             compact: known,
             base_class: "tag-chip",
+            base_display: text.clone(),
+            base_tooltip: text,
         });
     }
 
     fn type_chip(&self, flow: &WrapBox, entry: &TypeEntry) -> TypeChipEntry {
         let tag_type = &entry.tag_type;
-        let text = type_chip_text(tag_type);
+        let base_text = type_chip_text(tag_type);
+        let func = if self.focus_active.get() {
+            QueryFunc::Id
+        } else {
+            self.func_mode.current()
+        };
+        let text = func.display_chip(&base_text);
         let label = tag_chip_label(&text, "tag-chip");
         let click = gtk::GestureClick::new();
         click.set_button(gdk::BUTTON_PRIMARY);
@@ -3352,10 +4187,32 @@ impl Side {
         });
         label.add_controller(click);
         type_menu(&label, &self.ctx, tag_type.clone());
-        let (sel_drag, kind_drag) =
-            (self.type_ctrl.selection.clone(), tag_type.clone());
+        let (sel_drag, kind_drag, func_drag, focus_drag) = (
+            self.type_ctrl.selection.clone(),
+            tag_type.clone(),
+            self.func_mode.clone(),
+            self.focus_active.clone(),
+        );
         dnd::drag_source(&label, move |_| {
             let targets = sel_drag.borrow().drag_targets(&kind_drag);
+            let func = if focus_drag.get() {
+                QueryFunc::Id
+            } else {
+                func_drag.current()
+            };
+            if func != QueryFunc::Id {
+                let joined = targets
+                    .iter()
+                    .map(|t| format!("{t}:"))
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                let expr = func.apply(&joined);
+                let badge = func.display_chip(&joined);
+                return Some((
+                    badge,
+                    dnd::provider(Payload::Operand(expr), &[]),
+                ));
+            }
             let (badge, payload) = match targets.as_slice() {
                 [one] => (
                     format!("{one}:"),
@@ -3706,7 +4563,24 @@ impl Side {
         }
         let id = self.next_cut_id.get().wrapping_add(1);
         self.next_cut_id.set(id);
-        self.cut_types.borrow_mut().push(CutTypeEntry { id, types });
+        self.cut_types.borrow_mut().push(CutEntry {
+            id,
+            kind: CutKind::Types(types),
+        });
+        self.rebuild_cut_type_chips();
+        Some(id)
+    }
+
+    pub fn add_cut_operand(&self, operand: String) -> Option<u64> {
+        if operand.trim().is_empty() {
+            return None;
+        }
+        let id = self.next_cut_id.get().wrapping_add(1);
+        self.next_cut_id.set(id);
+        self.cut_types.borrow_mut().push(CutEntry {
+            id,
+            kind: CutKind::Operand(operand),
+        });
         self.rebuild_cut_type_chips();
         Some(id)
     }
@@ -3733,15 +4607,72 @@ impl Side {
         }
     }
 
-    fn cut_type_chip(&self, entry: &CutTypeEntry) -> gtk::Widget {
+    fn cut_type_chip(&self, entry: &CutEntry) -> gtk::Widget {
         let id = entry.id;
-        let text = cut_type_label(&entry.types);
-        let tooltip = cut_type_tooltip(&entry.types);
-        let payload = match entry.types.as_slice() {
+        match &entry.kind {
+            CutKind::Types(types) => self.cut_types_widget(id, types),
+            CutKind::Operand(expr) => self.cut_operand_widget(id, expr),
+        }
+    }
+
+    fn cut_operand_widget(&self, id: u64, expr: &str) -> gtk::Widget {
+        let widget: gtk::Widget = tag_chip_label(expr, "tag-chip").upcast();
+        let click = gtk::GestureClick::new();
+        click.set_button(gdk::BUTTON_PRIMARY);
+        let mods = Rc::new(Cell::new(gdk::ModifierType::empty()));
+        let cap = mods.clone();
+        click.connect_pressed(move |gesture, _, _, _| {
+            cap.set(gesture.current_event_state());
+        });
+        let (focus_rel, ro_rel, tx_rel, expr_rel, cm_rel) = (
+            self.focus_active.clone(),
+            self.preview_readonly.clone(),
+            self.ctx.tx.clone(),
+            expr.to_string(),
+            self.click_mode.clone(),
+        );
+        click.connect_released(move |_, _, _, _| {
+            if focus_rel.get() || ro_rel.get() {
+                return;
+            }
+            let mode = cm_rel.current(ClickMods::from_state(mods.get()));
+            tx_rel.emit(Msg::ApplyFuncQuery {
+                mode,
+                operands: vec![expr_rel.clone()],
+            });
+            tx_rel.emit(Msg::RemoveCutType(id));
+        });
+        widget.add_controller(click);
+
+        let ro_menu = self.preview_readonly.clone();
+        context_menu(&widget, &self.ctx, move |panel, tx| {
+            if ro_menu.get() {
+                return None;
+            }
+            let menu = gtk::Box::new(gtk::Orientation::Vertical, 4);
+            menu.append(&panel.button(
+                "枠から消す",
+                tx,
+                Msg::RemoveCutType(id),
+            ));
+            Some(menu)
+        });
+        dnd::chip_source(
+            &widget,
+            Payload::CutOperand(expr.to_string(), id),
+            expr,
+        );
+        widget
+    }
+
+    fn cut_types_widget(&self, id: u64, types: &[TagType]) -> gtk::Widget {
+        let text = cut_type_label(types);
+        let tooltip = cut_type_tooltip(types);
+        let payload = match types {
             [one] => Payload::Type(one.clone(), Origin::CutType(id)),
             many => Payload::Types(many.to_vec(), Origin::CutType(id)),
         };
-        let widget: gtk::Widget = if entry.types.len() > 1 {
+        let widget: gtk::Widget = if types.len() > 1 {
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 5);
             row.add_css_class("stack-chip");
             row.append(&stack_icon_widget(18));
@@ -3761,7 +4692,7 @@ impl Side {
         let (cap, tx_p, ts_p, ro_p) = (
             mods.clone(),
             self.ctx.tx.clone(),
-            entry.types.clone(),
+            types.to_vec(),
             self.preview_readonly.clone(),
         );
         click.connect_pressed(move |gesture, _, _, _| {
@@ -3771,18 +4702,31 @@ impl Side {
             }
             tx_p.emit(Msg::StageTempTypes(ts_p.clone()));
         });
-        let (focus_rel, ro_rel, tx_rel, ts_rel, cm_rel) = (
+        let (focus_rel, ro_rel, tx_rel, ts_rel, cm_rel, fm_rel) = (
             self.focus_active.clone(),
             self.preview_readonly.clone(),
             self.ctx.tx.clone(),
-            entry.types.clone(),
+            types.to_vec(),
             self.click_mode.clone(),
+            self.func_mode.clone(),
         );
         click.connect_released(move |_, _, _, _| {
             if focus_rel.get() || ro_rel.get() || ts_rel.is_empty() {
                 return;
             }
-            match cm_rel.current(ClickMods::from_state(mods.get())) {
+            let mode = cm_rel.current(ClickMods::from_state(mods.get()));
+            let func = fm_rel.current();
+            if func != QueryFunc::Id {
+                let operands = ts_rel
+                    .iter()
+                    .map(|t| func.apply(&format!("{t}:")))
+                    .collect();
+                tx_rel.emit(Msg::ApplyFuncQuery { mode, operands });
+                fm_rel.consume_oneshot();
+                tx_rel.emit(Msg::RemoveCutType(id));
+                return;
+            }
+            match mode {
                 ClickMode::Replace => {
                     tx_rel.emit(Msg::ReplaceQueryTypes(ts_rel.clone()));
                 }
@@ -3791,6 +4735,12 @@ impl Side {
                 }
                 ClickMode::And => {
                     tx_rel.emit(Msg::AppendQueryAndTypes(ts_rel.clone()));
+                }
+                ClickMode::Diff => {
+                    tx_rel.emit(Msg::AppendQueryDiffTypes(ts_rel.clone()));
+                }
+                ClickMode::Nest => {
+                    tx_rel.emit(Msg::PrependQueryNestTypes(ts_rel.clone()));
                 }
             }
             tx_rel.emit(Msg::RemoveCutType(id));
@@ -3868,6 +4818,20 @@ impl Side {
     }
 
     #[cfg(test)]
+    pub(crate) fn open_click_mode_menu_for_test(&self) {
+        open_click_mode_menu(
+            &self.click_mode.button,
+            &self.click_mode,
+            &self.ctx,
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_func_mode_menu_for_test(&self) {
+        open_func_mode_menu(&self.func_mode.button, &self.func_mode, &self.ctx);
+    }
+
+    #[cfg(test)]
     pub(crate) fn visible_tag_order_for_test(&self) -> Vec<TypedTag> {
         self.tag_ctrl.ordered_keys()
     }
@@ -3921,6 +4885,7 @@ mod tests {
     use relm4::gtk::glib;
     use relm4::gtk::prelude::*;
     use ttfm::types::ItemId;
+    use ttfm::TypedTag;
 
     use super::{
         attached_max_chips_height, attached_toggle_label,
@@ -3934,8 +4899,11 @@ mod tests {
     };
     use crate::app::{Msg, StageShelf, Staged};
     use crate::model::db::{Db, TagFilter, TypeEntry, TypeMatch};
-    use crate::model::query::{analyze_query_chips, STAR_QUERY};
+    use crate::model::query::{
+        analyze_query_chips, ChipQueryRole, QueryFunc, STAR_QUERY,
+    };
     use crate::model::tags::parse_tag;
+    use crate::model::ui_prefs::ClickModePrefs;
     use crate::ui::dnd::Origin;
     use crate::ui::overlay::Panel;
     use crate::ui::Ctx;
@@ -4643,8 +5611,18 @@ mod tests {
                 .child()
                 .and_downcast::<gtk::Stack>()
                 .expect("type toggle must contain Stack");
-            assert_eq!(stack.visible_child_name().as_deref(), Some("label"));
+            assert_eq!(stack.visible_child_name().as_deref(), Some("icon-off"));
             assert!(!side.type_toggle.has_css_class("side-type-scissors"));
+            let off_img = stack
+                .child_by_name("icon-off")
+                .and_downcast::<gtk::Image>()
+                .expect("icon-off must be Image");
+            let on_img = stack
+                .child_by_name("icon-on")
+                .and_downcast::<gtk::Image>()
+                .expect("icon-on must be Image");
+            assert_eq!(off_img.pixel_size(), 22);
+            assert_eq!(on_img.pixel_size(), 22);
 
             set_active_drag(Some(Payload::Tag(
                 parse_tag("status:todo").unwrap(),
@@ -4654,11 +5632,22 @@ mod tests {
             assert!(side.type_toggle.has_css_class("side-type-scissors"));
 
             set_active_drag(None);
-            assert_eq!(stack.visible_child_name().as_deref(), Some("label"));
+            assert_eq!(stack.visible_child_name().as_deref(), Some("icon-off"));
             assert!(!side.type_toggle.has_css_class("side-type-scissors"));
+            let off_img = stack
+                .child_by_name("icon-off")
+                .and_downcast::<gtk::Image>()
+                .expect("icon-off must be Image");
+            let on_img = stack
+                .child_by_name("icon-on")
+                .and_downcast::<gtk::Image>()
+                .expect("icon-on must be Image");
+            assert_eq!(off_img.pixel_size(), 22);
+            assert_eq!(on_img.pixel_size(), 22);
 
             side.apply_finder_filter("todo");
             side.show_types_tab();
+            assert_eq!(stack.visible_child_name().as_deref(), Some("icon-on"));
             side.show_inspector(0, Vec::new(), 1);
             assert_eq!(side.tab(), SideTab::Types);
             assert!(side.type_toggle.has_css_class("side-type-active"));
@@ -4890,31 +5879,107 @@ mod tests {
     fn click_mode_helpers_and_range_behave_as_designed() {
         use relm4::gtk::gdk;
 
-        assert_eq!(next_click_mode(ClickMode::Replace, false), ClickMode::Or);
-        assert_eq!(next_click_mode(ClickMode::Or, false), ClickMode::And);
-        assert_eq!(next_click_mode(ClickMode::And, false), ClickMode::Replace);
-        assert_eq!(next_click_mode(ClickMode::Replace, true), ClickMode::Or);
-        assert_eq!(next_click_mode(ClickMode::Or, true), ClickMode::Replace);
-        assert_eq!(next_click_mode(ClickMode::And, true), ClickMode::Replace);
-
+        let default_prefs = ClickModePrefs::default();
         assert_eq!(
-            effective_click_mode(ClickMode::Replace, false, true, false),
+            next_click_mode(ClickMode::Replace, false, &default_prefs.cycle),
             ClickMode::Or
         );
         assert_eq!(
-            effective_click_mode(ClickMode::Replace, false, false, true),
+            next_click_mode(ClickMode::Or, false, &default_prefs.cycle),
             ClickMode::And
         );
         assert_eq!(
-            effective_click_mode(ClickMode::Replace, true, false, true),
+            next_click_mode(ClickMode::And, false, &default_prefs.cycle),
+            ClickMode::Replace
+        );
+        let custom_cycle =
+            vec![ClickMode::Replace, ClickMode::Diff, ClickMode::Nest];
+        assert_eq!(
+            next_click_mode(ClickMode::Replace, false, &custom_cycle),
+            ClickMode::Diff
+        );
+        assert_eq!(
+            next_click_mode(ClickMode::Diff, false, &custom_cycle),
+            ClickMode::Nest
+        );
+        assert_eq!(
+            next_click_mode(ClickMode::Nest, false, &custom_cycle),
             ClickMode::Replace
         );
         assert_eq!(
-            effective_click_mode(ClickMode::And, true, false, false),
+            next_click_mode(ClickMode::And, false, &custom_cycle),
+            ClickMode::Replace
+        );
+        assert_eq!(
+            next_click_mode(ClickMode::Replace, true, &custom_cycle),
+            ClickMode::Or
+        );
+        assert_eq!(
+            next_click_mode(ClickMode::Or, true, &custom_cycle),
+            ClickMode::Replace
+        );
+        assert_eq!(
+            next_click_mode(ClickMode::Nest, true, &custom_cycle),
             ClickMode::Replace
         );
 
-        assert_eq!(click_mode_visual(ClickMode::Replace, false).0, "↑");
+        let custom_prefs = ClickModePrefs {
+            cycle: custom_cycle,
+            ctrl: ClickMode::Diff,
+            alt: ClickMode::Nest,
+        };
+        assert_eq!(
+            effective_click_mode(
+                ClickMode::Replace,
+                false,
+                true,
+                false,
+                &custom_prefs
+            ),
+            ClickMode::Diff
+        );
+        assert_eq!(
+            effective_click_mode(
+                ClickMode::Replace,
+                false,
+                false,
+                true,
+                &custom_prefs
+            ),
+            ClickMode::Nest
+        );
+        assert_eq!(
+            effective_click_mode(
+                ClickMode::Replace,
+                true,
+                false,
+                true,
+                &custom_prefs
+            ),
+            ClickMode::Replace
+        );
+        assert_eq!(
+            effective_click_mode(
+                ClickMode::Nest,
+                true,
+                false,
+                false,
+                &custom_prefs
+            ),
+            ClickMode::Replace
+        );
+        assert_eq!(
+            effective_click_mode(
+                ClickMode::Replace,
+                true,
+                true,
+                false,
+                &custom_prefs
+            ),
+            ClickMode::Or
+        );
+
+        assert_eq!(click_mode_visual(ClickMode::Replace, false).0, "🡔");
         assert_eq!(click_mode_visual(ClickMode::Replace, false).1, None);
         assert_eq!(click_mode_visual(ClickMode::Replace, true).0, ".");
         assert_eq!(
@@ -4924,6 +5989,16 @@ mod tests {
         assert_eq!(
             click_mode_visual(ClickMode::And, false).1,
             Some("click-mode-and")
+        );
+        assert_eq!(click_mode_visual(ClickMode::Diff, false).0, "-");
+        assert_eq!(
+            click_mode_visual(ClickMode::Diff, false).1,
+            Some("click-mode-diff")
+        );
+        assert_eq!(click_mode_visual(ClickMode::Nest, false).0, "&:");
+        assert_eq!(
+            click_mode_visual(ClickMode::Nest, false).1,
+            Some("click-mode-nest")
         );
 
         assert_eq!(
@@ -4992,7 +6067,13 @@ mod tests {
                 "{msgs:?}"
             );
 
-            // Replace clears non-OR state so subsequent deselect emits Replace.
+            // Highlighted And chip removes itself; clicking unselected replaces.
+            side.simulate_type_click_mods(&t0, ClickMods::default());
+            assert!(drain_msgs(&seen).iter().any(|m| matches!(
+                m,
+                Msg::RemoveQueryAndType(ty) if *ty == t0
+            )));
+            side.sync_query_chips(&analyze_query_chips(&format!("{t1}:")));
             side.simulate_type_click_mods(&t0, ClickMods::default());
             assert!(!side.type_ctrl.query_chips.borrow().has_non_or());
             drain_msgs(&seen);
@@ -5061,5 +6142,341 @@ mod tests {
             attached_toggle_label(true, 7).as_deref(),
             Some("折りたたむ")
         );
+    }
+
+    fn find_widget_by_name(
+        root: &impl IsA<gtk::Widget>,
+        name: &str,
+    ) -> gtk::Widget {
+        let mut stack = vec![root.upcast_ref::<gtk::Widget>().clone()];
+        while let Some(w) = stack.pop() {
+            if w.widget_name() == name {
+                return w;
+            }
+            let mut cur = w.first_child();
+            while let Some(child) = cur {
+                cur = child.next_sibling();
+                stack.push(child);
+            }
+        }
+        panic!("widget {name} not found");
+    }
+
+    #[test]
+    fn right_click_menus_and_type_sync_with_modifiers_work() {
+        crate::on_gtk_thread(|| {
+            let db = Db::shared_samples();
+            let (tx, rx) = relm4::channel::<Msg>();
+            let overlay = gtk::Overlay::new();
+            let panel = Panel::new(&overlay);
+            let ctx = Ctx {
+                tx,
+                db,
+                panel: panel.clone(),
+            };
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            glib::MainContext::default()
+                .spawn_local(collect_msgs(rx, seen.clone()));
+
+            let side = Side::new(&ctx);
+            overlay.set_child(Some(&side.inspector));
+            let _win = crate::test_window(420, 620, &overlay);
+            side.show_inspector(0, Vec::new(), 1);
+
+            let mode_btn =
+                find_widget_by_name(&side.inspector, "side-click-mode")
+                    .downcast::<gtk::Button>()
+                    .unwrap();
+            let func_btn =
+                find_widget_by_name(&side.inspector, "side-func-mode")
+                    .downcast::<gtk::Button>()
+                    .unwrap();
+
+            // Open click mode menu directly via helper and verify column layout.
+            side.open_click_mode_menu_for_test();
+            assert!(panel.is_open());
+
+            let grid = find_widget_by_name(&overlay, "click-mode-menu-grid")
+                .downcast::<gtk::Grid>()
+                .unwrap();
+            let header_at = |col: i32| -> Option<String> {
+                grid.child_at(col, 0)
+                    .and_downcast::<gtk::Label>()
+                    .map(|l| l.label().to_string())
+            };
+            assert_eq!(header_at(0).as_deref(), Some("表示"));
+            assert_eq!(header_at(1).as_deref(), Some("Ctrl"));
+            assert_eq!(header_at(2).as_deref(), Some("Alt"));
+            assert!(grid.child_at(3, 0).is_none());
+            assert_eq!(
+                grid.child_at(0, 1).map(|w| w.widget_name().to_string()),
+                Some("click-mode-cycle-replace".to_string())
+            );
+            assert_eq!(
+                grid.child_at(1, 1).map(|w| w.widget_name().to_string()),
+                Some("click-mode-ctrl-replace".to_string())
+            );
+            assert_eq!(
+                grid.child_at(2, 1).map(|w| w.widget_name().to_string()),
+                Some("click-mode-alt-replace".to_string())
+            );
+            let replace_name =
+                find_widget_by_name(&overlay, "click-mode-name-replace")
+                    .downcast::<gtk::Button>()
+                    .unwrap();
+            assert_eq!(
+                grid.child_at(3, 1),
+                Some(replace_name.clone().upcast::<gtk::Widget>())
+            );
+            assert!(replace_name.has_css_class("tag-chip-selected"));
+            assert!(!replace_name.has_css_class("click-mode-radio-replace"));
+
+            let nest_name =
+                find_widget_by_name(&overlay, "click-mode-name-nest")
+                    .downcast::<gtk::Button>()
+                    .unwrap();
+            nest_name.emit_clicked();
+            assert!(!panel.is_open());
+            assert_eq!(mode_btn.label().as_deref(), Some("&:"));
+            assert_eq!(side.tab(), SideTab::Types);
+
+            side.open_click_mode_menu_for_test();
+            let diff_cycle =
+                find_widget_by_name(&overlay, "click-mode-cycle-diff")
+                    .downcast::<gtk::CheckButton>()
+                    .unwrap();
+            let or_cycle = find_widget_by_name(&overlay, "click-mode-cycle-or")
+                .downcast::<gtk::CheckButton>()
+                .unwrap();
+            let and_cycle =
+                find_widget_by_name(&overlay, "click-mode-cycle-and")
+                    .downcast::<gtk::CheckButton>()
+                    .unwrap();
+            let replace_cycle =
+                find_widget_by_name(&overlay, "click-mode-cycle-replace")
+                    .downcast::<gtk::CheckButton>()
+                    .unwrap();
+            assert!(!diff_cycle.is_active());
+            diff_cycle.set_active(true);
+            or_cycle.set_active(false);
+            and_cycle.set_active(false);
+            // Only replace and diff remain; unchecking diff leaves replace as sole item.
+            diff_cycle.set_active(false);
+            assert!(!replace_cycle.is_sensitive());
+
+            let alt_nest = find_widget_by_name(&overlay, "click-mode-alt-nest")
+                .downcast::<gtk::CheckButton>()
+                .unwrap();
+            alt_nest.set_active(true);
+            let msgs = drain_msgs(&seen);
+            assert!(msgs.iter().any(|m| matches!(
+                m,
+                Msg::UpdateClickModePrefs(p) if p.alt == ClickMode::Nest
+            )));
+
+            // Switch back to Replace via name click, then hold Alt to auto-activate Types.
+            let replace_name =
+                find_widget_by_name(&overlay, "click-mode-name-replace")
+                    .downcast::<gtk::Button>()
+                    .unwrap();
+            replace_name.emit_clicked();
+            assert_eq!(side.tab(), SideTab::Tags);
+            side.set_modifier_keys_for_test(false, true);
+            assert_eq!(mode_btn.label().as_deref(), Some("&:"));
+            assert_eq!(side.tab(), SideTab::Types);
+            side.set_modifier_keys_for_test(false, false);
+            assert_eq!(mode_btn.label().as_deref(), Some("🡔"));
+            assert_eq!(side.tab(), SideTab::Tags);
+
+            // Function menu selects Avg -> auto Types + chip label update + oneshot reset.
+            side.open_func_mode_menu_for_test();
+            assert!(panel.is_open());
+            let avg_item = find_widget_by_name(&overlay, "func-mode-item-avg")
+                .downcast::<gtk::Button>()
+                .unwrap();
+            avg_item.emit_clicked();
+            assert!(!panel.is_open());
+            assert_eq!(func_btn.label().as_deref(), Some("μ"));
+            assert_eq!(side.tab(), SideTab::Types);
+            assert_eq!(side.current_func(), QueryFunc::Avg);
+
+            side.show_inspector(0, Vec::new(), 2);
+            let first_type_lbl =
+                side.type_ctrl.chips.borrow()[0].widget.label().to_string();
+            assert!(first_type_lbl.starts_with("μ("), "{first_type_lbl}");
+
+            side.add_cut_operand("sum(size:)".to_string());
+            assert!(side.cut_type_box.is_visible());
+            side.consume_func_oneshot();
+            assert_eq!(side.current_func(), QueryFunc::Id);
+            assert_eq!(side.tab(), SideTab::Tags);
+        });
+    }
+
+    #[test]
+    fn and_diff_nest_chip_click_emits_remove_msgs() {
+        crate::on_gtk_thread(|| {
+            let (ctx, rx) = test_ctx_with_rx();
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            glib::MainContext::default()
+                .spawn_local(collect_msgs(rx, seen.clone()));
+            let side = Side::new(&ctx);
+            side.apply_click_mode_prefs(ClickModePrefs {
+                cycle: vec![
+                    ClickMode::Replace,
+                    ClickMode::And,
+                    ClickMode::Diff,
+                    ClickMode::Nest,
+                ],
+                ctrl: ClickMode::Or,
+                alt: ClickMode::And,
+            });
+            side.show_inspector(0, Vec::new(), 1);
+
+            let mode_btn =
+                find_widget_by_name(&side.inspector, "side-click-mode")
+                    .downcast::<gtk::Button>()
+                    .unwrap();
+            let a = parse_tag("status:todo").unwrap();
+            let b = parse_tag("status:done").unwrap();
+            let proj = TagType::from("project");
+            let ext = TagType::from("extension");
+
+            // And mode: removes And or sole Or
+            mode_btn.emit_clicked(); // -> And
+            side.sync_query_chips(&analyze_query_chips(
+                "status:todo & status:done",
+            ));
+            drain_msgs(&seen);
+            side.simulate_tag_click_mods(&a, ClickMods::default());
+            assert!(drain_msgs(&seen).iter().any(|m| matches!(
+                m,
+                Msg::RemoveQueryAndTag(t) if *t == a
+            )));
+
+            side.sync_query_chips(&analyze_query_chips("status:todo"));
+            drain_msgs(&seen);
+            side.simulate_tag_click_mods(&a, ClickMods::default());
+            assert!(drain_msgs(&seen).iter().any(|m| matches!(
+                m,
+                Msg::ReplaceQueryTags(t) if t.is_empty()
+            )));
+
+            // Diff mode: removes Not tag/type
+            mode_btn.emit_clicked(); // -> Diff
+            side.sync_query_chips(&analyze_query_chips(
+                "status:todo - status:done",
+            ));
+            drain_msgs(&seen);
+            side.simulate_tag_click_mods(&b, ClickMods::default());
+            assert!(drain_msgs(&seen).iter().any(|m| matches!(
+                m,
+                Msg::RemoveQueryDiffTag(t) if *t == b
+            )));
+
+            side.sync_query_chips(&analyze_query_chips(
+                "project: -: extension:",
+            ));
+            side.show_types_tab();
+            side.show_inspector(0, Vec::new(), 1);
+            drain_msgs(&seen);
+            side.simulate_type_click_mods(&ext, ClickMods::default());
+            assert!(drain_msgs(&seen).iter().any(|m| matches!(
+                m,
+                Msg::RemoveQueryDiffType(t) if *t == ext
+            )));
+
+            // Nest mode: removes Nest type
+            mode_btn.emit_clicked(); // -> Nest
+            side.sync_query_chips(&analyze_query_chips(
+                "project: &: (status:todo)",
+            ));
+            drain_msgs(&seen);
+            side.simulate_type_click_mods(&proj, ClickMods::default());
+            assert!(drain_msgs(&seen).iter().any(|m| matches!(
+                m,
+                Msg::RemoveQueryNestType(t) if *t == proj
+            )));
+        });
+    }
+
+    #[test]
+    fn func_mode_highlights_matching_func_chips_and_click_removes_func() {
+        crate::on_gtk_thread(|| {
+            let (ctx, rx) = test_ctx_with_rx();
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            glib::MainContext::default()
+                .spawn_local(collect_msgs(rx, seen.clone()));
+            let side = Side::new(&ctx);
+            side.show_inspector(0, Vec::new(), 1);
+
+            let func_btn =
+                find_widget_by_name(&side.inspector, "side-func-mode")
+                    .downcast::<gtk::Button>()
+                    .unwrap();
+            let todo = parse_tag("status:todo").unwrap();
+            let done = parse_tag("status:done").unwrap();
+
+            side.sync_query_chips(&analyze_query_chips(
+                "status:todo | count(status:done)",
+            ));
+            let has_sel = |tag: &TypedTag| {
+                side.tag_ctrl
+                    .chips
+                    .borrow()
+                    .iter()
+                    .find(|c| &c.tag == tag)
+                    .unwrap()
+                    .compact
+                    .root
+                    .has_css_class("tag-chip-selected")
+            };
+            assert!(has_sel(&todo));
+            assert!(!has_sel(&done));
+
+            func_btn.emit_clicked(); // -> n (Count)
+            assert!(!has_sel(&todo));
+            assert!(has_sel(&done));
+
+            drain_msgs(&seen);
+            side.simulate_tag_click_mods(&done, ClickMods::default());
+            assert!(drain_msgs(&seen).iter().any(|m| matches!(
+                m,
+                Msg::RemoveQueryFuncTag {
+                    role: ChipQueryRole::Or,
+                    func: QueryFunc::Count,
+                    tag,
+                } if *tag == done
+            )));
+            assert_eq!(side.current_func(), QueryFunc::Id);
+            assert!(has_sel(&todo));
+            assert!(!has_sel(&done));
+
+            // Replace mode also removes And-role func chip instead of replacing.
+            side.sync_query_chips(&analyze_query_chips(
+                "status:todo & count(status:done)",
+            ));
+            func_btn.emit_clicked(); // -> Count
+            drain_msgs(&seen);
+            side.simulate_tag_click_mods(&done, ClickMods::default());
+            assert!(drain_msgs(&seen).iter().any(|m| matches!(
+                m,
+                Msg::RemoveQueryFuncTag {
+                    role: ChipQueryRole::And,
+                    func: QueryFunc::Count,
+                    tag,
+                } if *tag == done
+            )));
+        });
+    }
+
+    #[test]
+    fn type_toggle_symbolic_icon_svg_has_baked_rotation() {
+        let svg_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("resource/icon/typedtag-type-symbolic.svg");
+        let svg = std::fs::read_to_string(&svg_path)
+            .expect("typedtag-type-symbolic.svg must exist");
+        assert!(!svg.contains("transform="), "{svg}");
+        assert!(svg.contains("<path"), "{svg}");
     }
 }

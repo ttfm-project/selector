@@ -77,6 +77,13 @@ paned.horizontal > separator:dir(ltr) {
 .tag-chip-query-not:hover {
     background-color: rgba(176, 104, 108, 0.14);
 }
+.tag-chip-query-nest {
+    border: 1px dashed rgba(168, 120, 224, 0.72);
+    background-color: rgba(168, 120, 224, 0.10);
+}
+.tag-chip-query-nest:hover {
+    background-color: rgba(168, 120, 224, 0.18);
+}
 .tag-chip-selected {
     padding: 2px 8px;
     border-radius: 5px;
@@ -176,16 +183,18 @@ paned.horizontal > separator:dir(ltr) {
 }
 .side-type-toggle {
     min-height: 24px;
-    padding: 2px 8px;
+    padding: 1px 6px;
     border-radius: 999px;
     font-size: 12px;
     font-weight: bold;
+    transition: none;
     border: 1px solid alpha(currentColor, 0.28);
     background-color: alpha(currentColor, 0.05);
 }
+.side-type-toggle:checked,
 .side-type-toggle.side-type-active {
-    border: 1.5px solid @theme_selected_bg_color;
-    background-color: alpha(@theme_selected_bg_color, 0.16);
+    border: 1.5px solid alpha(currentColor, 0.72);
+    background-color: alpha(currentColor, 0.05);
 }
 .side-type-toggle.side-type-scissors {
     border: 1.5px solid alpha(@warning_color, 0.85);
@@ -193,11 +202,12 @@ paned.horizontal > separator:dir(ltr) {
 }
 .side-click-mode {
     min-height: 24px;
-    min-width: 28px;
-    padding: 2px 8px;
+    min-width: 24px;
+    padding: 2px 5px;
     border-radius: 999px;
     font-size: 12px;
     font-weight: bold;
+    transition: none;
     border: 1px solid alpha(currentColor, 0.28);
     background-color: alpha(currentColor, 0.05);
 }
@@ -208,6 +218,41 @@ paned.horizontal > separator:dir(ltr) {
 .side-click-mode.click-mode-and {
     border: 1.5px solid rgba(104, 158, 132, 0.90);
     background-color: rgba(104, 158, 132, 0.24);
+}
+.side-click-mode.click-mode-diff {
+    border: 1.5px solid rgba(224, 90, 90, 0.88);
+    background-color: rgba(224, 90, 90, 0.20);
+}
+.side-click-mode.click-mode-nest {
+    border: 1.5px solid rgba(168, 120, 224, 0.90);
+    background-color: rgba(168, 120, 224, 0.22);
+}
+.side-func-mode {
+    min-height: 24px;
+    min-width: 24px;
+    padding: 2px 5px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: bold;
+    transition: none;
+    border: 1px solid alpha(currentColor, 0.28);
+    background-color: alpha(currentColor, 0.05);
+}
+.side-func-mode.func-mode-active {
+    border: 1.5px solid @theme_selected_bg_color;
+    background-color: alpha(@theme_selected_bg_color, 0.18);
+}
+.side-func-mode.func-drop-ready {
+    border: 1.5px solid alpha(@warning_color, 0.85);
+    background-color: alpha(@warning_color, 0.18);
+}
+.click-mode-menu-grid {
+    padding: 4px;
+}
+.click-mode-menu-header {
+    font-size: 11px;
+    font-weight: bold;
+    opacity: 0.72;
 }
 .side-clear-button {
     min-height: 24px;
@@ -1004,11 +1049,23 @@ mod tests {
         assert!(badge.contains("alpha(currentColor, 0.08)"), "{badge}");
         let indirect = rule_body(MOCK_CSS, ".tag-chip-indirect");
         assert!(indirect.contains("opacity: 0.58"), "{indirect}");
+        assert!(MOCK_CSS.contains(".tag-chip-query-nest"));
         assert!(MOCK_CSS.contains(".side-type-toggle"));
+        let type_toggle = rule_body(MOCK_CSS, ".side-type-toggle");
+        assert!(type_toggle.contains("transition: none;"), "{type_toggle}");
+        assert!(MOCK_CSS.contains(".side-type-toggle:checked"));
         let type_active =
             rule_body(MOCK_CSS, ".side-type-toggle.side-type-active");
         assert!(
-            type_active.contains("alpha(@theme_selected_bg_color, 0.16)"),
+            type_active.contains("alpha(currentColor, 0.72)"),
+            "{type_active}"
+        );
+        assert!(
+            type_active.contains("alpha(currentColor, 0.05)"),
+            "{type_active}"
+        );
+        assert!(
+            !type_active.contains("@theme_selected_bg_color"),
             "{type_active}"
         );
         let type_scissors =
@@ -1018,10 +1075,25 @@ mod tests {
             "{type_scissors}"
         );
         assert!(MOCK_CSS.contains(".side-click-mode"));
+        let click_mode = rule_body(MOCK_CSS, ".side-click-mode");
+        assert!(click_mode.contains("transition: none;"), "{click_mode}");
+        assert!(click_mode.contains("min-width: 24px;"), "{click_mode}");
+        assert!(click_mode.contains("padding: 2px 5px;"), "{click_mode}");
         let click_or = rule_body(MOCK_CSS, ".side-click-mode.click-mode-or");
         assert!(click_or.contains("@theme_selected_bg_color"), "{click_or}");
         let click_and = rule_body(MOCK_CSS, ".side-click-mode.click-mode-and");
         assert!(click_and.contains("104, 158, 132"), "{click_and}");
+        assert!(MOCK_CSS.contains(".side-click-mode.click-mode-diff"));
+        assert!(MOCK_CSS.contains(".side-click-mode.click-mode-nest"));
+        assert!(MOCK_CSS.contains(".side-func-mode"));
+        let func_mode = rule_body(MOCK_CSS, ".side-func-mode");
+        assert!(func_mode.contains("transition: none;"), "{func_mode}");
+        assert!(func_mode.contains("min-width: 24px;"), "{func_mode}");
+        assert!(func_mode.contains("padding: 2px 5px;"), "{func_mode}");
+        assert!(MOCK_CSS.contains(".side-func-mode.func-mode-active"));
+        assert!(MOCK_CSS.contains(".side-func-mode.func-drop-ready"));
+        assert!(MOCK_CSS.contains(".click-mode-menu-grid"));
+        assert!(MOCK_CSS.contains(".click-mode-menu-header"));
         assert!(MOCK_CSS.contains(".side-clear-button"));
         let trash_ready =
             rule_body(MOCK_CSS, ".side-trash-button.trash-drop-ready");

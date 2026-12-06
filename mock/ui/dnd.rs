@@ -12,6 +12,7 @@ use ttfm::{TagType, TypedTag};
 
 use super::Tx;
 use crate::app::Msg;
+use crate::model::query::QueryFunc;
 use crate::model::stage::StageId;
 use crate::model::tags::{
     can_delete_library_tag, can_delete_library_type, can_untag, is_editable,
@@ -37,6 +38,8 @@ pub enum Payload {
     Query(String),
     #[cfg_attr(not(test), allow(dead_code))]
     Operand(String),
+    CutOperand(String, u64),
+    Func(QueryFunc),
     Favorite(usize),
 }
 
@@ -50,8 +53,10 @@ pub enum Zone {
     Side,
     SideSelected,
     SideTypeTab,
+    SideFuncButton,
     SideFinder,
     Query,
+    QueryBlock(usize),
     Center,
     Item(ItemId),
     Chip(TypedTag, Origin),
@@ -199,6 +204,13 @@ pub fn can_accept_drop(payload: &Payload, zone: &Zone, focused: bool) -> bool {
                 }
         }
         Zone::SideTypeTab => extract_cut_types(payload).is_some(),
+        Zone::SideFuncButton => matches!(
+            payload,
+            Payload::Tag(..)
+                | Payload::Tags(..)
+                | Payload::Type(..)
+                | Payload::Types(..)
+        ),
         Zone::SideFinder => {
             matches!(payload, Payload::Tag(..) | Payload::Type(..))
         }
@@ -211,7 +223,8 @@ pub fn can_accept_drop(payload: &Payload, zone: &Zone, focused: bool) -> bool {
                 _,
                 Origin::Staged(_) | Origin::Block(_) | Origin::CutType(_),
             )
-            | Payload::Types(_, Origin::Staged(_) | Origin::CutType(_)) => true,
+            | Payload::Types(_, Origin::Staged(_) | Origin::CutType(_))
+            | Payload::CutOperand(_, _) => true,
             Payload::Tag(t, Origin::Library) => can_delete_library_tag(t),
             Payload::Tags(ts, Origin::Library) => {
                 !ts.is_empty() && ts.iter().all(can_delete_library_tag)
@@ -235,9 +248,11 @@ pub fn can_accept_drop(payload: &Payload, zone: &Zone, focused: bool) -> bool {
             | Payload::Favorite(_) => true,
             Payload::Tag(t, _) => is_editable(&t.tag_type()),
             Payload::Tags(ts, _) => tags_editable(ts),
-            Payload::Type(..) | Payload::Types(..) | Payload::Operand(_) => {
-                false
-            }
+            Payload::Type(..)
+            | Payload::Types(..)
+            | Payload::Operand(_)
+            | Payload::CutOperand(_, _)
+            | Payload::Func(_) => false,
         },
         Zone::Stage => matches!(
             payload,
@@ -248,8 +263,14 @@ pub fn can_accept_drop(payload: &Payload, zone: &Zone, focused: bool) -> bool {
                 | Payload::Type(..)
                 | Payload::Types(..)
         ),
-        Zone::Query => !focused,
-        Zone::Home | Zone::Pinned(_) | Zone::Favorites => true,
+        Zone::Query => !focused && !matches!(payload, Payload::Func(_)),
+        Zone::QueryBlock(_) => {
+            !focused
+                && matches!(payload, Payload::Func(f) if *f != QueryFunc::Id)
+        }
+        Zone::Home | Zone::Pinned(_) | Zone::Favorites => {
+            !matches!(payload, Payload::Func(_))
+        }
     }
 }
 
@@ -512,6 +533,7 @@ mod tests {
         is_focus_active, set_active_drag, set_drag_blocked, set_focus_active,
         type_tab_preview_text, Origin, Payload, Zone,
     };
+    use crate::model::query::QueryFunc;
     use crate::model::tags::parse_tag;
 
     #[test]
@@ -706,6 +728,22 @@ mod tests {
         assert!(is_drag_blocked());
         set_drag_blocked(false);
         assert!(!is_drag_blocked());
+
+        let fn_sum = Payload::Func(QueryFunc::Sum);
+        let fn_id = Payload::Func(QueryFunc::Id);
+        let cut_op = Payload::CutOperand("sum(size:)".into(), 9);
+        assert!(can_accept_drop(&fn_sum, &Zone::QueryBlock(0), false));
+        assert!(!can_accept_drop(&fn_sum, &Zone::QueryBlock(0), true));
+        assert!(!can_accept_drop(&fn_id, &Zone::QueryBlock(0), false));
+        assert!(!can_accept_drop(&lib_proj, &Zone::QueryBlock(0), false));
+        assert!(!can_accept_drop(&fn_sum, &Zone::Query, false));
+        assert!(can_accept_drop(&lib_proj, &Zone::SideFuncButton, false));
+        assert!(can_accept_drop(&lib_type, &Zone::SideFuncButton, false));
+        assert!(can_accept_drop(&lib_many_ok, &Zone::SideFuncButton, false));
+        assert!(can_accept_drop(&many_types, &Zone::SideFuncButton, false));
+        assert!(!can_accept_drop(&items, &Zone::SideFuncButton, false));
+        assert!(can_accept_drop(&cut_op, &Zone::Trash, false));
+        assert!(can_accept_drop(&cut_op, &Zone::Query, false));
     }
 
     #[test]

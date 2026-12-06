@@ -22,7 +22,9 @@ use crate::model::preview::{
 };
 use crate::model::query::{
     analyze_query_chips, blocks, delete_block, is_operator, normalized,
-    remove_or_tag, remove_or_type, validate, QueryBar, STAR_QUERY,
+    remove_and_tag, remove_and_type, remove_diff_tag, remove_diff_type,
+    remove_func_tag, remove_func_type, remove_nest_type, remove_or_tag,
+    remove_or_type, validate, ChipQueryRole, QueryBar, QueryFunc, STAR_QUERY,
 };
 use crate::model::stage::{staged_for_focus, tags_or_query, types_or_query};
 pub use crate::model::stage::{StageClickOutcome, StageId, StageShelf, Staged};
@@ -32,7 +34,7 @@ use crate::model::tags::{
     item_path, item_title, parse_tag, tag_text, virtual_tag_item,
     virtual_type_item,
 };
-use crate::model::ui_prefs::UiPrefsStore;
+use crate::model::ui_prefs::{ClickMode, ClickModePrefs, UiPrefsStore};
 use crate::ui::bar::Bar;
 use crate::ui::dialogs::{edit_settings, first_run, Prompt, Settings};
 use crate::ui::dnd::{Payload, Zone};
@@ -112,8 +114,31 @@ pub enum Msg {
     AppendQueryOrTags(Vec<TypedTag>),
     AppendQueryOrTypes(Vec<TagType>),
     AppendQueryAndTypes(Vec<TagType>),
+    AppendQueryDiffTags(Vec<TypedTag>),
+    AppendQueryDiffTypes(Vec<TagType>),
+    PrependQueryNestTypes(Vec<TagType>),
+    ApplyFuncQuery {
+        mode: ClickMode,
+        operands: Vec<String>,
+    },
+    UpdateClickModePrefs(ClickModePrefs),
     RemoveQueryOrTag(TypedTag),
     RemoveQueryOrType(TagType),
+    RemoveQueryAndTag(TypedTag),
+    RemoveQueryAndType(TagType),
+    RemoveQueryDiffTag(TypedTag),
+    RemoveQueryDiffType(TagType),
+    RemoveQueryNestType(TagType),
+    RemoveQueryFuncTag {
+        role: ChipQueryRole,
+        func: QueryFunc,
+        tag: TypedTag,
+    },
+    RemoveQueryFuncType {
+        role: ChipQueryRole,
+        func: QueryFunc,
+        tag_type: TagType,
+    },
     ClearSideQuery,
     StagedClicked(StageId),
     FocusItems(Vec<ItemId>),
@@ -1357,12 +1382,94 @@ impl App {
                 let next = self.query.appended_all(&operands);
                 self.apply_tag_edit(next)
             }
+            Msg::AppendQueryDiffTags(tags) => {
+                if tags.is_empty() {
+                    return Ok(());
+                }
+                let operands: Vec<String> = tags.iter().map(tag_text).collect();
+                let next = self.query.appended_diff(&operands);
+                self.apply_tag_edit(next)
+            }
+            Msg::AppendQueryDiffTypes(types) => {
+                if types.is_empty() {
+                    return Ok(());
+                }
+                let operands: Vec<String> =
+                    types.iter().map(|t| format!("{t}:")).collect();
+                let next = self.query.appended_diff(&operands);
+                self.apply_tag_edit(next)
+            }
+            Msg::PrependQueryNestTypes(types) => {
+                if types.is_empty() {
+                    return Ok(());
+                }
+                let operands: Vec<String> =
+                    types.iter().map(|t| format!("{t}:")).collect();
+                let next = self.query.prepended_nest(&operands);
+                self.apply_tag_edit(next)
+            }
+            Msg::ApplyFuncQuery { mode, operands } => {
+                if operands.is_empty() {
+                    return Ok(());
+                }
+                let next = match mode {
+                    ClickMode::Replace => operands.join(" | "),
+                    ClickMode::Or => self.query.appended_or(&operands),
+                    ClickMode::And => self.query.appended_all(&operands),
+                    ClickMode::Diff => self.query.appended_diff(&operands),
+                    ClickMode::Nest => self.query.prepended_nest(&operands),
+                };
+                self.apply_tag_edit(next)
+            }
+            Msg::UpdateClickModePrefs(prefs) => {
+                self.ui_prefs.set_click_mode(prefs.clone())?;
+                self.side.apply_click_mode_prefs(prefs);
+                Ok(())
+            }
             Msg::RemoveQueryOrTag(tag) => {
                 let next = remove_or_tag(self.active_query(), &tag);
                 self.apply_tag_edit(next)
             }
             Msg::RemoveQueryOrType(tag_type) => {
                 let next = remove_or_type(self.active_query(), &tag_type);
+                self.apply_tag_edit(next)
+            }
+            Msg::RemoveQueryAndTag(tag) => {
+                let next = remove_and_tag(self.active_query(), &tag);
+                self.apply_tag_edit(next)
+            }
+            Msg::RemoveQueryAndType(tag_type) => {
+                let next = remove_and_type(self.active_query(), &tag_type);
+                self.apply_tag_edit(next)
+            }
+            Msg::RemoveQueryDiffTag(tag) => {
+                let next = remove_diff_tag(self.active_query(), &tag);
+                self.apply_tag_edit(next)
+            }
+            Msg::RemoveQueryDiffType(tag_type) => {
+                let next = remove_diff_type(self.active_query(), &tag_type);
+                self.apply_tag_edit(next)
+            }
+            Msg::RemoveQueryNestType(tag_type) => {
+                let next = remove_nest_type(self.active_query(), &tag_type);
+                self.apply_tag_edit(next)
+            }
+            Msg::RemoveQueryFuncTag { role, func, tag } => {
+                let next =
+                    remove_func_tag(self.active_query(), role, func, &tag);
+                self.apply_tag_edit(next)
+            }
+            Msg::RemoveQueryFuncType {
+                role,
+                func,
+                tag_type,
+            } => {
+                let next = remove_func_type(
+                    self.active_query(),
+                    role,
+                    func,
+                    &tag_type,
+                );
                 self.apply_tag_edit(next)
             }
             Msg::ClearSideQuery => {
@@ -1866,6 +1973,7 @@ pub(crate) fn blocked_by_focus(msg: &Msg, has_focus: bool) -> bool {
                 | Msg::UpdateDraft(_)
                 | Msg::CommitDraft
                 | Msg::Dropped(_, Zone::Query)
+                | Msg::Dropped(_, Zone::QueryBlock(_))
         )
 }
 
@@ -2042,6 +2150,7 @@ impl SimpleComponent for App {
             ui_prefs.data.focus_preview_enabled.clone();
         left_pane.set_show_headers(ui_prefs.data.show_headers);
         left_pane.set_split(ui_prefs.data.split);
+        side.apply_click_mode_prefs(ui_prefs.data.click_mode.clone());
         let mut staged = StageShelf::default();
         staged.set_keep_zero_rank(ui_prefs.data.keep_zero_rank_stage);
         let mut model = App {
@@ -2383,6 +2492,10 @@ mod tests {
             Msg::UpdateDraft("status:".into()),
             Msg::CommitDraft,
             Msg::Dropped(Payload::Query("a:1".into()), Zone::Query),
+            Msg::Dropped(
+                Payload::Func(crate::model::query::QueryFunc::Sum),
+                Zone::QueryBlock(0),
+            ),
         ];
         for msg in &blocked {
             assert!(blocked_by_focus(msg, true), "must block {msg:?}");
@@ -2397,6 +2510,21 @@ mod tests {
             Msg::AppendQueryAndTypes(Vec::new()),
             Msg::RemoveQueryOrTag(parse_tag("a:1").unwrap()),
             Msg::RemoveQueryOrType(TagType::from("a")),
+            Msg::RemoveQueryAndTag(parse_tag("a:1").unwrap()),
+            Msg::RemoveQueryAndType(TagType::from("a")),
+            Msg::RemoveQueryDiffTag(parse_tag("a:1").unwrap()),
+            Msg::RemoveQueryDiffType(TagType::from("a")),
+            Msg::RemoveQueryNestType(TagType::from("a")),
+            Msg::RemoveQueryFuncTag {
+                role: crate::model::query::ChipQueryRole::Or,
+                func: crate::model::query::QueryFunc::Count,
+                tag: parse_tag("a:1").unwrap(),
+            },
+            Msg::RemoveQueryFuncType {
+                role: crate::model::query::ChipQueryRole::Or,
+                func: crate::model::query::QueryFunc::Sum,
+                tag_type: TagType::from("a"),
+            },
             Msg::ClearSideQuery,
             Msg::SelectHistory(1),
             Msg::UndoQuery,
@@ -2446,8 +2574,31 @@ mod tests {
             Msg::AppendQueryOrTags(Vec::new()),
             Msg::AppendQueryOrTypes(Vec::new()),
             Msg::AppendQueryAndTypes(Vec::new()),
+            Msg::AppendQueryDiffTags(Vec::new()),
+            Msg::AppendQueryDiffTypes(Vec::new()),
+            Msg::PrependQueryNestTypes(Vec::new()),
+            Msg::ApplyFuncQuery {
+                mode: super::ClickMode::Replace,
+                operands: Vec::new(),
+            },
+            Msg::UpdateClickModePrefs(Default::default()),
             Msg::RemoveQueryOrTag(parse_tag("status:todo").unwrap()),
             Msg::RemoveQueryOrType(TagType::from("status")),
+            Msg::RemoveQueryAndTag(parse_tag("status:todo").unwrap()),
+            Msg::RemoveQueryAndType(TagType::from("status")),
+            Msg::RemoveQueryFuncTag {
+                role: crate::model::query::ChipQueryRole::Or,
+                func: crate::model::query::QueryFunc::Count,
+                tag: parse_tag("status:todo").unwrap(),
+            },
+            Msg::RemoveQueryFuncType {
+                role: crate::model::query::ChipQueryRole::Or,
+                func: crate::model::query::QueryFunc::Sum,
+                tag_type: TagType::from("status"),
+            },
+            Msg::RemoveQueryDiffTag(parse_tag("status:todo").unwrap()),
+            Msg::RemoveQueryDiffType(TagType::from("status")),
+            Msg::RemoveQueryNestType(TagType::from("status")),
             Msg::ClearSideQuery,
             Msg::TagSelectionChanged(Vec::new()),
             Msg::TypeSelectionChanged(Vec::new()),

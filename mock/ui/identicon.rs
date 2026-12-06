@@ -203,6 +203,12 @@ impl CompactTagChip {
     pub fn apply_max_width(&self, max_width: i32) {
         self.set_compacted(should_compact_single(self.slot, max_width));
     }
+
+    /// Update displayed text and tooltip when a function wrapper is toggled.
+    pub fn set_display(&self, display: &str, tooltip: &str) {
+        self.full_label.set_label(display);
+        self.root.set_tooltip_text(Some(tooltip));
+    }
 }
 
 pub fn fav_corner_badge(size: i32) -> gtk::DrawingArea {
