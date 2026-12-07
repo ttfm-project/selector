@@ -1,0 +1,1477 @@
+use std::path::Path;
+use std::time::Instant;
+
+use anyhow::Result;
+use ttfm::edit::confirm::{
+    ConfirmPrompt, ConfirmSummary, ConflictChoice, HardlinkChoice,
+    ReplaceChoice, TargetConflict,
+};
+use ttfm::edit::{FsMove, QueryType};
+use ttfm::types::{ItemId, Label, Order, SType};
+use ttfm::{SearchOptions, TagType};
+
+use crate::model::db::{Db, Page, TagCursor, TagFilter, PAGE_SIZE, TAG_PAGE};
+use crate::model::tags::{id_query, item_path, item_title, parse_tag};
+
+struct Answer(bool, usize);
+
+impl ConfirmPrompt for Answer {
+    fn ask_confirmation(&mut self, _: &ConfirmSummary) -> Result<bool> {
+        self.1 += 1;
+        Ok(self.0)
+    }
+
+    fn ask_replace_resolution(
+        &mut self,
+        _: &ItemId,
+        _: &TagType,
+        candidates: &[Label],
+    ) -> Result<ReplaceChoice> {
+        Ok(ReplaceChoice {
+            label: candidates[0].clone(),
+            for_all: true,
+        })
+    }
+
+    fn ask_conflict_resolution(
+        &mut self,
+        _: &ItemId,
+        _: &Path,
+        _: TargetConflict,
+    ) -> Result<ConflictChoice> {
+        Ok(ConflictChoice::Skip)
+    }
+
+    fn ask_hardlink_resolution(
+        &mut self,
+        _: &ItemId,
+        _: &[FsMove],
+    ) -> Result<HardlinkChoice> {
+        Ok(HardlinkChoice::All)
+    }
+
+    fn ask_mkdir_confirmation(&mut self, _: &Path) -> Result<bool> {
+        Ok(true)
+    }
+}
+
+fn names(db: &Db, query: &str) -> Vec<String> {
+    db.items(query).unwrap().iter().map(item_title).collect()
+}
+
+#[test]
+fn search_pages_through_the_sample_files() {
+    let db = Db::with_samples().unwrap();
+    let options = SearchOptions {
+        n: Some(10),
+        offset: Some(0),
+        ..Default::default()
+    };
+    let page = db.search("item_kind:file", options).unwrap();
+    assert_eq!(page.results.len(), 10);
+    assert!(page.has_more);
+    assert_eq!(names(&db, "status:todo"), ["main.rs"]);
+}
+
+#[test]
+fn edit_applies_only_after_confirmation() {
+    let db = Db::with_samples().unwrap();
+    let ids: Vec<ItemId> = db
+        .items("name:README.md")
+        .unwrap()
+        .iter()
+        .map(|item| item.id)
+        .collect();
+    let target = id_query(&ids);
+    let tag = |answer: &mut Answer| {
+        db.edit(&target, Some("project:new"), QueryType::Tag, answer)
+            .unwrap()
+            .updated
+    };
+    let mut no = Answer(false, 0);
+    assert_eq!(tag(&mut no), 0);
+    assert!(names(&db, "project:new").is_empty());
+    let mut yes = Answer(true, 0);
+    assert_eq!(tag(&mut yes), 1);
+    assert_eq!((no.1, yes.1), (1, 1));
+    assert_eq!(names(&db, "project:new"), ["README.md"]);
+}
+
+#[test]
+fn untag_without_tags_deletes_the_item() {
+    let db = Db::with_samples().unwrap();
+    let mut yes = Answer(true, 0);
+    let response = db
+        .edit(
+            "name:meeting.txt",
+            Some("item_id:"),
+            QueryType::Untag,
+            &mut yes,
+        )
+        .unwrap();
+    assert_eq!(response.deleted, 1);
+    assert!(names(&db, "name:meeting.txt").is_empty());
+}
+
+#[test]
+fn creating_a_tag_twice_reports_it_exists() {
+    let db = Db::with_samples().unwrap();
+    let tag = parse_tag("project:beta").unwrap();
+    assert!(db.create_tag(&tag).unwrap());
+    assert!(!db.create_tag(&tag).unwrap());
+    assert!(db.knows_tag(&tag));
+}
+
+fn texts(tags: &[ttfm::TypedTag]) -> Vec<String> {
+    let mut texts: Vec<String> =
+        tags.iter().map(|tag| tag.to_string()).collect();
+    texts.sort();
+    texts
+}
+
+fn every_page<T: Clone>(page_at: impl Fn(TagCursor) -> Page<T>) -> Vec<Vec<T>> {
+    let mut pages = Vec::new();
+    let mut cursor = Some(TagCursor::default());
+    while let Some(at) = cursor {
+        let page = page_at(at);
+        assert!(page.entries.len() <= TAG_PAGE);
+        cursor = page.next;
+        pages.push(page.entries);
+    }
+    pages
+}
+
+#[test]
+fn created_type_is_known_and_listed() {
+    let db = Db::with_samples().unwrap();
+    let mood = TagType::from("mood");
+    assert!(!db.knows_type(&mood));
+    assert!(db.knows_type(&TagType::from("project")));
+    assert!(db.knows_type(&TagType::from("size")));
+    assert!(db.create_type(&mood).unwrap());
+    assert!(!db.create_type(&mood).unwrap());
+    assert!(db.knows_type(&mood));
+    let listed = every_page(|at| db.type_page("moo", at)).concat();
+    assert_eq!(listed, [mood]);
+}
+
+#[test]
+fn type_page_has_no_placeholder_row_after_definitions_exist() {
+    let db = Db::with_samples().unwrap();
+    db.create_tag(&parse_tag("status:wip").unwrap()).unwrap();
+    db.create_type(&TagType::from("mood")).unwrap();
+    let listed = every_page(|at| db.type_page("", at)).concat();
+    let names: Vec<String> = listed.iter().map(|t| t.to_string()).collect();
+    assert!(
+        !names.iter().any(|n| n.eq_ignore_ascii_case("null")),
+        "{names:?}"
+    );
+    assert!(names.contains(&"mood".to_string()));
+}
+
+#[test]
+fn listings_follow_a_tag_of_a_new_type_attached_after_listing() {
+    let db = Db::with_samples().unwrap();
+    let empty = TagFilter::default();
+    let mood = TagType::from("mood");
+    assert!(!db.knows_type(&mood));
+    db.user_tag_page(&empty, TagCursor::default());
+    db.type_page("", TagCursor::default());
+    let mut yes = Answer(true, 0);
+    db.edit(
+        "name:README.md",
+        Some("mood:calm"),
+        QueryType::Tag,
+        &mut yes,
+    )
+    .unwrap();
+    let tags = db.user_tag_page(&empty, TagCursor::default()).entries;
+    assert!(texts(&tags).contains(&"mood:calm".to_string()));
+    let types = every_page(|at| db.type_page("moo", at)).concat();
+    assert_eq!(types, [mood.clone()]);
+    assert!(db.knows_type(&mood));
+}
+
+#[test]
+fn db_type_properties_reflects_custom_strategy_and_bitical_type() {
+    use ttfm::edit::EditStrategy;
+    use ttfm::types::BiticalType;
+
+    use crate::model::tags::TypeProperties;
+
+    let db = Db::with_samples().unwrap();
+    let project = TagType::from("project");
+    assert_eq!(
+        db.type_properties(&project),
+        TypeProperties {
+            is_builtin: false,
+            strategy: Some(EditStrategy::Append),
+            data_type: Some(BiticalType::String),
+        }
+    );
+
+    let mut yes = Answer(true, 0);
+    db.edit(
+        "type:project",
+        Some("strategy:replace"),
+        QueryType::Tag,
+        &mut yes,
+    )
+    .unwrap();
+    assert_eq!(
+        db.type_properties(&project),
+        TypeProperties {
+            is_builtin: false,
+            strategy: Some(EditStrategy::Replace),
+            data_type: Some(BiticalType::String),
+        }
+    );
+
+    let score = TagType::from("score");
+    db.create_type(&score).unwrap();
+    db.edit(
+        "type:score",
+        Some("bitical_type:integer"),
+        QueryType::Tag,
+        &mut yes,
+    )
+    .unwrap();
+    assert_eq!(
+        db.type_properties(&score),
+        TypeProperties {
+            is_builtin: false,
+            strategy: Some(EditStrategy::Append),
+            data_type: Some(BiticalType::Integer),
+        }
+    );
+}
+
+#[test]
+fn knows_attached_and_defined_tags_only() {
+    let db = Db::with_samples().unwrap();
+    let beta = parse_tag("project:beta").unwrap();
+    assert!(db.knows_tag(&parse_tag("project:selector").unwrap()));
+    assert!(!db.knows_tag(&beta));
+    db.create_tag(&beta).unwrap();
+    assert!(db.knows_tag(&beta));
+    let spaced = parse_tag("project:\"two words\"").unwrap();
+    assert!(!db.knows_tag(&spaced));
+    db.create_tag(&spaced).unwrap();
+    assert!(db.knows_tag(&spaced));
+}
+
+#[test]
+fn user_tag_page_lists_only_user_tags() {
+    let db = Db::with_samples().unwrap();
+    let page = db.user_tag_page(&TagFilter::default(), TagCursor::default());
+    assert_eq!(
+        texts(&page.entries),
+        [
+            "album:holiday",
+            "project:selector",
+            "status:done",
+            "status:todo"
+        ]
+    );
+    assert_eq!(page.next, None);
+}
+
+#[test]
+fn user_tag_page_lists_a_definition_exactly_once() {
+    let db = Db::with_samples().unwrap();
+    db.create_tag(&parse_tag("project:beta").unwrap()).unwrap();
+    db.create_tag(&parse_tag("project:selector").unwrap())
+        .unwrap();
+    let page = db.user_tag_page(&TagFilter::default(), TagCursor::default());
+    assert_eq!(
+        texts(&page.entries),
+        [
+            "album:holiday",
+            "project:beta",
+            "project:selector",
+            "status:done",
+            "status:todo"
+        ]
+    );
+}
+
+#[test]
+fn user_tag_page_filters_by_label_or_type_text() {
+    let db = Db::with_samples().unwrap();
+    let by_label =
+        db.user_tag_page(&TagFilter::new("", "sel"), TagCursor::default());
+    assert_eq!(texts(&by_label.entries), ["project:selector"]);
+    let by_type =
+        db.user_tag_page(&TagFilter::new("stat", ""), TagCursor::default());
+    assert_eq!(texts(&by_type.entries), ["status:done", "status:todo"]);
+    let both =
+        db.user_tag_page(&TagFilter::new("sta", "don"), TagCursor::default());
+    assert_eq!(texts(&both.entries), ["status:done"]);
+    let nothing =
+        db.user_tag_page(&TagFilter::new("zzz", ""), TagCursor::default());
+    assert!(nothing.entries.is_empty());
+    assert_eq!(nothing.next, None);
+}
+
+#[test]
+fn user_tags_load_twenty_at_a_time() {
+    let db = Db::with_samples().unwrap();
+    for index in 0..25 {
+        let tag = parse_tag(&format!("bulk:n{index:02}")).unwrap();
+        db.create_tag(&tag).unwrap();
+    }
+    let pages = every_page(|at| db.user_tag_page(&TagFilter::default(), at));
+    assert_eq!(pages[0].len(), TAG_PAGE);
+    let all: Vec<ttfm::TypedTag> = pages.concat();
+    let mut distinct = texts(&all);
+    distinct.dedup();
+    assert_eq!(distinct.len(), 29);
+    assert_eq!(all.len(), 29);
+}
+
+#[test]
+fn system_tags_load_twenty_at_a_time_without_user_tags() {
+    let db = Db::with_samples().unwrap();
+    let first = db.system_tag_page(&TagFilter::default(), TagCursor::default());
+    assert_eq!(first.entries.len(), TAG_PAGE);
+    assert!(first.next.is_some());
+    let pages = every_page(|at| db.system_tag_page(&TagFilter::default(), at));
+    let all: Vec<ttfm::TypedTag> = pages.concat();
+    let is_custom =
+        |tag: &ttfm::TypedTag| matches!(tag.tag_type(), TagType::Custom(_));
+    assert!(!all.iter().any(is_custom));
+    let mut distinct = texts(&all);
+    distinct.dedup();
+    assert_eq!(distinct.len(), all.len());
+    let every: Vec<ttfm::TypedTag> = db
+        .items("tag:*")
+        .unwrap()
+        .iter()
+        .filter_map(|item| parse_tag(&item_title(item)))
+        .filter(|tag| !is_custom(tag))
+        .collect();
+    let all_texts = texts(&all);
+    for tag in &every {
+        assert!(
+            all_texts.contains(&tag.to_string()),
+            "missing partition tag {tag}"
+        );
+    }
+    assert!(all_texts.contains(&"item_kind:file".to_string()));
+    assert!(all_texts.contains(&"origin:file".to_string()));
+    assert!(all_texts.contains(&"rank:0".to_string()));
+    assert!(all_texts.iter().any(|s| s.starts_with("item_id:")));
+    assert!(all_texts.iter().any(|s| s.starts_with("size:")));
+    assert!(all_texts.iter().any(|s| s.starts_with("mtime:")));
+}
+
+#[test]
+fn system_tag_page_filters_by_text() {
+    let db = Db::with_samples().unwrap();
+    let by_type = TagFilter::new("extension", "");
+    let found =
+        texts(&every_page(|at| db.system_tag_page(&by_type, at)).concat());
+    assert!(found.contains(&"extension:rs".to_string()), "{found:?}");
+    assert!(found.iter().all(|text| text.starts_with("extension:")));
+    let both = TagFilter::new("ext", "to");
+    let found = texts(&every_page(|at| db.system_tag_page(&both, at)).concat());
+    assert_eq!(found, ["extension:toml"]);
+    let by_label = TagFilter::new("", "toml");
+    let found =
+        texts(&every_page(|at| db.system_tag_page(&by_label, at)).concat());
+    assert!(found.contains(&"extension:toml".to_string()), "{found:?}");
+    assert!(found.iter().all(|text| text.contains("toml")), "{found:?}");
+}
+
+#[test]
+fn types_load_twenty_at_a_time_and_filter_by_text() {
+    let db = Db::with_samples().unwrap();
+    let pages = every_page(|at| db.type_page("", at));
+    assert_eq!(pages[0].len(), TAG_PAGE);
+    let all: Vec<String> =
+        pages.concat().iter().map(|t| t.to_string()).collect();
+    assert_eq!(all.len(), db.items("type:*").unwrap().len());
+    assert!(all.contains(&"project".to_string()));
+    let found = every_page(|at| db.type_page("stat", at)).concat();
+    let found: Vec<String> = found.iter().map(|t| t.to_string()).collect();
+    assert_eq!(found, ["status"]);
+}
+
+#[test]
+fn operand_candidates_list_user_tags_before_every_type() {
+    let db = Db::with_samples().unwrap();
+    let all = db.operand_candidates("");
+    let user = [
+        "album:holiday",
+        "project:selector",
+        "status:done",
+        "status:todo",
+    ];
+    assert_eq!(&all[..4], user, "{all:?}");
+    for tag_type in ["name:", "size:", "project:"] {
+        assert!(all.contains(&tag_type.to_string()), "{all:?}");
+    }
+    assert_eq!(db.operand_candidates("project:"), ["project:selector"]);
+}
+
+#[test]
+fn operand_candidates_follow_a_comparison_operator() {
+    let db = Db::with_samples().unwrap();
+    let sizes = db.operand_candidates("size:>");
+    assert!(!sizes.is_empty());
+    assert!(sizes.iter().all(|s| s.starts_with("size:>")), "{sizes:?}");
+    let times = db.operand_candidates("mtime:<");
+    assert!(times.contains(&"mtime:<today".to_string()), "{times:?}");
+}
+
+#[test]
+fn ids_cover_registered_files_only() {
+    let db = Db::with_samples().unwrap();
+    let found = db.items("name:main.rs").unwrap();
+    let path = item_path(&found[0]).unwrap();
+    let ids = db.ids_of(&[path, "/nowhere/unknown.bin".into()]).unwrap();
+    assert_eq!(ids, [found[0].id]);
+}
+
+#[test]
+fn candidates_complete_labels_and_types() {
+    let db = Db::with_samples().unwrap();
+    let labels = db.panel_candidates("status:do");
+    assert!(labels.contains(&"status:done".to_string()), "{labels:?}");
+    let types = db.panel_candidates("sta");
+    assert!(types.iter().any(|t| t.starts_with("status")), "{types:?}");
+    let all = db.panel_candidates("status:");
+    assert!(all.contains(&"status:todo".to_string()), "{all:?}");
+}
+
+#[test]
+fn cached_star_paging_serves_subsequent_pages_immediately() {
+    let db = Db::with_samples().unwrap();
+    let page_opts = |offset| SearchOptions {
+        n: Some(PAGE_SIZE),
+        offset: Some(offset),
+        order: vec![Order::desc(SType::Rank)],
+        ..Default::default()
+    };
+    let p0 = db.search("*:*", page_opts(0)).unwrap();
+    assert_eq!(p0.results.len(), PAGE_SIZE);
+    assert!(p0.has_more);
+
+    let t1 = Instant::now();
+    let p1 = db.search("*:*", page_opts(PAGE_SIZE)).unwrap();
+    let elapsed = t1.elapsed();
+    assert_eq!(p1.results.len(), PAGE_SIZE);
+    assert!(p1.has_more);
+    assert!(
+        elapsed.as_millis() < 50,
+        "second page took {elapsed:?}, expected cached slice"
+    );
+    assert!(p1.results.iter().all(|i| !p0.results.contains(i)));
+}
+
+#[test]
+fn search_past_end_returns_empty_with_no_more() {
+    let db = Db::with_samples().unwrap();
+    let res = db
+        .search(
+            "status:todo",
+            SearchOptions {
+                n: Some(10),
+                offset: Some(99),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(res.results.is_empty());
+    assert!(!res.has_more);
+}
+
+#[test]
+fn search_cache_invalidates_after_edit_and_create_tag() {
+    let db = Db::with_samples().unwrap();
+    assert!(names(&db, "project:new").is_empty());
+
+    let ids: Vec<ItemId> = db
+        .items("name:README.md")
+        .unwrap()
+        .iter()
+        .map(|item| item.id)
+        .collect();
+    let mut yes = Answer(true, 0);
+    db.edit(
+        &id_query(&ids),
+        Some("project:new"),
+        QueryType::Tag,
+        &mut yes,
+    )
+    .unwrap();
+    assert_eq!(names(&db, "project:new"), ["README.md"]);
+
+    let tag = parse_tag("project:beta").unwrap();
+    assert!(!db.knows_tag(&tag));
+    assert!(db.create_tag(&tag).unwrap());
+    assert!(db.knows_tag(&tag));
+}
+
+#[test]
+fn escape_ttql_quoted_handles_quotes_backslashes_and_glob_meta() {
+    use crate::model::db::escape_ttql_quoted;
+
+    assert_eq!(escape_ttql_quoted("a\"b\\c", false), "a\\\"b\\\\c");
+    assert_eq!(escape_ttql_quoted("a*b?[c]", false), "a*b?[c]");
+    assert_eq!(escape_ttql_quoted("a\nb\rc\td", false), "a\\nb\\rc\\td");
+    assert_eq!(
+        escape_ttql_quoted("a\\b*?[c]", true),
+        "a\\\\\\\\b\\*\\?\\[c\\]"
+    );
+    assert_eq!(escape_ttql_quoted("a\"b", true), "a\\\"b");
+}
+
+#[test]
+fn tag_exact_and_glob_queries_format_ttql_selectors() {
+    use crate::model::db::{tag_exact_query, tag_glob_query};
+
+    let spaced = parse_tag("project:\"two words\"").unwrap();
+    assert_eq!(tag_exact_query(&spaced), "tag:\"project:two words\"");
+
+    let quoted = parse_tag("project:\"say \\\"hi\\\"\"").unwrap();
+    assert_eq!(tag_exact_query(&quoted), "tag:\"project:say \\\"hi\\\"\"");
+
+    assert_eq!(tag_glob_query("project", ""), "tag:\"project:*\"");
+    assert_eq!(
+        tag_glob_query("project", "a*b[1]"),
+        "tag:\"project:*a\\*b\\[1\\]*\""
+    );
+    assert_eq!(
+        tag_glob_query("project", "c:\\dir"),
+        "tag:\"project:*c:\\\\\\\\dir*\""
+    );
+}
+
+#[test]
+fn parse_tag_row_handles_typed_labels_spaces_quotes_and_empty() {
+    use crate::model::db::parse_tag_row;
+
+    assert_eq!(parse_tag_row("is_dir:true"), parse_tag("is_dir:true"));
+    assert_eq!(
+        parse_tag_row("project:two words").unwrap().to_string(),
+        "project:two words"
+    );
+    assert_eq!(
+        parse_tag_row("project:say \"hi\"").unwrap().to_string(),
+        "project:say \"hi\""
+    );
+    assert_eq!(parse_tag_row("project:"), None);
+    assert_eq!(parse_tag_row("no_colon"), None);
+}
+
+#[test]
+fn partition_origins_counts_valid_origins_and_refreshes_on_create() {
+    let db = Db::with_samples().unwrap();
+    assert_eq!(db.partition_origins("project"), 1);
+    assert_eq!(db.partition_origins("extension"), 1);
+    assert_eq!(db.partition_origins("brandnew"), 0);
+    assert_eq!(db.partition_origins("size"), 0);
+
+    let created = parse_tag("brandnew:v1").unwrap();
+    assert!(db.create_tag(&created).unwrap());
+    assert_eq!(db.partition_origins("brandnew"), 1);
+}
+
+#[test]
+fn partition_sources_orders_and_filters_user_and_system_partitions() {
+    let db = Db::with_samples().unwrap();
+    let user = db.partition_sources(true, &TagFilter::default());
+    assert_eq!(
+        user,
+        ["tag:\"album:*\"", "tag:\"project:*\"", "tag:\"status:*\""]
+    );
+
+    let user_filtered =
+        db.partition_sources(true, &TagFilter::new("pro", "sel"));
+    assert_eq!(user_filtered, ["tag:\"project:*sel*\""]);
+
+    let sys_filtered =
+        db.partition_sources(false, &TagFilter::new("ext", "to"));
+    assert_eq!(sys_filtered, ["tag:\"extension:*to*\""]);
+
+    let sys_all = db.partition_sources(false, &TagFilter::default());
+    assert!(!sys_all.iter().any(|q| q.contains("project:")));
+
+    let extra = parse_tag("alpha_tag:v1").unwrap();
+    assert!(db.create_tag(&extra).unwrap());
+    let user_after = db.partition_sources(true, &TagFilter::default());
+    assert_eq!(user_after[..2], ["tag:\"album:*\"", "tag:\"alpha_tag:*\""]);
+}
+
+#[test]
+fn type_page_and_knows_type_ignore_null_and_paginate_at_tag_page() {
+    let db = Db::with_samples().unwrap();
+    let mood = TagType::from("mood");
+    assert!(!db.knows_type(&mood));
+    assert!(db.create_type(&mood).unwrap());
+    assert!(!db.create_type(&mood).unwrap());
+    assert!(db.knows_type(&mood));
+    assert!(db.knows_type(&TagType::from("size")));
+    assert!(!db.knows_type(&TagType::from("null")));
+    assert!(!db.knows_type(&TagType::from("NULL")));
+
+    for index in 0..TAG_PAGE {
+        let extra = TagType::from(format!("tpage{index:02}"));
+        assert!(db.create_type(&extra).unwrap());
+    }
+    let exact = db.type_page("tpage", TagCursor::default());
+    assert_eq!(exact.entries.len(), TAG_PAGE);
+    assert_eq!(exact.next, None);
+
+    assert!(db.create_type(&TagType::from("tpage20")).unwrap());
+    let first = db.type_page("tpage", TagCursor::default());
+    assert_eq!(first.entries.len(), TAG_PAGE);
+    let second = db.type_page("tpage", first.next.unwrap());
+    assert_eq!(second.entries.len(), 1);
+    assert_eq!(second.next, None);
+}
+
+#[test]
+fn lookup_tag_kind_and_knows_tag_distinguish_defined_attached_and_excluded() {
+    use ttfm::ItemKind;
+
+    let db = Db::with_samples().unwrap();
+    let selector = parse_tag("project:selector").unwrap();
+    let missing = parse_tag("brandnew:missing").unwrap();
+    let part_miss = parse_tag("project:missing").unwrap();
+
+    assert_eq!(db.lookup_tag_kind(&missing), None);
+    assert_eq!(db.lookup_tag_kind(&part_miss), None);
+    assert_eq!(db.lookup_tag_kind(&selector), Some(ItemKind::Volatile));
+    assert!(db.knows_tag(&selector));
+    assert!(!db.knows_tag(&missing));
+    assert!(!db.knows_tag(&part_miss));
+
+    assert!(db.create_tag(&selector).unwrap());
+    assert!(!db.create_tag(&selector).unwrap());
+    assert!(db.knows_tag(&selector));
+
+    let spaced = parse_tag("project:\"two words\"").unwrap();
+    assert!(db.create_tag(&spaced).unwrap());
+    assert!(!db.create_tag(&spaced).unwrap());
+    assert_eq!(db.lookup_tag_kind(&spaced), Some(ItemKind::Tag));
+    assert!(db.knows_tag(&spaced));
+
+    assert!(db.knows_tag(&parse_tag("size:20").unwrap()));
+    assert!(!db.knows_tag(&parse_tag("size:999999").unwrap()));
+}
+
+#[test]
+fn knows_tag_escapes_glob_metacharacters_when_checking_exact_match() {
+    let db = Db::with_samples().unwrap();
+    let ids: Vec<ItemId> = db
+        .items("name:main.rs")
+        .unwrap()
+        .iter()
+        .map(|item| item.id)
+        .collect();
+    let mut yes = Answer(true, 0);
+    db.edit(
+        &id_query(&ids),
+        Some("project:\"a1\""),
+        QueryType::Tag,
+        &mut yes,
+    )
+    .unwrap();
+    let bracketed = parse_tag("project:\"a[1]\"").unwrap();
+    assert!(db.create_tag(&bracketed).unwrap());
+    assert!(db.knows_tag(&bracketed));
+    assert!(!db.knows_tag(&parse_tag("project:\"a[2]\"").unwrap()));
+    assert!(!db.knows_tag(&parse_tag("project:\"xa[1]\"").unwrap()));
+}
+
+#[test]
+fn user_tag_page_lists_defined_spaced_tags_and_literal_filters() {
+    let db = Db::with_samples().unwrap();
+    let spaced = parse_tag("project:\"two words\"").unwrap();
+    let bracketed = parse_tag("project:\"a[1]\"").unwrap();
+    let plain = parse_tag("project:a1").unwrap();
+    assert!(db.create_tag(&spaced).unwrap());
+    assert!(db.create_tag(&bracketed).unwrap());
+    assert!(db.create_tag(&plain).unwrap());
+
+    let all = every_page(|at| db.tag_page(true, &TagFilter::default(), at));
+    let listed = texts(&all.concat());
+    assert!(
+        listed.contains(&"project:two words".to_string()),
+        "{listed:?}"
+    );
+    assert!(listed.contains(&"project:a[1]".to_string()), "{listed:?}");
+
+    let by_space =
+        every_page(|at| db.user_tag_page(&TagFilter::new("", "two words"), at));
+    assert_eq!(texts(&by_space.concat()), ["project:two words"]);
+
+    let by_bracket = every_page(|at| {
+        db.user_tag_page(&TagFilter::new("project", "a[1]"), at)
+    });
+    assert_eq!(texts(&by_bracket.concat()), ["project:a[1]"]);
+
+    let empty = db.user_tag_page(
+        &TagFilter::new("no_such_type", ""),
+        TagCursor::default(),
+    );
+    assert!(empty.entries.is_empty());
+    assert_eq!(empty.next, None);
+}
+
+#[test]
+fn system_tag_page_handles_glob_meta_filters_and_unknown_types() {
+    let db = Db::with_samples().unwrap();
+    let rs_names = every_page(|at| {
+        db.tag_page(false, &TagFilter::new("filename", ".rs"), at)
+    });
+    assert_eq!(
+        texts(&rs_names.concat()),
+        ["filename:main.rs", "filename:ui.rs"]
+    );
+
+    let bracket = every_page(|at| {
+        db.system_tag_page(&TagFilter::new("extension", "["), at)
+    });
+    assert!(bracket.concat().is_empty());
+
+    let unknown = db.system_tag_page(
+        &TagFilter::new("no_such_type", ""),
+        TagCursor::default(),
+    );
+    assert!(unknown.entries.is_empty());
+    assert_eq!(unknown.next, None);
+}
+
+#[test]
+fn system_tag_page_lists_fixed_intrinsic_and_nonzero_rank_fast() {
+    let db = Db::with_samples().unwrap();
+    let kind_tags = texts(
+        &every_page(|at| {
+            db.system_tag_page(&TagFilter::new("item_kind", ""), at)
+        })
+        .concat(),
+    );
+    assert!(kind_tags.contains(&"item_kind:file".to_string()));
+
+    let origin_tags = texts(
+        &every_page(|at| db.system_tag_page(&TagFilter::new("origin", ""), at))
+            .concat(),
+    );
+    assert!(origin_tags.contains(&"origin:file".to_string()));
+
+    let id_tags = texts(
+        &every_page(|at| {
+            db.system_tag_page(&TagFilter::new("item_id", ""), at)
+        })
+        .concat(),
+    );
+    assert!(!id_tags.is_empty());
+    assert!(id_tags.iter().all(|s| s.starts_with("item_id:")));
+
+    let size_tags = texts(
+        &every_page(|at| db.system_tag_page(&TagFilter::new("size", ""), at))
+            .concat(),
+    );
+    assert!(!size_tags.is_empty());
+
+    let mtime_tags = texts(
+        &every_page(|at| db.system_tag_page(&TagFilter::new("mtime", ""), at))
+            .concat(),
+    );
+    assert!(!mtime_tags.is_empty());
+
+    let mut yes = Answer(true, 0);
+    db.edit("name:main.rs", Some("rank:7"), QueryType::Tag, &mut yes)
+        .unwrap();
+    let ranks = texts(
+        &every_page(|at| db.system_tag_page(&TagFilter::new("rank", ""), at))
+            .concat(),
+    );
+    assert!(ranks.contains(&"rank:0".to_string()), "{ranks:?}");
+    assert!(ranks.contains(&"rank:7".to_string()), "{ranks:?}");
+
+    let non_num = TagFilter::new("", "toml");
+    let sources = db.partition_sources(false, &non_num);
+    assert!(!sources.iter().any(|s| {
+        s.starts_with("item_id:")
+            || s.starts_with("size:")
+            || s.starts_with("mtime:")
+            || s.starts_with("rank:")
+    }));
+    let found =
+        texts(&every_page(|at| db.system_tag_page(&non_num, at)).concat());
+    assert!(found.contains(&"extension:toml".to_string()));
+}
+
+#[test]
+fn tag_filter_exact_match_rules() {
+    let todo = parse_tag("status:todo").unwrap();
+    let status = TagType::from("status");
+    let name = TagType::from("name");
+    let filename = TagType::from("filename");
+
+    let empty = TagFilter::default();
+    assert!(empty.is_empty());
+    assert!(!empty.is_exact_tag(&todo));
+    assert!(!empty.is_exact_type(&status));
+
+    let kind_only = TagFilter::new("name", "");
+    assert!(!kind_only.is_empty());
+    assert!(kind_only.is_exact_type(&name));
+    assert!(!kind_only.is_exact_type(&filename));
+    assert!(kind_only.is_exact_tag(&parse_tag("name:main.rs").unwrap()));
+    assert!(!kind_only.is_exact_tag(&parse_tag("filename:main.rs").unwrap()));
+
+    let label_only = TagFilter::new("", "todo");
+    assert!(label_only.is_exact_tag(&todo));
+    assert!(!label_only.is_exact_tag(&parse_tag("status:todo_extra").unwrap()));
+    assert!(!label_only.is_exact_type(&status));
+
+    let both = TagFilter::new("status", "todo");
+    assert!(both.is_exact_tag(&todo));
+    assert!(!both.is_exact_tag(&parse_tag("status:todo_extra").unwrap()));
+    assert!(!both.is_exact_tag(&parse_tag("project:todo").unwrap()));
+    assert!(both.is_exact_type(&status));
+}
+
+#[test]
+fn type_page_places_exact_match_first() {
+    let db = Db::with_samples().unwrap();
+    let page = db.type_page("name", TagCursor::default());
+    assert_eq!(page.entries.first(), Some(&TagType::from("name")));
+    assert!(page.entries.contains(&TagType::from("filename")));
+
+    let ordered = every_page(|at| db.type_page("name", at)).concat();
+    assert_eq!(ordered.first(), Some(&TagType::from("name")));
+    assert!(ordered.contains(&TagType::from("filename")));
+}
+
+#[test]
+fn tag_pages_place_exact_matches_first_without_duplicates_and_stay_fast() {
+    use std::collections::BTreeSet;
+
+    let db = Db::with_samples().unwrap();
+
+    // 1. Type-only filter places exact type (`name:*`) before `filename:*`.
+    let name_tags =
+        every_page(|at| db.system_tag_page(&TagFilter::new("name", ""), at))
+            .concat();
+    let first_filename = name_tags
+        .iter()
+        .position(|t| t.tag_type().to_string() == "filename")
+        .expect("filename:* partial matches must exist");
+    assert!(first_filename > 0);
+    assert!(name_tags[..first_filename]
+        .iter()
+        .all(|t| t.tag_type().to_string() == "name"));
+    let unique_name: BTreeSet<String> =
+        name_tags.iter().map(|t| t.to_string()).collect();
+    assert_eq!(unique_name.len(), name_tags.len());
+
+    // 2. Both kind + label uses exact dictionary source first, no dupes.
+    let todo_extra = parse_tag("status:todo_extra").unwrap();
+    let proj_todo = parse_tag("project:todo_list").unwrap();
+    assert!(db.create_tag(&todo_extra).unwrap());
+    assert!(db.create_tag(&proj_todo).unwrap());
+
+    let both_filter = TagFilter::new("status", "todo");
+    let sources = db.partition_sources(true, &both_filter);
+    assert_eq!(
+        sources.first().map(String::as_str),
+        Some("tag:\"status:todo\"")
+    );
+    let status_todo_tags: Vec<String> =
+        every_page(|at| db.user_tag_page(&both_filter, at))
+            .concat()
+            .into_iter()
+            .map(|t| t.to_string())
+            .collect();
+    assert_eq!(
+        status_todo_tags,
+        vec!["status:todo".to_string(), "status:todo_extra".to_string()]
+    );
+
+    // 3. Label-only puts exact label ahead of partial matches, no dupes.
+    let label_tags: Vec<String> =
+        every_page(|at| db.user_tag_page(&TagFilter::new("", "todo"), at))
+            .concat()
+            .into_iter()
+            .map(|t| t.to_string())
+            .collect();
+    assert_eq!(label_tags.first().map(String::as_str), Some("status:todo"));
+    assert!(label_tags.contains(&"status:todo_extra".to_string()));
+    assert!(label_tags.contains(&"project:todo_list".to_string()));
+    let unique_lbl: BTreeSet<&String> = label_tags.iter().collect();
+    assert_eq!(unique_lbl.len(), label_tags.len());
+}
+
+#[test]
+fn tag_filter_parse_and_classify_type_handle_single_and_colon_queries() {
+    use crate::model::db::TypeMatch;
+
+    assert_eq!(TagFilter::parse(""), TagFilter::default());
+    assert_eq!(TagFilter::parse(" * "), TagFilter::default());
+    assert_eq!(TagFilter::parse("todo"), TagFilter::any("todo"));
+    assert_eq!(
+        TagFilter::parse("status:todo"),
+        TagFilter::new("status", "todo")
+    );
+    assert_eq!(TagFilter::parse("status:"), TagFilter::new("status", ""));
+    assert_eq!(TagFilter::parse(":todo"), TagFilter::new("", "todo"));
+    assert_eq!(TagFilter::parse("status:*"), TagFilter::new("status", ""));
+
+    let stat = TagFilter::parse("status");
+    assert!(stat.admits(&parse_tag("status:done").unwrap()));
+    assert!(stat.admits(&parse_tag("note:status").unwrap()));
+    assert!(!stat.admits(&parse_tag("project:selector").unwrap()));
+    assert_eq!(
+        stat.classify_type(&TagType::from("status")),
+        TypeMatch::Exact
+    );
+    assert_eq!(
+        stat.classify_type(&TagType::from("status_v2")),
+        TypeMatch::Direct
+    );
+    assert_eq!(
+        stat.classify_type(&TagType::from("project")),
+        TypeMatch::Indirect
+    );
+
+    let colon = TagFilter::parse("status:todo");
+    assert_eq!(
+        colon.classify_type(&TagType::from("status")),
+        TypeMatch::Exact
+    );
+    let label_only = TagFilter::parse(":todo");
+    assert_eq!(
+        label_only.classify_type(&TagType::from("status")),
+        TypeMatch::Indirect
+    );
+}
+
+#[test]
+fn system_tag_page_includes_meta_wildcard_tags_and_filters_them() {
+    use std::collections::BTreeSet;
+
+    let db = Db::with_samples().unwrap();
+    let p1 = db.system_tag_page(&TagFilter::default(), TagCursor::default());
+    let first_two: Vec<String> =
+        p1.entries.iter().take(2).map(|t| t.to_string()).collect();
+    assert_eq!(first_two, ["tag:*", "type:*"]);
+
+    let all: Vec<String> =
+        every_page(|at| db.system_tag_page(&TagFilter::default(), at))
+            .concat()
+            .into_iter()
+            .map(|t| t.to_string())
+            .collect();
+    assert!(all.contains(&"tag:*".to_string()));
+    assert!(all.contains(&"type:*".to_string()));
+
+    let tag_hits: Vec<String> =
+        every_page(|at| db.system_tag_page(&TagFilter::parse("tag"), at))
+            .concat()
+            .into_iter()
+            .map(|t| t.to_string())
+            .collect();
+    assert_eq!(tag_hits.first().map(String::as_str), Some("tag:*"));
+
+    let type_hits: Vec<String> =
+        every_page(|at| db.system_tag_page(&TagFilter::parse("type"), at))
+            .concat()
+            .into_iter()
+            .map(|t| t.to_string())
+            .collect();
+    assert_eq!(type_hits.first().map(String::as_str), Some("type:*"));
+
+    let star_hits: Vec<String> =
+        every_page(|at| db.system_tag_page(&TagFilter::parse("type:"), at))
+            .concat()
+            .into_iter()
+            .map(|t| t.to_string())
+            .collect();
+    assert_eq!(star_hits, vec!["type:*".to_string()]);
+
+    let any_todo: Vec<String> =
+        every_page(|at| db.system_tag_page(&TagFilter::parse("toml"), at))
+            .concat()
+            .into_iter()
+            .map(|t| t.to_string())
+            .collect();
+    assert!(any_todo.contains(&"extension:toml".to_string()));
+    assert!(!any_todo.contains(&"tag:*".to_string()));
+    let unique: BTreeSet<&String> = all.iter().collect();
+    assert_eq!(unique.len(), all.len());
+}
+
+#[test]
+fn type_entry_page_splits_user_system_and_orders_exact_direct_indirect() {
+    use crate::model::db::TypeMatch;
+
+    let db = Db::with_samples().unwrap();
+    db.create_type(&TagType::from("todo_list")).unwrap();
+
+    let user_all =
+        every_page(|at| db.type_entry_page(true, &TagFilter::default(), at))
+            .concat();
+    assert!(user_all
+        .iter()
+        .any(|e| e.tag_type == TagType::from("project")));
+    assert!(!user_all
+        .iter()
+        .any(|e| e.tag_type == TagType::from("extension")));
+
+    let sys_all =
+        every_page(|at| db.type_entry_page(false, &TagFilter::default(), at))
+            .concat();
+    assert!(sys_all
+        .iter()
+        .any(|e| e.tag_type == TagType::from("extension")));
+    assert!(!sys_all
+        .iter()
+        .any(|e| e.tag_type == TagType::from("project")));
+
+    let todo_entries = every_page(|at| {
+        db.type_entry_page(true, &TagFilter::parse("todo"), at)
+    })
+    .concat();
+    let todo_idx = todo_entries
+        .iter()
+        .position(|e| e.tag_type == TagType::from("todo_list"))
+        .expect("direct type match must appear even with 0 tags");
+    let status_idx = todo_entries
+        .iter()
+        .position(|e| e.tag_type == TagType::from("status"))
+        .expect("indirect type via status:todo must appear");
+    assert!(todo_idx < status_idx);
+    assert_eq!(todo_entries[todo_idx].match_kind, TypeMatch::Direct);
+    assert_eq!(todo_entries[status_idx].match_kind, TypeMatch::Indirect);
+
+    let name_entries = every_page(|at| {
+        db.type_entry_page(false, &TagFilter::parse("name"), at)
+    })
+    .concat();
+    assert_eq!(name_entries[0].tag_type, TagType::from("name"));
+    assert_eq!(name_entries[0].match_kind, TypeMatch::Exact);
+    let fname = name_entries
+        .iter()
+        .find(|e| e.tag_type == TagType::from("filename"))
+        .unwrap();
+    assert_eq!(fname.match_kind, TypeMatch::Direct);
+}
+
+#[test]
+fn tag_filter_is_narrowing_of_checks_subset_inclusion() {
+    let empty = TagFilter::default();
+    let any_to = TagFilter::parse("to");
+    let any_todo = TagFilter::parse("todo");
+    let kind_stat = TagFilter::parse("status:");
+    let colon_todo = TagFilter::parse("status:todo");
+    let colon_proj = TagFilter::parse("project:todo");
+
+    assert!(empty.is_narrowing_of(&empty));
+    assert!(any_to.is_narrowing_of(&empty));
+    assert!(colon_todo.is_narrowing_of(&empty));
+    assert!(!empty.is_narrowing_of(&any_to));
+
+    assert!(any_todo.is_narrowing_of(&any_to));
+    assert!(!any_to.is_narrowing_of(&any_todo));
+    assert!(colon_todo.is_narrowing_of(&any_to));
+    assert!(colon_todo.is_narrowing_of(&TagFilter::parse("stat")));
+    assert!(!any_todo.is_narrowing_of(&kind_stat));
+
+    assert!(colon_todo.is_narrowing_of(&kind_stat));
+    assert!(colon_todo.is_narrowing_of(&TagFilter::new("status", "to")));
+    assert!(colon_todo.is_narrowing_of(&TagFilter::new("stat", "to")));
+    assert!(!colon_todo.is_narrowing_of(&colon_proj));
+    assert!(!TagFilter::new("status", "to").is_narrowing_of(&colon_todo));
+}
+
+#[test]
+fn filtered_tag_search_uses_constant_cross_queries_and_caches_toggles() {
+    let db = Db::with_samples().unwrap();
+    for index in 0..15 {
+        let tag = parse_tag(&format!("bulk{index:02}:alpha")).unwrap();
+        assert!(db.create_tag(&tag).unwrap());
+    }
+    assert!(db.create_tag(&parse_tag("bulk00:needle").unwrap()).unwrap());
+    assert!(db
+        .create_tag(&parse_tag("other:needle_extra").unwrap())
+        .unwrap());
+
+    let filter = TagFilter::parse("needle");
+    db.reset_tag_query_count();
+    let user = db.user_tag_page(&filter, TagCursor::default());
+    let user_queries = db.tag_query_count();
+    let user_strs: Vec<String> =
+        user.entries.iter().map(|t| t.to_string()).collect();
+    assert_eq!(user_strs, ["bulk00:needle", "other:needle_extra"]);
+    assert!(
+        user_queries <= 2,
+        "expected <= 2 cross-partition queries, got {user_queries}"
+    );
+
+    db.reset_tag_query_count();
+    let _sys = db.system_tag_page(&filter, TagCursor::default());
+    let sys_queries = db.tag_query_count();
+    assert!(
+        sys_queries <= 4,
+        "sys search must reuse dict cache + probes: {sys_queries}"
+    );
+
+    db.reset_tag_query_count();
+    let user_types = db.type_entry_page(true, &filter, TagCursor::default());
+    let sys_types = db.type_entry_page(false, &filter, TagCursor::default());
+    let user_again = db.user_tag_page(&filter, TagCursor::default());
+    assert_eq!(db.tag_query_count(), 0);
+    assert_eq!(user_again.entries, user.entries);
+    let type_names: Vec<String> = user_types
+        .entries
+        .iter()
+        .map(|e| e.tag_type.to_string())
+        .collect();
+    assert_eq!(type_names, ["bulk00", "other"]);
+    assert!(sys_types.entries.is_empty());
+}
+
+#[test]
+fn narrowing_completed_filter_uses_zero_db_queries_and_invalidates_on_write() {
+    let db = Db::with_samples().unwrap();
+    let broad = TagFilter::parse("to");
+    let broad_page = db.user_tag_page(&broad, TagCursor::default());
+    assert_eq!(broad_page.next, None);
+
+    db.reset_tag_query_count();
+    let mid = db.user_tag_page(&TagFilter::parse("tod"), TagCursor::default());
+    let narrow =
+        db.user_tag_page(&TagFilter::parse("todo"), TagCursor::default());
+    assert_eq!(db.tag_query_count(), 0);
+    assert_eq!(
+        mid.entries
+            .iter()
+            .map(|t| t.to_string())
+            .collect::<Vec<_>>(),
+        ["status:todo"]
+    );
+    assert_eq!(
+        narrow
+            .entries
+            .iter()
+            .map(|t| t.to_string())
+            .collect::<Vec<_>>(),
+        ["status:todo"]
+    );
+
+    let todo_new = parse_tag("status:todo_new").unwrap();
+    assert!(db.create_tag(&todo_new).unwrap());
+    let after =
+        db.user_tag_page(&TagFilter::parse("todo"), TagCursor::default());
+    assert_eq!(
+        after
+            .entries
+            .iter()
+            .map(|t| t.to_string())
+            .collect::<Vec<_>>(),
+        ["status:todo", "status:todo_new"]
+    );
+}
+
+#[test]
+fn type_entry_page_paginates_over_twenty_and_avoids_full_system_scan() {
+    use crate::model::db::TypeMatch;
+
+    let db = Db::with_samples().unwrap();
+    db.create_type(&TagType::from("marker_a")).unwrap();
+    db.create_type(&TagType::from("marker_b")).unwrap();
+    for index in 0..25 {
+        let tag = parse_tag(&format!("ind{index:02}:marker")).unwrap();
+        assert!(db.create_tag(&tag).unwrap());
+    }
+
+    let filter = TagFilter::parse("marker");
+    let p1 = db.type_entry_page(true, &filter, TagCursor::default());
+    assert_eq!(p1.entries.len(), TAG_PAGE);
+    assert_eq!(p1.entries[0].tag_type, TagType::from("marker_a"));
+    assert_eq!(p1.entries[0].match_kind, TypeMatch::Direct);
+    assert_eq!(p1.entries[1].tag_type, TagType::from("marker_b"));
+    assert_eq!(p1.entries[1].match_kind, TypeMatch::Direct);
+    assert!(p1.entries[2..]
+        .iter()
+        .all(|e| e.match_kind == TypeMatch::Indirect));
+    assert!(p1.next.is_some());
+
+    let p2 = db.type_entry_page(true, &filter, p1.next.unwrap());
+    assert_eq!(p2.entries.len(), 7);
+    assert!(p2
+        .entries
+        .iter()
+        .all(|e| e.match_kind == TypeMatch::Indirect));
+    assert_eq!(p2.next, None);
+
+    let note_filter = TagFilter::parse("note");
+    let tag_p1 = db.system_tag_page(&note_filter, TagCursor::default());
+    assert_eq!(tag_p1.entries.len(), TAG_PAGE);
+    assert!(tag_p1.next.is_some());
+
+    db.reset_tag_query_count();
+    let sys_p1 = db.type_entry_page(false, &note_filter, TagCursor::default());
+    assert_eq!(db.tag_query_count(), 0);
+    assert!(!sys_p1.entries.is_empty());
+    assert!(sys_p1.next.is_some());
+
+    let all_sys =
+        every_page(|at| db.type_entry_page(false, &note_filter, at)).concat();
+    let sys_names: Vec<String> =
+        all_sys.iter().map(|e| e.tag_type.to_string()).collect();
+    for expected in ["filename", "name", "parentdir", "path", "stem"] {
+        assert!(
+            sys_names.contains(&expected.to_string()),
+            "missing {expected} in {sys_names:?}"
+        );
+    }
+}
+
+#[test]
+fn extra_system_attrs_searchable_without_duplicate_integer_scan() {
+    let db = Db::with_samples().unwrap();
+    let zero = TagFilter::parse("0");
+    db.reset_tag_query_count();
+    let page = db.system_tag_page(&zero, TagCursor::default());
+    let zero_queries = db.tag_query_count();
+    assert_eq!(page.entries.first(), Some(&parse_tag("rank:0").unwrap()));
+    assert!(
+        zero_queries <= 10,
+        "page 1 numeric filter must avoid full scans: {zero_queries}"
+    );
+
+    let file = TagFilter::parse("file");
+    db.reset_tag_query_count();
+    let file_p1 = db.system_tag_page(&file, TagCursor::default());
+    let p1_queries = db.tag_query_count();
+    assert!(
+        p1_queries <= 12,
+        "string projection probes must avoid duplicate passes: {p1_queries}"
+    );
+    assert!(file_p1
+        .entries
+        .iter()
+        .any(|t| t.to_string() == "item_kind:file"));
+    assert!(file_p1
+        .entries
+        .iter()
+        .any(|t| t.to_string() == "origin:file"));
+}
+
+#[test]
+fn plan_and_delete_library_tags_untags_items_and_removes_stored_defs() {
+    let db = Db::with_samples().unwrap();
+    let files = db.items("item_kind:file").unwrap();
+    assert!(files.len() >= 2);
+    let q_two = id_query(&[files[0].id, files[1].id]);
+    let q_one = id_query(&[files[0].id]);
+
+    // Case 1: Volatile-only tag attached to 2 items.
+    let vol = parse_tag("libtag:vol").unwrap();
+    db.edit(
+        &q_two,
+        Some("libtag:vol"),
+        QueryType::Tag,
+        &mut Answer(true, 0),
+    )
+    .unwrap();
+    let sum1 = db.plan_delete_tags(&[vol.clone()]).unwrap();
+    assert_eq!(sum1.affected_items, 2);
+    assert_eq!(sum1.stored_tag_defs, 0);
+    let res1 = db.delete_library_tags(&[vol.clone()]).unwrap();
+    assert!(res1.untagged_items >= 2);
+    assert_eq!(res1.deleted_defs, 0);
+    assert!(db.items("libtag:vol").unwrap().is_empty());
+    assert!(db
+        .user_tag_page(&TagFilter::parse("libtag:vol"), TagCursor::default())
+        .entries
+        .is_empty());
+
+    // Case 2: Stored unused tag (create_tag).
+    let stored_only = parse_tag("libtag:stored").unwrap();
+    assert!(db.create_tag(&stored_only).unwrap());
+    let sum2 = db.plan_delete_tags(&[stored_only.clone()]).unwrap();
+    assert_eq!(sum2.affected_items, 0);
+    assert_eq!(sum2.stored_tag_defs, 1);
+    let res2 = db.delete_library_tags(&[stored_only.clone()]).unwrap();
+    assert_eq!(res2.untagged_items, 0);
+    assert_eq!(res2.deleted_defs, 1);
+    assert!(db.find_tag_item(&stored_only).is_none());
+    assert!(db
+        .user_tag_page(&TagFilter::parse("libtag:stored"), TagCursor::default())
+        .entries
+        .is_empty());
+
+    // Case 3 & 4: Attached + Stored tag and shared item count dedup.
+    let t_a = parse_tag("libtag:both_a").unwrap();
+    let t_b = parse_tag("libtag:both_b").unwrap();
+    assert!(db.create_tag(&t_a).unwrap());
+    db.edit(
+        &q_two,
+        Some("libtag:both_a"),
+        QueryType::Tag,
+        &mut Answer(true, 0),
+    )
+    .unwrap();
+    db.edit(
+        &q_one,
+        Some("libtag:both_b"),
+        QueryType::Tag,
+        &mut Answer(true, 0),
+    )
+    .unwrap();
+    let sum3 = db
+        .plan_delete_tags(&[t_a.clone(), t_b.clone(), t_a.clone()])
+        .unwrap();
+    assert_eq!(sum3.affected_items, 2);
+    assert_eq!(sum3.stored_tag_defs, 1);
+    let res3 = db.delete_library_tags(&[t_a.clone(), t_b.clone()]).unwrap();
+    assert!(res3.untagged_items >= 3);
+    assert_eq!(res3.deleted_defs, 1);
+    assert!(db.items("libtag:*").unwrap().is_empty());
+    assert!(db.find_tag_item(&t_a).is_none());
+
+    // Case 5: Rejects system / wildcard tags.
+    for bad in ["size:10", "name:foo", "tag:*"] {
+        let tag = parse_tag(bad).unwrap();
+        assert!(db.plan_delete_tags(&[tag.clone()]).is_err(), "{bad}");
+        assert!(db.delete_library_tags(&[tag]).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn plan_and_delete_library_types_untags_items_and_removes_tag_and_type_defs() {
+    let db = Db::with_samples().unwrap();
+    let files = db.items("item_kind:file").unwrap();
+    let q_two = id_query(&[files[0].id, files[1].id]);
+    let q_one = id_query(&[files[0].id]);
+
+    let kind = TagType::from("workkind");
+    let attached_a = parse_tag("workkind:one").unwrap();
+    let attached_b = parse_tag("workkind:two").unwrap();
+    let unused_stored = parse_tag("workkind:three").unwrap();
+    assert!(db.create_type(&kind).unwrap());
+    assert!(db.create_tag(&unused_stored).unwrap());
+    db.edit(
+        &q_two,
+        Some("workkind:one"),
+        QueryType::Tag,
+        &mut Answer(true, 0),
+    )
+    .unwrap();
+    db.edit(
+        &q_one,
+        Some("workkind:two"),
+        QueryType::Tag,
+        &mut Answer(true, 0),
+    )
+    .unwrap();
+
+    let summary = db.plan_delete_types(&[kind.clone()]).unwrap();
+    assert_eq!(summary.affected_items, 2);
+    assert_eq!(summary.stored_tag_defs, 1);
+    assert_eq!(summary.stored_type_defs, 1);
+
+    let result = db.delete_library_types(&[kind.clone()]).unwrap();
+    assert!(result.untagged_items >= 2);
+    assert_eq!(result.deleted_defs, 2);
+
+    assert!(db.items("workkind:*").unwrap().is_empty());
+    assert!(!db.knows_type(&kind));
+    assert!(db.find_type_item(&kind).is_none());
+    assert!(db.find_tag_item(&attached_a).is_none());
+    assert!(db.find_tag_item(&attached_b).is_none());
+    assert!(db.find_tag_item(&unused_stored).is_none());
+    assert!(db
+        .type_entry_page(
+            true,
+            &TagFilter::parse("workkind"),
+            TagCursor::default()
+        )
+        .entries
+        .is_empty());
+    assert!(db
+        .user_tag_page(&TagFilter::parse("workkind:"), TagCursor::default())
+        .entries
+        .is_empty());
+
+    for bad in ["size", "name", "rank"] {
+        let sys = TagType::from(bad);
+        assert!(db.plan_delete_types(&[sys.clone()]).is_err(), "{bad}");
+        assert!(db.delete_library_types(&[sys]).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn untag_items_tags_removes_tags_from_selected_items_and_keeps_defs() {
+    let db = Db::with_samples().unwrap();
+    let files = db.items("item_kind:file").unwrap();
+    assert!(files.len() >= 2);
+    let q_two = id_query(&[files[0].id, files[1].id]);
+
+    let tag_a = parse_tag("parttag:alpha").unwrap();
+    let tag_b = parse_tag("parttag:beta").unwrap();
+    assert!(db.create_tag(&tag_a).unwrap());
+    db.edit(
+        &q_two,
+        Some("parttag:alpha parttag:beta"),
+        QueryType::Tag,
+        &mut Answer(true, 0),
+    )
+    .unwrap();
+
+    assert_eq!(db.untag_items_tags(&[], &[tag_a.clone()]).unwrap(), 0);
+    let removed = db
+        .untag_items_tags(
+            &[files[0].id],
+            &[tag_a.clone(), tag_b.clone(), tag_a.clone()],
+        )
+        .unwrap();
+    assert!(removed >= 1);
+    assert_eq!(db.items("parttag:alpha").unwrap().len(), 1);
+    assert_eq!(db.items("parttag:beta").unwrap().len(), 1);
+    assert!(db.find_tag_item(&tag_a).is_some());
+
+    let sys = parse_tag("size:10").unwrap();
+    assert!(db.untag_items_tags(&[files[0].id], &[sys]).is_err());
+}
+
+#[test]
+fn untag_items_types_removes_type_tags_from_selected_items_and_keeps_defs() {
+    let db = Db::with_samples().unwrap();
+    let files = db.items("item_kind:file").unwrap();
+    assert!(files.len() >= 2);
+    let q_two = id_query(&[files[0].id, files[1].id]);
+
+    let kind = TagType::from("partkind");
+    let stored_tag = parse_tag("partkind:stored").unwrap();
+    assert!(db.create_type(&kind).unwrap());
+    assert!(db.create_tag(&stored_tag).unwrap());
+    db.edit(
+        &q_two,
+        Some("partkind:one partkind:two"),
+        QueryType::Tag,
+        &mut Answer(true, 0),
+    )
+    .unwrap();
+
+    assert_eq!(db.untag_items_types(&[], &[kind.clone()]).unwrap(), 0);
+    let removed = db
+        .untag_items_types(&[files[0].id], &[kind.clone(), kind.clone()])
+        .unwrap();
+    assert!(removed >= 1);
+    assert_eq!(db.items("partkind:*").unwrap().len(), 1);
+    assert!(db.knows_type(&kind));
+    assert!(db.find_type_item(&kind).is_some());
+    assert!(db.find_tag_item(&stored_tag).is_some());
+
+    let sys = TagType::from("rank");
+    assert!(db.untag_items_types(&[files[0].id], &[sys]).is_err());
+}

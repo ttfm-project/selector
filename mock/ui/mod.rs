@@ -11,6 +11,7 @@ pub mod left_pane;
 pub mod overlay;
 pub mod preview;
 pub mod side;
+pub mod stage;
 pub mod style;
 pub mod window;
 pub mod wrap_box;
@@ -26,7 +27,7 @@ use ttfm::{TagType, TypedTag};
 
 use self::dnd::{Origin, Payload, Zone};
 use self::overlay::Panel;
-use crate::app::Msg;
+use crate::app::{ChipTarget, Msg, QueryApplyMode};
 use crate::model::db::Db;
 use crate::model::tags::{
     is_meta_wildcard_tag, tag_definition_query, type_definition_query,
@@ -93,7 +94,7 @@ pub fn install_default_icon_theme() {
             return;
         };
         let theme = gtk::IconTheme::for_display(&display);
-        theme.add_search_path(&bundled_icon_theme_dir());
+        theme.add_search_path(bundled_icon_theme_dir());
         gtk::Settings::for_display(&display)
             .set_gtk_icon_theme_name(Some("Adwaita"));
     });
@@ -263,8 +264,14 @@ pub fn build_tag_menu(
     let menu = four_action_menu(
         panel,
         tx,
-        Msg::ReplaceQueryTags(vec![tag.clone()]),
-        Msg::AppendQueryTags(vec![tag.clone()]),
+        Msg::ApplyChipQuery {
+            mode: QueryApplyMode::Replace,
+            target: ChipTarget::Tags(vec![tag.clone()]),
+        },
+        Msg::ApplyChipQuery {
+            mode: QueryApplyMode::And,
+            target: ChipTarget::Tags(vec![tag.clone()]),
+        },
         Msg::Dropped(Payload::Tag(tag.clone(), origin), Zone::Stage),
         Msg::FocusTag(tag.clone()),
     );

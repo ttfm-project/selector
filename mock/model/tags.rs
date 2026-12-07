@@ -312,6 +312,7 @@ pub fn resolve_type_properties(
     let name = tag_type.to_string();
     let builtin = registry.get(&name);
     let is_builtin = builtin.is_some();
+    // Only editable types have a strategy; non-editable/unknown return None.
     let strategy = registry.edit_of(tag_type).ok().map(|edit| edit.strategy());
     let data_type = if let Some(func) = builtin {
         func.index()
@@ -388,9 +389,48 @@ pub enum FocusAction {
     Delete,
 }
 
+/// Escape special characters for TTQL double-quoted string literals.
+pub(crate) fn escape_ttql_quoted(raw: &str, glob_meta: bool) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' if glob_meta => out.push_str("\\\\\\\\"),
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '*' | '?' | '[' | ']' if glob_meta => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Format an exact TTQL `tag:"..."` query matching `tag`.
+pub(crate) fn tag_exact_query(tag: &TypedTag) -> String {
+    let escaped = escape_ttql_quoted(&tag.to_string(), false);
+    format!("tag:\"{escaped}\"")
+}
+
+/// Format a TTQL glob `tag:"type:*filter*"` query.
+pub(crate) fn tag_glob_query(type_name: &str, filter: &str) -> String {
+    let kind = escape_ttql_quoted(type_name, true);
+    match filter.is_empty() {
+        true => format!("tag:\"{kind}:*\""),
+        false => {
+            let label = escape_ttql_quoted(filter, true);
+            format!("tag:\"{kind}:*{label}*\"")
+        }
+    }
+}
+
 /// Format a tag as a query selecting the Tag definition item itself.
 pub fn tag_definition_query(tag: &TypedTag) -> String {
-    crate::model::db::tag_exact_query(tag)
+    tag_exact_query(tag)
 }
 
 /// Format multiple tags as an OR query selecting their Tag definition items.
@@ -410,7 +450,7 @@ pub fn type_definition_query(tag_type: &TagType) -> String {
         .chars()
         .any(|c| c.is_whitespace() || "&|()\"".contains(c));
     if needs_quotes {
-        let escaped = crate::model::db::escape_ttql_quoted(&name, false);
+        let escaped = escape_ttql_quoted(&name, false);
         format!("type:\"{escaped}\"")
     } else {
         format!("type:{name}")

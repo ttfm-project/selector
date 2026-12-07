@@ -10,7 +10,7 @@ use relm4::gtk::prelude::*;
 use super::identicon::{identicon_widget, IDENTICON_SIZE};
 use super::overlay::Panel;
 use super::{scrolled, Ctx, Tx};
-use crate::app::Msg;
+use crate::app::{LeftPaneMsg, Msg};
 use crate::model::favorites::DEFAULT_PIN_SET_ICON;
 use crate::model::identicon::Identicon;
 
@@ -22,17 +22,23 @@ pub enum IconTarget {
 
 impl IconTarget {
     pub fn set_theme_msg(&self, icon: Option<String>) -> Msg {
-        match self {
-            Self::Query(query) => Msg::SetQueryIcon(query.clone(), icon),
-            Self::PinSet(index) => Msg::SetPinSetIcon(*index, icon),
-        }
+        let lp = match self {
+            Self::Query(query) => {
+                LeftPaneMsg::SetQueryIcon(query.clone(), icon)
+            }
+            Self::PinSet(index) => LeftPaneMsg::SetPinSetIcon(*index, icon),
+        };
+        Msg::LeftPane(lp)
     }
 
     pub fn set_symbol_msg(&self, raw: String) -> Msg {
-        match self {
-            Self::Query(query) => Msg::SetQuerySymbol(query.clone(), raw),
-            Self::PinSet(index) => Msg::SetPinSetSymbol(*index, raw),
-        }
+        let lp = match self {
+            Self::Query(query) => {
+                LeftPaneMsg::SetQuerySymbol(query.clone(), raw)
+            }
+            Self::PinSet(index) => LeftPaneMsg::SetPinSetSymbol(*index, raw),
+        };
+        Msg::LeftPane(lp)
     }
 }
 
@@ -588,37 +594,40 @@ mod tests {
     use super::{
         collect_emojis, emoji_matches, emoji_tooltip, IconTarget, EMOJI_GROUPS,
     };
-    use crate::app::Msg;
+    use crate::app::{LeftPaneMsg, Msg};
 
     #[test]
     fn icon_target_maps_theme_and_symbol_messages() {
         let query = IconTarget::Query("status:todo".to_string());
         assert!(matches!(
             query.set_theme_msg(Some("folder-symbolic".into())),
-            Msg::SetQueryIcon(q, Some(i))
+            Msg::LeftPane(LeftPaneMsg::SetQueryIcon(q, Some(i)))
                 if q == "status:todo" && i == "folder-symbolic"
         ));
         assert!(matches!(
             query.set_theme_msg(None),
-            Msg::SetQueryIcon(q, None) if q == "status:todo"
+            Msg::LeftPane(LeftPaneMsg::SetQueryIcon(q, None))
+                if q == "status:todo"
         ));
         assert!(matches!(
             query.set_symbol_msg("♪".into()),
-            Msg::SetQuerySymbol(q, s) if q == "status:todo" && s == "♪"
+            Msg::LeftPane(LeftPaneMsg::SetQuerySymbol(q, s))
+                if q == "status:todo" && s == "♪"
         ));
 
         let pin_set = IconTarget::PinSet(2);
         assert!(matches!(
             pin_set.set_theme_msg(Some("folder-symbolic".into())),
-            Msg::SetPinSetIcon(2, Some(i)) if i == "folder-symbolic"
+            Msg::LeftPane(LeftPaneMsg::SetPinSetIcon(2, Some(i)))
+                if i == "folder-symbolic"
         ));
         assert!(matches!(
             pin_set.set_theme_msg(None),
-            Msg::SetPinSetIcon(2, None)
+            Msg::LeftPane(LeftPaneMsg::SetPinSetIcon(2, None))
         ));
         assert!(matches!(
             pin_set.set_symbol_msg("🔥".into()),
-            Msg::SetPinSetSymbol(2, s) if s == "🔥"
+            Msg::LeftPane(LeftPaneMsg::SetPinSetSymbol(2, s)) if s == "🔥"
         ));
     }
 

@@ -1,11 +1,11 @@
 use ttfm::types::ItemId;
 use ttfm::{Item, ItemKind, TagType, TypedTag};
 
+use super::dnd::{Origin, Payload};
 use super::query::STAR_QUERY;
 use super::tags::{
     format_tag_display, format_tag_label, item_title, parse_tag_title, tag_text,
 };
-use crate::ui::dnd::{Origin, Payload};
 
 pub type StageId = u64;
 
@@ -22,10 +22,12 @@ impl Staged {
         Self::Items(vec![(id, title)])
     }
 
+    #[cfg(test)]
     pub fn single_tag(tag: TypedTag) -> Self {
         Self::Tags(vec![tag])
     }
 
+    #[cfg(test)]
     pub fn single_type(tag_type: TagType) -> Self {
         Self::Types(vec![tag_type])
     }
@@ -834,19 +836,65 @@ pub fn stage_temp_rank_class(rank: u8) -> &'static str {
     }
 }
 
+pub const STAGE_BAR_HEIGHT: i32 = 42;
+pub const STAGE_RESIZE_HANDLE_HEIGHT: i32 = 6;
+pub const STAGE_RESIZE_HANDLE_MARGIN: i32 = 3;
+pub const STAGE_EXPANDED_MIN_HEIGHT: i32 = 100;
+const STAGE_CENTER_MIN_HEIGHT: i32 = 160;
+const STAGE_EXPANDED_FALLBACK_HEIGHT: i32 = 160;
+const STAGE_HOVER_UNMUTE_DISTANCE_PX: f64 = 3.0;
+
+pub fn should_clear_stage_hover_mute(
+    origin: Option<(f64, f64)>,
+    pos: (f64, f64),
+) -> bool {
+    let Some((ox, oy)) = origin else {
+        return false;
+    };
+    (pos.0 - ox).hypot(pos.1 - oy) > STAGE_HOVER_UNMUTE_DISTANCE_PX
+}
+
+pub fn stage_expanded_height(
+    container_height: i32,
+    requested: Option<i32>,
+) -> i32 {
+    const OVERHEAD: i32 = STAGE_BAR_HEIGHT
+        + STAGE_RESIZE_HANDLE_HEIGHT
+        + STAGE_RESIZE_HANDLE_MARGIN * 2;
+    if container_height <= 0 {
+        return requested.map_or(STAGE_EXPANDED_FALLBACK_HEIGHT, |height| {
+            height.max(STAGE_EXPANDED_MIN_HEIGHT)
+        });
+    }
+    let max_h = (container_height - STAGE_CENTER_MIN_HEIGHT - OVERHEAD)
+        .max(STAGE_EXPANDED_MIN_HEIGHT);
+    let raw = requested.unwrap_or(container_height / 2 - OVERHEAD);
+    raw.clamp(STAGE_EXPANDED_MIN_HEIGHT, max_h)
+}
+
+pub fn dragged_stage_height(
+    start_height: i32,
+    dy: f64,
+    container_height: i32,
+) -> i32 {
+    let target = start_height.saturating_sub(dy.round() as i32);
+    stage_expanded_height(container_height, Some(target))
+}
+
 #[cfg(test)]
 mod tests {
     use ttfm::types::ItemId;
     use ttfm::{TagType, TypedTag};
 
     use super::{
-        is_collapsed_stage_visible, rects_overlap, stage_temp_rank_class,
-        staged_for_focus, tags_or_query, tags_query, types_or_query,
-        visible_stage_chip_count, Rect, StageClickOutcome, StageShelf, Staged,
-        TagSelection, STAGE_RANK_INITIAL, STAGE_RANK_MAX,
+        dragged_stage_height, is_collapsed_stage_visible, rects_overlap,
+        should_clear_stage_hover_mute, stage_expanded_height,
+        stage_temp_rank_class, staged_for_focus, tags_or_query, tags_query,
+        types_or_query, visible_stage_chip_count, Rect, StageClickOutcome,
+        StageShelf, Staged, TagSelection, STAGE_RANK_INITIAL, STAGE_RANK_MAX,
     };
+    use crate::model::dnd::{Origin, Payload};
     use crate::model::tags::parse_tag;
-    use crate::ui::dnd::{Origin, Payload};
 
     fn tag(text: &str) -> ttfm::TypedTag {
         parse_tag(text).unwrap()
@@ -1369,5 +1417,47 @@ mod tests {
         assert!(sel.remove(&tag("project:selector")));
         assert!(!sel.remove(&tag("project:selector")));
         assert_eq!(sel.items(), &[tag("status:todo")]);
+    }
+
+    #[test]
+    fn stage_expanded_height_and_drag_clamp_bounds() {
+        assert_eq!(stage_expanded_height(700, None), 296);
+        assert_eq!(stage_expanded_height(0, None), 160);
+        assert_eq!(stage_expanded_height(700, Some(20)), 100);
+        assert_eq!(stage_expanded_height(700, Some(900)), 486);
+
+        assert_eq!(dragged_stage_height(200, -40.0, 700), 240);
+        assert_eq!(dragged_stage_height(200, 40.0, 700), 160);
+        assert_eq!(dragged_stage_height(200, 500.0, 700), 100);
+        assert_eq!(dragged_stage_height(200, -500.0, 700), 486);
+    }
+
+    #[test]
+    fn stage_hover_unmute_distance_threshold() {
+        assert!(!should_clear_stage_hover_mute(None, (10.0, 20.0)));
+        assert!(!should_clear_stage_hover_mute(
+            Some((10.0, 20.0)),
+            (10.0, 20.0)
+        ));
+        assert!(!should_clear_stage_hover_mute(
+            Some((10.0, 20.0)),
+            (13.0, 20.0)
+        ));
+        assert!(!should_clear_stage_hover_mute(
+            Some((10.0, 20.0)),
+            (12.0, 22.0)
+        ));
+        assert!(should_clear_stage_hover_mute(
+            Some((10.0, 20.0)),
+            (13.1, 20.0)
+        ));
+        assert!(should_clear_stage_hover_mute(
+            Some((10.0, 20.0)),
+            (12.5, 22.5)
+        ));
+        assert!(!should_clear_stage_hover_mute(
+            Some((10.0, 20.0)),
+            (f64::NAN, 20.0)
+        ));
     }
 }

@@ -23,6 +23,7 @@ fn payload(token: &str, index: usize) -> Option<Payload> {
         return Some(Payload::Tag(tag, origin));
     }
     let type_name = token.strip_suffix(':')?;
+    // Invalid type tokens must not construct draggable Type payloads.
     validate(token).ok()?;
     Some(Payload::Type(TagType::from(type_name), origin))
 }

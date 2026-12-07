@@ -1,0 +1,667 @@
+use ttfm::autocomplete::{
+    fetch_operator_candidates, parse_ttql_context, tokenize_query, TtqlRole,
+};
+use ttfm::query::parse_nowarn;
+use ttfm::QueryNode;
+
+use super::STAR_QUERY;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum QueryFunc {
+    #[default]
+    Id,
+    Count,
+    Sum,
+    Avg,
+    Max,
+    Min,
+    Eval,
+    Paren,
+}
+
+impl QueryFunc {
+    pub const ALL: [Self; 8] = [
+        Self::Id,
+        Self::Count,
+        Self::Sum,
+        Self::Avg,
+        Self::Max,
+        Self::Min,
+        Self::Eval,
+        Self::Paren,
+    ];
+
+    pub fn next(self) -> Self {
+        let idx = Self::ALL.iter().position(|f| *f == self).unwrap_or(0);
+        Self::ALL[(idx + 1) % Self::ALL.len()]
+    }
+
+    pub fn requires_type(self) -> bool {
+        matches!(self, Self::Sum | Self::Avg | Self::Max | Self::Min)
+    }
+
+    pub fn button_label(self) -> &'static str {
+        match self {
+            Self::Id => "id",
+            Self::Count => "n",
+            Self::Sum => "Σ",
+            Self::Avg => "μ",
+            Self::Max => "⤒",
+            Self::Min => "⤓",
+            Self::Eval => "q",
+            Self::Paren => "()",
+        }
+    }
+
+    pub fn menu_label(self) -> &'static str {
+        match self {
+            Self::Id => "id (無し)",
+            Self::Count => "n (count)",
+            Self::Sum => "Σ (sum)",
+            Self::Avg => "μ (avg)",
+            Self::Max => "⤒ (max)",
+            Self::Min => "⤓ (min)",
+            Self::Eval => "q (Eval)",
+            Self::Paren => "() (括弧)",
+        }
+    }
+
+    pub fn open_token(self) -> Option<&'static str> {
+        match self {
+            Self::Id => None,
+            Self::Count => Some("count("),
+            Self::Sum => Some("sum("),
+            Self::Avg => Some("avg("),
+            Self::Max => Some("max("),
+            Self::Min => Some("min("),
+            Self::Eval => Some("q("),
+            Self::Paren => Some("("),
+        }
+    }
+
+    pub fn from_open_token(token: &str) -> Option<Self> {
+        match token {
+            "count(" => Some(Self::Count),
+            "sum(" => Some(Self::Sum),
+            "avg(" => Some(Self::Avg),
+            "max(" => Some(Self::Max),
+            "min(" => Some(Self::Min),
+            "q(" => Some(Self::Eval),
+            "(" => Some(Self::Paren),
+            _ => None,
+        }
+    }
+
+    pub fn block_open_display(self) -> &'static str {
+        match self {
+            Self::Id => "",
+            Self::Count => "n(",
+            Self::Sum => "Σ(",
+            Self::Avg => "μ(",
+            Self::Max => "⤒(",
+            Self::Min => "⤓(",
+            Self::Eval => "q(",
+            Self::Paren => "(",
+        }
+    }
+
+    pub fn apply(self, expr: &str) -> String {
+        match self.open_token() {
+            Some(open) => format!("{open}{expr})"),
+            None => expr.to_string(),
+        }
+    }
+
+    pub fn display_chip(self, base: &str) -> String {
+        match self {
+            Self::Id => base.to_string(),
+            Self::Count => format!("n({base})"),
+            Self::Sum => format!("Σ({base})"),
+            Self::Avg => format!("μ({base})"),
+            Self::Max => format!("⤒({base})"),
+            Self::Min => format!("⤓({base})"),
+            Self::Eval => format!("q({base})"),
+            Self::Paren => format!("({base})"),
+        }
+    }
+}
+
+pub fn normalized(text: &str) -> &str {
+    match text.trim() {
+        "" => STAR_QUERY,
+        trimmed => trimmed,
+    }
+}
+
+pub fn operators() -> Vec<String> {
+    fetch_operator_candidates(&parse_ttql_context("a:1 ", TtqlRole::Search))
+}
+
+pub fn validate(text: &str) -> Result<QueryNode, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("空クエリは使用できません (*:* を使用)".to_string());
+    }
+    parse_nowarn(trimmed).map_err(|error| error.to_string())
+}
+
+pub fn partial_type(text: &str) -> Option<&str> {
+    let text = text.trim();
+    match text.split_once(':') {
+        Some((_, label)) if !label.is_empty() => None,
+        Some((name, _)) => Some(name),
+        None => Some(text),
+    }
+}
+
+const FUNC_OPENS: [&str; 6] = ["count(", "sum(", "avg(", "max(", "min(", "q("];
+
+pub fn is_operator(token: &str) -> bool {
+    matches!(token, "&" | "|" | "-" | "-:" | "&:")
+}
+
+pub fn is_func_open(token: &str) -> bool {
+    FUNC_OPENS.contains(&token)
+}
+
+pub fn is_open_paren(token: &str) -> bool {
+    token == "(" || is_func_open(token)
+}
+
+pub fn is_paren(token: &str) -> bool {
+    is_open_paren(token) || token == ")"
+}
+
+fn is_operand(token: &str) -> bool {
+    !is_operator(token) && !is_paren(token)
+}
+
+fn strip_open_prefix(rest: &str) -> Option<(&'static str, &str)> {
+    if let Some(tail) = rest.strip_prefix('(') {
+        return Some(("(", tail));
+    }
+    FUNC_OPENS
+        .into_iter()
+        .find_map(|open| rest.strip_prefix(open).map(|tail| (open, tail)))
+}
+
+fn surplus_closing_parens(token: &str) -> usize {
+    let mut depth = 0usize;
+    let mut surplus = 0usize;
+    let mut quote = None;
+    let mut escaped = false;
+    for c in token.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match (quote, c) {
+            (_, '\\') => escaped = true,
+            (Some(q), _) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '(') => depth += 1,
+            (None, ')') if depth > 0 => depth -= 1,
+            (None, ')') => surplus += 1,
+            (None, _) => {}
+        }
+    }
+    surplus
+}
+
+fn split_parens(token: &str, output: &mut Vec<String>) {
+    let mut rest = token;
+    while let Some((open, tail)) = strip_open_prefix(rest) {
+        output.push(open.to_string());
+        rest = tail;
+    }
+    let closing = surplus_closing_parens(rest);
+    let body_len = rest.len() - closing;
+    if body_len > 0 {
+        output.push(rest[..body_len].to_string());
+    }
+    for _ in 0..closing {
+        output.push(")".to_string());
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BlockPart {
+    Type,
+    Label,
+    Whole,
+}
+
+fn split_block(token: &str) -> Option<(&str, &str)> {
+    let (type_part, label) = token.split_once(':')?;
+    let is_plain_type =
+        !type_part.is_empty() && !type_part.contains(['(', ')', '"', ' ']);
+    is_plain_type.then_some((type_part, label))
+}
+
+pub fn block_has_parts(token: &str) -> bool {
+    split_block(token).is_some()
+}
+
+pub fn part_text(token: &str, part: BlockPart) -> &str {
+    match (part, split_block(token)) {
+        (BlockPart::Type, Some((type_part, _))) => type_part,
+        (BlockPart::Label, Some((_, label))) => label,
+        _ => token,
+    }
+}
+
+pub fn part_candidate_query(
+    token: &str,
+    part: BlockPart,
+    typed: &str,
+) -> String {
+    match (part, split_block(token)) {
+        (BlockPart::Label, Some((type_part, _))) => {
+            format!("{type_part}:{typed}")
+        }
+        _ => typed.to_string(),
+    }
+}
+
+pub fn replace_block_part(token: &str, part: BlockPart, value: &str) -> String {
+    match (part, split_block(token)) {
+        (BlockPart::Type, Some((_, label))) => {
+            format!("{}:{label}", value.trim_end_matches(':'))
+        }
+        (BlockPart::Label, Some((type_part, _))) => {
+            let prefix = format!("{type_part}:");
+            let label = value.strip_prefix(&prefix).unwrap_or(value);
+            format!("{prefix}{label}")
+        }
+        _ => value.to_string(),
+    }
+}
+
+pub fn blocks(text: &str) -> Vec<String> {
+    let mut output = Vec::new();
+    for token in tokenize_query(text) {
+        split_parens(token, &mut output);
+    }
+    output
+}
+
+pub fn join_blocks(tokens: &[String]) -> String {
+    if tokens.is_empty() {
+        return STAR_QUERY.to_string();
+    }
+    let mut text = String::new();
+    for (index, token) in tokens.iter().enumerate() {
+        let prev_open = index > 0 && is_open_paren(&tokens[index - 1]);
+        let tight = index == 0 || prev_open || token == ")";
+        if !tight {
+            text.push(' ');
+        }
+        text.push_str(token);
+    }
+    text
+}
+
+pub fn is_blockable(text: &str) -> bool {
+    validate(text).is_ok()
+        && blocks(text).iter().all(|token| {
+            is_operator(token) || is_paren(token) || validate(token).is_ok()
+        })
+}
+
+pub fn invalid_blocks(tokens: &[String]) -> Vec<usize> {
+    tokens
+        .iter()
+        .enumerate()
+        .filter(|(_, token)| is_operand(token) && validate(token).is_err())
+        .map(|(index, _)| index)
+        .collect()
+}
+
+fn has_top_level_or_difference(query: &str) -> bool {
+    let mut depth = 0i32;
+    for token in blocks(query) {
+        if is_open_paren(&token) {
+            depth += 1;
+        } else if token == ")" {
+            depth -= 1;
+        } else if depth == 0 && matches!(token.as_str(), "|" | "-" | "-:") {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn join_and(query: &str, chain: &[String]) -> String {
+    let right = chain.join(" | ");
+    let trimmed = query.trim();
+    if trimmed.is_empty() || trimmed == STAR_QUERY {
+        return right;
+    }
+    let left = if has_top_level_or_difference(trimmed) {
+        format!("({trimmed})")
+    } else {
+        trimmed.to_string()
+    };
+    if chain.len() > 1 || has_top_level_or_difference(&right) {
+        return format!("{left} & ({right})");
+    }
+    format!("{left} & {right}")
+}
+
+pub fn join_with(query: &str, operator: &str, operand: &str) -> String {
+    let left = query.trim();
+    if operator == "&" || left.is_empty() || left == STAR_QUERY {
+        return join_and(query, &[operand.to_string()]);
+    }
+    format!("{left} {operator} {operand}")
+}
+
+pub fn join_all_and(query: &str, operands: &[String]) -> String {
+    let trimmed = normalized(query);
+    operands.iter().fold(trimmed.to_string(), |acc, operand| {
+        join_and(&acc, std::slice::from_ref(operand))
+    })
+}
+
+pub fn join_all_or(query: &str, operands: &[String]) -> String {
+    let base = normalized(query);
+    if operands.is_empty() {
+        return base.to_string();
+    }
+    let right = operands.join(" | ");
+    if base.is_empty() || base == STAR_QUERY {
+        return right;
+    }
+    format!("{base} | {right}")
+}
+
+fn is_projection_or_nest_node(node: &QueryNode) -> bool {
+    match node {
+        QueryNode::Nest(_) => true,
+        QueryNode::And(children) => {
+            children.iter().any(is_projection_or_nest_node)
+        }
+        QueryNode::Or(children) => {
+            !children.is_empty()
+                && children.iter().all(is_projection_or_nest_node)
+        }
+        QueryNode::Difference(left, _) => is_projection_or_nest_node(left),
+        _ => false,
+    }
+}
+
+pub fn is_projection_or_nest_expr(expr: &str) -> bool {
+    let trimmed = expr.trim();
+    if trimmed.is_empty() || trimmed == STAR_QUERY {
+        return false;
+    }
+    let Ok(node) = parse_nowarn(trimmed) else {
+        return false;
+    };
+    is_projection_or_nest_node(&node)
+}
+
+pub fn join_diff(query: &str, operand: &str) -> String {
+    let left = normalized(query);
+    let right = operand.trim();
+    let op = if is_projection_or_nest_expr(left)
+        && is_projection_or_nest_expr(right)
+    {
+        "-:"
+    } else {
+        "-"
+    };
+    format!("{left} {op} {right}")
+}
+
+pub fn join_all_diff(query: &str, operands: &[String]) -> String {
+    let base = normalized(query);
+    if operands.is_empty() {
+        return base.to_string();
+    }
+    operands
+        .iter()
+        .fold(base.to_string(), |acc, operand| join_diff(&acc, operand))
+}
+
+pub fn join_nest(query: &str, left_proj: &str) -> String {
+    let right = query.trim();
+    let left = left_proj.trim();
+    if right.is_empty() || right == STAR_QUERY {
+        return left.to_string();
+    }
+    let mut tokens = blocks(right);
+    let mut depth = 0i32;
+    let mut has_top_set_op = false;
+    let mut last_nest = None;
+    for (idx, token) in tokens.iter().enumerate() {
+        depth += paren_delta(token);
+        if depth != 0 {
+            continue;
+        }
+        match token.as_str() {
+            "&:" => last_nest = Some(idx),
+            "&" | "|" | "-" | "-:" => has_top_set_op = true,
+            _ => {}
+        }
+    }
+    if has_top_set_op {
+        return format!("{left} &: ({right})");
+    }
+    if let Some(idx) = last_nest {
+        tokens.insert(idx + 1, left.to_string());
+        tokens.insert(idx + 2, "&:".to_string());
+        return join_blocks(&tokens);
+    }
+    format!("{left} &: {right}")
+}
+
+pub fn join_all_nest(query: &str, operands: &[String]) -> String {
+    let base = normalized(query);
+    operands
+        .iter()
+        .fold(base.to_string(), |acc, operand| join_nest(&acc, operand))
+}
+
+pub fn apply_func_to_block(
+    tokens: &[String],
+    index: usize,
+    func: QueryFunc,
+) -> Option<String> {
+    let open_tok = func.open_token()?;
+    let token = tokens.get(index)?.as_str();
+    if is_operator(token) {
+        return None;
+    }
+    let mut next = tokens.to_vec();
+    if is_paren(token) {
+        let partner = partner_of(tokens, index)?;
+        let (open_idx, close_idx) = (index.min(partner), index.max(partner));
+        if tokens[open_idx] == "(" && func != QueryFunc::Paren {
+            next[open_idx] = open_tok.to_string();
+        } else {
+            next.insert(close_idx + 1, ")".to_string());
+            next.insert(open_idx, open_tok.to_string());
+        }
+        return Some(join_blocks(&next));
+    }
+    next[index] = func.apply(token);
+    Some(join_blocks(&next))
+}
+
+pub(super) fn partner_of(tokens: &[String], index: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    if is_open_paren(&tokens[index]) {
+        for (i, token) in tokens.iter().enumerate().skip(index) {
+            depth += paren_delta(token);
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        return None;
+    }
+    for i in (0..=index).rev() {
+        depth += paren_delta(&tokens[i]);
+        if depth == 0 {
+            return Some(i);
+        }
+    }
+    None
+}
+
+pub(super) fn paren_delta(token: &str) -> i32 {
+    if is_open_paren(token) {
+        1
+    } else if token == ")" {
+        -1
+    } else {
+        0
+    }
+}
+
+pub fn wrap_blocks(
+    tokens: &[String],
+    start: usize,
+    end: usize,
+) -> Option<Vec<String>> {
+    if start >= end || end >= tokens.len() {
+        return None;
+    }
+    let first = tokens[start].as_str();
+    let last = tokens[end].as_str();
+    if is_operator(first) || first == ")" || is_operator(last) || last == "(" {
+        return None;
+    }
+    if first == "(" && partner_of(tokens, start) == Some(end) {
+        return None;
+    }
+    let mut depth = 0i32;
+    for token in &tokens[start..=end] {
+        depth += paren_delta(token);
+        if depth < 0 {
+            return None;
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    let mut wrapped = tokens.to_vec();
+    wrapped.insert(end + 1, ")".to_string());
+    wrapped.insert(start, "(".to_string());
+    Some(wrapped)
+}
+
+fn normalize_once(tokens: &mut Vec<String>) -> bool {
+    for index in 0..tokens.len() {
+        let token = tokens[index].as_str();
+        let previous = index.checked_sub(1).map(|i| tokens[i].as_str());
+        let next = tokens.get(index + 1).map(String::as_str);
+        let prev_is_open = previous.is_some_and(is_open_paren);
+        let dangling_operator = is_operator(token)
+            && (previous.is_none()
+                || prev_is_open
+                || matches!(next, None | Some(")"))
+                || next.is_some_and(is_operator));
+        if dangling_operator {
+            tokens.remove(index);
+            return true;
+        }
+        let empty_non_count = (token == "("
+            || (is_func_open(token) && token != "count("))
+            && next == Some(")");
+        if empty_non_count {
+            tokens.drain(index..=index + 1);
+            return true;
+        }
+        let single_operand = token == "("
+            && next.is_some_and(is_operand)
+            && tokens.get(index + 2).map(String::as_str) == Some(")");
+        if single_operand {
+            tokens.remove(index + 2);
+            tokens.remove(index);
+            return true;
+        }
+    }
+    false
+}
+
+fn insert_implicit_and(tokens: &mut Vec<String>) {
+    let mut index = 0;
+    while index + 1 < tokens.len() {
+        let closes = is_operand(&tokens[index]) || tokens[index] == ")";
+        let opens =
+            is_operand(&tokens[index + 1]) || is_open_paren(&tokens[index + 1]);
+        if closes && opens {
+            tokens.insert(index + 1, "&".to_string());
+            index += 1;
+        }
+        index += 1;
+    }
+}
+
+pub fn normalize_blocks(tokens: &mut Vec<String>) {
+    while normalize_once(tokens) {}
+    insert_implicit_and(tokens);
+    if tokens.is_empty() {
+        tokens.push(STAR_QUERY.to_string());
+    }
+}
+
+pub(super) fn delete_operand(tokens: &mut Vec<String>, index: usize) {
+    let previous = index.checked_sub(1).map(|i| tokens[i].clone());
+    let next = tokens.get(index + 1).cloned();
+    let previous = previous.as_deref();
+    let next = next.as_deref();
+    let starts_group =
+        previous.is_none() || previous.is_some_and(is_open_paren);
+    if starts_group && matches!(next, Some("-" | "-:")) {
+        tokens[index] = STAR_QUERY.to_string();
+        return;
+    }
+    if (starts_group || previous == Some("|"))
+        && matches!(next, Some("&" | "&:"))
+    {
+        tokens.drain(index..=index + 1);
+        return;
+    }
+    if previous.is_some_and(is_operator) {
+        tokens.drain(index - 1..=index);
+        return;
+    }
+    tokens.remove(index);
+    if tokens.get(index).is_some_and(|t| is_operator(t)) {
+        tokens.remove(index);
+    }
+}
+
+pub fn delete_block(tokens: &mut Vec<String>, index: usize) {
+    if index >= tokens.len() {
+        return;
+    }
+    if is_paren(&tokens[index]) {
+        let partner = partner_of(tokens, index);
+        tokens.remove(index);
+        if let Some(other) = partner {
+            tokens.remove(if other > index { other - 1 } else { other });
+        }
+    } else if is_operator(&tokens[index]) {
+        tokens.remove(index);
+    } else {
+        delete_operand(tokens, index);
+    }
+    normalize_blocks(tokens);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::join_and;
+
+    #[test]
+    fn join_and_respects_or_inside_func_parens() {
+        assert_eq!(
+            join_and("count(a:1 | b:2)", &[String::from("c:3")]),
+            "count(a:1 | b:2) & c:3"
+        );
+    }
+}
