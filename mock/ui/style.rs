@@ -331,10 +331,14 @@ gridview {
     padding: 12px;
 }
 gridview > child {
-    padding: 10px;
+    padding: 0;
     background: none;
 }
+gridview > child box.item-card {
+    margin: 10px;
+}
 gridview > child:selected .item-card {
+    padding: 9px;
     border: 2px solid #3584e4;
     background-color: rgba(53, 132, 228, 0.16);
 }
@@ -574,6 +578,51 @@ box.focus-card {
     border-radius: 8px;
     border: 1.5px solid rgba(224, 27, 36, 0.70);
     background-color: rgba(224, 27, 36, 0.12);
+}
+.delete-preview-icon {
+    color: #e01b24;
+}
+.trash-mode gridview > child:selected .item-card {
+    padding: 9px;
+    border: 2px solid #e01b24;
+    background-color: rgba(224, 27, 36, 0.16);
+}
+.trash-mode columnview > listview > row:selected {
+    background-color: rgba(224, 27, 36, 0.16);
+}
+.trash-checkbox {
+    min-width: 18px;
+    min-height: 18px;
+    border-radius: 5px;
+    border: 1px solid mix(@theme_fg_color, @theme_base_color, 0.55);
+    background-color: @theme_base_color;
+}
+gridview > child box.trash-checkbox {
+    margin: 0;
+}
+.trash-checkbox-mark {
+    opacity: 0;
+}
+.trash-checkbox.trash-checkbox-checked {
+    border-color: #e01b24;
+    background-color: #e01b24;
+    color: #ffffff;
+}
+.trash-checkbox.trash-checkbox-checked .trash-checkbox-mark {
+    opacity: 1;
+}
+.icon-rotate-replace {
+    -gtk-icon-transform: rotate(-45deg);
+}
+.icon-rotate-max {
+    -gtk-icon-transform: rotate(180deg);
+}
+.side-preview-readonly .tag-chip,
+.side-preview-readonly .tag-chip-selected,
+.side-preview-readonly .tag-chip-forbidden {
+    opacity: 0.48;
+    border-color: alpha(currentColor, 0.25);
+    background-color: alpha(currentColor, 0.04);
 }
 .left-pane-toggle,
 .left-pane-icon-btn {
@@ -1134,6 +1183,78 @@ mod tests {
             preview_bar.contains("rgba(224, 27, 36, 0.12)"),
             "{preview_bar}"
         );
+        let trash_card = rule_body(
+            MOCK_CSS,
+            ".trash-mode gridview > child:selected .item-card",
+        );
+        assert!(trash_card.contains("2px solid #e01b24"), "{trash_card}");
+        assert!(trash_card.contains("padding: 9px"), "{trash_card}");
+        assert!(
+            trash_card.contains("rgba(224, 27, 36, 0.16)"),
+            "{trash_card}"
+        );
+        let trash_row = rule_body(
+            MOCK_CSS,
+            ".trash-mode columnview > listview > row:selected",
+        );
+        assert!(trash_row.contains("rgba(224, 27, 36, 0.16)"), "{trash_row}");
+        let cb = rule_body(MOCK_CSS, ".trash-checkbox");
+        assert!(cb.contains("min-width: 18px"), "{cb}");
+        assert!(cb.contains("min-height: 18px"), "{cb}");
+        assert!(cb.contains("background-color: @theme_base_color"), "{cb}");
+        assert!(
+            cb.contains(
+                "border: 1px solid mix(@theme_fg_color, @theme_base_color, 0.55)"
+            ),
+            "{cb}"
+        );
+        assert!(!cb.contains("@view_bg_color"), "{cb}");
+        assert!(!cb.contains("alpha("), "{cb}");
+        assert!(!cb.contains("rgba("), "{cb}");
+        let cb_checked =
+            rule_body(MOCK_CSS, ".trash-checkbox.trash-checkbox-checked");
+        assert!(cb_checked.contains("#e01b24"), "{cb_checked}");
+        assert!(cb_checked.contains("#ffffff"), "{cb_checked}");
+        assert!(!MOCK_CSS.contains(".trash-rubberband-badge"));
+        let rot_replace = rule_body(MOCK_CSS, ".icon-rotate-replace");
+        assert!(
+            rot_replace.contains("-gtk-icon-transform: rotate(-45deg)"),
+            "{rot_replace}"
+        );
+        let rot_max = rule_body(MOCK_CSS, ".icon-rotate-max");
+        assert!(
+            rot_max.contains("-gtk-icon-transform: rotate(180deg)"),
+            "{rot_max}"
+        );
+        let mark_off = rule_body(MOCK_CSS, ".trash-checkbox-mark");
+        assert!(mark_off.contains("opacity: 0"), "{mark_off}");
+        let mark_on = rule_body(
+            MOCK_CSS,
+            ".trash-checkbox.trash-checkbox-checked .trash-checkbox-mark",
+        );
+        assert!(mark_on.contains("opacity: 1"), "{mark_on}");
+        let preview_icon = rule_body(MOCK_CSS, ".delete-preview-icon");
+        assert!(preview_icon.contains("#e01b24"), "{preview_icon}");
+        let item_card = rule_body(MOCK_CSS, ".item-card");
+        assert!(!item_card.contains("margin:"), "{item_card}");
+        assert!(item_card.contains("padding: 10px"), "{item_card}");
+        let grid_child = rule_body(MOCK_CSS, "gridview > child");
+        assert!(grid_child.contains("padding: 0"), "{grid_child}");
+        let grid_card = rule_body(MOCK_CSS, "gridview > child box.item-card");
+        assert!(grid_card.contains("margin: 10px"), "{grid_card}");
+        let grid_cb =
+            rule_body(MOCK_CSS, "gridview > child box.trash-checkbox");
+        assert!(grid_cb.contains("margin: 0"), "{grid_cb}");
+        let card_selected =
+            rule_body(MOCK_CSS, "gridview > child:selected .item-card");
+        assert!(card_selected.contains("padding: 9px"), "{card_selected}");
+        let ro_chip = rule_body(
+            MOCK_CSS,
+            ".side-preview-readonly .tag-chip,\n\
+             .side-preview-readonly .tag-chip-selected,\n\
+             .side-preview-readonly .tag-chip-forbidden",
+        );
+        assert!(ro_chip.contains("opacity: 0.48"), "{ro_chip}");
         assert!(MOCK_CSS.contains("box.focus-card.focus-card-medium"));
         let large_card = rule_body(MOCK_CSS, "box.focus-card.focus-card-large");
         assert!(large_card.contains("margin: 10px 64px"), "{large_card}");

@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -38,7 +39,7 @@ use crate::model::ui_prefs::{ClickMode, ClickModePrefs, UiPrefsStore};
 use crate::ui::bar::Bar;
 use crate::ui::dialogs::{edit_settings, first_run, Prompt, Settings};
 use crate::ui::dnd::{Payload, Zone};
-use crate::ui::items::Items;
+use crate::ui::items::{DeleteBannerIcon, Items};
 use crate::ui::left_pane::LeftPane;
 use crate::ui::overlay::{Modal, Panel};
 use crate::ui::side::{Side, SideAddKind, TagList};
@@ -90,9 +91,11 @@ pub enum Msg {
     ClickItem(ItemId),
     ClickBackground,
     SelectionChanged,
+    SelectAll,
     FocusSelection,
     OpenFocused,
     DeleteFocused,
+    #[allow(dead_code)]
     DeleteSelected,
     ConfirmDeletePreview,
     CancelDeletePreview,
@@ -178,7 +181,6 @@ pub struct App {
     pub(crate) focus: Vec<ItemId>,
     focus_items: Vec<Item>,
     selected_tags: Vec<TypedTag>,
-    trash_mode: bool,
     list_view: bool,
     pub(crate) staged: StageShelf,
     pub(crate) favorites: FavoritesStore,
@@ -187,12 +189,69 @@ pub struct App {
     tags_epoch: u64,
     settings: Settings,
     delete_preview: Option<DeletePreview>,
+    all_selection: AllSelection,
     preview_flag: Rc<Cell<bool>>,
     focus_flag: Rc<Cell<bool>>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AllSelection {
+    pub(crate) active: bool,
+    pub(crate) total: usize,
+    pub(crate) excluded: HashSet<ItemId>,
+}
+
+impl AllSelection {
+    pub(crate) fn activate(&mut self, total: usize) {
+        self.active = total > 0;
+        self.total = total;
+        self.excluded.clear();
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.active = false;
+        self.total = 0;
+        self.excluded.clear();
+    }
+
+    pub(crate) fn sync_loaded(
+        &mut self,
+        loaded: &[Item],
+        selected_loaded: &[ItemId],
+    ) {
+        if !self.active {
+            return;
+        }
+        let sel: HashSet<ItemId> = selected_loaded.iter().copied().collect();
+        for item in loaded {
+            if sel.contains(&item.id) {
+                self.excluded.remove(&item.id);
+            } else {
+                self.excluded.insert(item.id);
+            }
+        }
+        if self.effective_count(selected_loaded.len()) == 0 {
+            self.clear();
+        }
+    }
+
+    pub(crate) fn effective_count(&self, selected_loaded_len: usize) -> usize {
+        if self.active {
+            self.total.saturating_sub(self.excluded.len())
+        } else {
+            selected_loaded_len
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_unexcluded_all(&self) -> bool {
+        self.active && self.excluded.is_empty()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum DeleteTargetKind {
+    Items,
     Tags(Vec<TypedTag>),
     Types(Vec<TagType>),
 }
@@ -201,7 +260,7 @@ pub(crate) enum DeleteTargetKind {
 struct DeletePreview {
     target: DeleteTargetKind,
     summary: DeleteSummary,
-    preview_query: String,
+    preview_query: Option<String>,
 }
 
 struct Startup {
@@ -390,7 +449,8 @@ impl App {
     fn active_query(&self) -> &str {
         self.delete_preview
             .as_ref()
-            .map_or(&self.query.committed, |p| p.preview_query.as_str())
+            .and_then(|p| p.preview_query.as_deref())
+            .unwrap_or(&self.query.committed)
     }
 
     fn page(&self, offset: usize, n: usize) -> Result<SearchResponse, String> {
@@ -428,10 +488,15 @@ impl App {
         if !self.has_more {
             return Ok(());
         }
-        let response = self.page(self.items.len(), PAGE_SIZE)?;
+        let prev = self.items.len();
+        let response = self.page(prev, PAGE_SIZE)?;
+        let added = response.results.len();
         self.items.extend(response.results);
         self.has_more = response.has_more;
         self.list.set_items(&self.items, self.has_more);
+        if self.all_selection.active {
+            self.list.select_range(prev as u32, added as u32);
+        }
         Ok(())
     }
 
@@ -440,6 +505,7 @@ impl App {
             return Err("TTQL構文エラー: クエリを確認してください".into());
         }
         self.clear_focus();
+        self.all_selection.clear();
         self.list.clear_selection();
         self.note(format!("クエリ実行: {}", self.query.committed));
         self.search(PAGE_SIZE)
@@ -561,9 +627,9 @@ impl App {
             self.note("編集は適用されませんでした");
             return Ok(());
         }
-        self.trash_mode &= deleted == 0;
         if deleted > 0 || !self.has_focus() {
             self.clear_focus();
+            self.all_selection.clear();
             self.list.clear_selection();
         }
         self.note(format!("編集完了: {changed} 件 (うち削除 {deleted} 件)"));
@@ -671,6 +737,65 @@ impl App {
         )
     }
 
+    fn effective_selected_count(&self) -> usize {
+        self.all_selection
+            .effective_count(self.list.selected().len())
+    }
+
+    fn matching_total_count(&self) -> Result<usize, String> {
+        if let Some(preview) = &self.delete_preview {
+            if !matches!(preview.target, DeleteTargetKind::Items) {
+                return Ok(preview.summary.affected_items);
+            }
+        }
+        let found = self
+            .db
+            .items(self.active_query())
+            .map_err(|error| format!("検索に失敗しました: {error}"))?;
+        Ok(found.len())
+    }
+
+    fn resolve_selected_item_ids(&self) -> Result<Vec<ItemId>, String> {
+        if !self.all_selection.active {
+            return Ok(self.list.selected());
+        }
+        let found = self
+            .db
+            .items(self.active_query())
+            .map_err(|error| format!("検索に失敗しました: {error}"))?;
+        Ok(found
+            .into_iter()
+            .map(|item| item.id)
+            .filter(|id| !self.all_selection.excluded.contains(id))
+            .collect())
+    }
+
+    fn select_all_items(&mut self) -> Outcome {
+        if self.has_focus() {
+            return Ok(());
+        }
+        let total = self.matching_total_count()?;
+        self.all_selection.activate(total);
+        self.list.select_all();
+        Ok(())
+    }
+
+    fn enter_item_delete_mode(&mut self) -> Outcome {
+        self.clear_focus();
+        self.side.clear_tag_selection();
+        self.side.clear_type_selection();
+        self.delete_preview = Some(DeletePreview {
+            target: DeleteTargetKind::Items,
+            summary: DeleteSummary::default(),
+            preview_query: None,
+        });
+        let count = self.effective_selected_count();
+        self.note(format!(
+            "削除モード: 選択中 {count} 件 (確認バーまたはキャンセルで終了)"
+        ));
+        Ok(())
+    }
+
     fn enter_delete_preview(
         &mut self,
         target: DeleteTargetKind,
@@ -680,8 +805,8 @@ impl App {
             self.note("削除対象がありませんでした");
             return Ok(());
         }
-        self.trash_mode = false;
         self.clear_focus();
+        self.all_selection.clear();
         self.list.clear_selection();
         self.side.clear_tag_selection();
         self.side.clear_type_selection();
@@ -695,39 +820,92 @@ impl App {
             "削除プレビュー: 対象 {} 件 (確認バーまたはゴミ箱外でキャンセル)",
             summary.affected_items
         ));
-        self.search(PAGE_SIZE)
+        self.search(PAGE_SIZE)?;
+        self.all_selection.activate(summary.affected_items);
+        self.list.select_all();
+        Ok(())
     }
 
     fn confirm_delete_preview(&mut self) -> Outcome {
-        let Some(preview) = self.delete_preview.take() else {
+        let Some(preview) = self.delete_preview.clone() else {
             return Ok(());
         };
+        let selected_count = self.effective_selected_count();
+        let empty_items = matches!(preview.target, DeleteTargetKind::Items)
+            && selected_count == 0;
+        let empty_partial =
+            preview.summary.affected_items > 0 && selected_count == 0;
+        if empty_items || empty_partial {
+            return Ok(());
+        }
+        let ids = if matches!(preview.target, DeleteTargetKind::Items)
+            || selected_count < preview.summary.affected_items
+        {
+            self.resolve_selected_item_ids()?
+        } else {
+            Vec::new()
+        };
+        self.delete_preview = None;
+        self.all_selection.clear();
         match preview.target {
+            DeleteTargetKind::Items => self.delete(&ids),
             DeleteTargetKind::Tags(tags) => {
-                let result = self
-                    .db
-                    .delete_library_tags(&tags)
-                    .map_err(|error| error.to_string())?;
-                self.finish_library_delete("タグ", result)
+                if selected_count >= preview.summary.affected_items {
+                    let result = self
+                        .db
+                        .delete_library_tags(&tags)
+                        .map_err(|error| error.to_string())?;
+                    self.finish_library_delete("タグ", result)
+                } else {
+                    let n = self
+                        .db
+                        .untag_items_tags(&ids, &tags)
+                        .map_err(|error| error.to_string())?;
+                    self.finish_partial_untag("タグ", n)
+                }
             }
             DeleteTargetKind::Types(types) => {
-                let result = self
-                    .db
-                    .delete_library_types(&types)
-                    .map_err(|error| error.to_string())?;
-                self.finish_library_delete("Type", result)
+                if selected_count >= preview.summary.affected_items {
+                    let result = self
+                        .db
+                        .delete_library_types(&types)
+                        .map_err(|error| error.to_string())?;
+                    self.finish_library_delete("Type", result)
+                } else {
+                    let n = self
+                        .db
+                        .untag_items_types(&ids, &types)
+                        .map_err(|error| error.to_string())?;
+                    self.finish_partial_untag("Type", n)
+                }
             }
         }
     }
 
     fn cancel_delete_preview(&mut self) -> Outcome {
-        if self.delete_preview.take().is_none() {
+        let Some(preview) = self.delete_preview.take() else {
             return Ok(());
-        }
+        };
         self.clear_focus();
+        self.all_selection.clear();
         self.list.clear_selection();
         self.note("削除をキャンセルしました");
-        self.search(PAGE_SIZE)
+        if preview.preview_query.is_some() {
+            self.search(PAGE_SIZE)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn finish_partial_untag(&mut self, kind: &str, untagged: usize) -> Outcome {
+        self.clear_focus();
+        self.all_selection.clear();
+        self.list.clear_selection();
+        self.side.clear_tag_selection();
+        self.side.clear_type_selection();
+        self.note(format!("{kind}を除去しました ({untagged} 件 / 定義は保持)"));
+        self.reload()?;
+        self.drop_missing_staged_items()
     }
 
     fn finish_library_delete(
@@ -735,6 +913,8 @@ impl App {
         kind: &str,
         result: DeleteResult,
     ) -> Outcome {
+        self.all_selection.clear();
+        self.list.clear_selection();
         self.side.clear_tag_selection();
         self.side.clear_type_selection();
         if result.deleted_defs > 0 || !self.has_focus() {
@@ -772,7 +952,8 @@ impl App {
     }
 
     fn click_item(&mut self, id: ItemId) {
-        let selecting = self.trash_mode || !self.list.selected().is_empty();
+        let selecting = self.delete_preview.is_some()
+            || self.effective_selected_count() > 0;
         let position = self.items.iter().position(|item| item.id == id);
         match position {
             Some(position) if selecting && !self.has_focus() => {
@@ -884,9 +1065,13 @@ impl App {
     }
 
     fn leave(&mut self) {
+        if self.delete_preview.is_some() {
+            self.clear_focus();
+            return;
+        }
         if !self.has_focus() {
+            self.all_selection.clear();
             self.list.clear_selection();
-            self.trash_mode = false;
         }
         self.clear_focus();
     }
@@ -1231,7 +1416,8 @@ impl App {
                         self.clear_focus();
                         return Ok(());
                     }
-                    if !self.list.selected().is_empty() {
+                    if self.effective_selected_count() > 0 {
+                        self.all_selection.clear();
                         self.list.clear_selection();
                         return Ok(());
                     }
@@ -1248,7 +1434,7 @@ impl App {
                     self.staged.sync_selected_types(Vec::new());
                     self.set_query(STAR_QUERY)
                 } else if !self.has_focus()
-                    && self.list.selected().is_empty()
+                    && self.effective_selected_count() == 0
                     && self.side.clear_finder_if_unpinned()
                 {
                     Ok(())
@@ -1257,8 +1443,10 @@ impl App {
                     Ok(())
                 }
             }
+            Msg::SelectAll => self.select_all_items(),
             Msg::SelectionChanged => {
                 let selected = self.list.selected();
+                self.all_selection.sync_loaded(&self.items, &selected);
                 let pairs: Vec<(ItemId, String)> = selected
                     .into_iter()
                     .map(|id| (id, self.item_title_by_id(id)))
@@ -1267,24 +1455,28 @@ impl App {
                 Ok(())
             }
             Msg::FocusSelection => {
-                self.focus_on(self.list.selected());
+                let ids = self.resolve_selected_item_ids()?;
+                self.focus_on(ids);
                 Ok(())
             }
             Msg::Enter if !self.has_focus() => {
-                self.focus_on(self.list.selected());
+                let ids = self.resolve_selected_item_ids()?;
+                self.focus_on(ids);
                 Ok(())
             }
             Msg::Enter | Msg::OpenFocused => self.open_focused(),
             Msg::DeleteFocused => self.delete(&self.focus.clone()),
-            Msg::DeleteSelected => self.delete(&self.list.selected()),
+            Msg::DeleteSelected => {
+                let ids = self.resolve_selected_item_ids()?;
+                self.delete(&ids)
+            }
             Msg::ConfirmDeletePreview => self.confirm_delete_preview(),
             Msg::CancelDeletePreview => self.cancel_delete_preview(),
             Msg::ToggleTrash => {
                 if self.delete_preview.is_some() {
                     return self.cancel_delete_preview();
                 }
-                self.trash_mode = !self.trash_mode;
-                Ok(())
+                self.enter_item_delete_mode()
             }
             Msg::CreateTag(tag) => self.create_tag(tag),
             Msg::MoreTags(list) => {
@@ -1583,12 +1775,28 @@ impl App {
         self.focus_flag.set(has_focus);
         crate::ui::dnd::set_focus_active(has_focus);
         self.bar.set_locked(has_focus || in_preview);
+        let selected_count = self.effective_selected_count();
+        let override_count =
+            self.all_selection.active.then_some(selected_count);
+        self.list.set_selection_count_override(override_count);
         if let Some(preview) = &self.delete_preview {
-            self.bar
-                .show(&QueryBar::new(&preview.preview_query), self.list_view);
-            let (btn_text, detail) =
-                delete_preview_banner_texts(&preview.target, preview.summary);
-            self.list.show_delete_preview(Some((&btn_text, &detail)));
+            if let Some(query) = &preview.preview_query {
+                self.bar.show(&QueryBar::new(query), self.list_view);
+            } else {
+                self.bar.show(&self.query, self.list_view);
+            }
+            let icon = delete_preview_banner_icon(&preview.target);
+            let (btn_text, detail, can_confirm) = delete_preview_banner_texts(
+                &preview.target,
+                preview.summary,
+                selected_count,
+            );
+            self.list.show_delete_preview(Some((
+                icon,
+                &btn_text,
+                &detail,
+                can_confirm,
+            )));
         } else {
             self.bar.show(&self.query, self.list_view);
             self.list.show_delete_preview(None);
@@ -1609,7 +1817,7 @@ impl App {
         ));
         self.list.show(
             self.list_view,
-            self.trash_mode,
+            in_preview,
             &focused,
             stage_pin,
             self.missing.clone(),
@@ -1632,8 +1840,7 @@ impl App {
         let tags = self.target_tags(&targets);
         self.side
             .show_inspector(targets.len(), tags, self.tags_epoch);
-        self.side
-            .show_stage(&self.staged, self.trash_mode || in_preview);
+        self.side.show_stage(&self.staged, in_preview);
         self.left_pane.show(&self.favorites, &self.query);
     }
 }
@@ -1730,40 +1937,132 @@ pub(crate) fn inspector_targets_for(
     }
 }
 
-pub(crate) fn delete_preview_query(target: &DeleteTargetKind) -> String {
+pub(crate) fn delete_preview_query(
+    target: &DeleteTargetKind,
+) -> Option<String> {
     match target {
+        DeleteTargetKind::Items => None,
         DeleteTargetKind::Tags(tags) => {
-            tags.iter().map(tag_text).collect::<Vec<_>>().join(" | ")
+            Some(tags.iter().map(tag_text).collect::<Vec<_>>().join(" | "))
         }
-        DeleteTargetKind::Types(types) => types
-            .iter()
-            .map(|ty| format!("{ty}:*"))
-            .collect::<Vec<_>>()
-            .join(" | "),
+        DeleteTargetKind::Types(types) => Some(
+            types
+                .iter()
+                .map(|ty| format!("{ty}:*"))
+                .collect::<Vec<_>>()
+                .join(" | "),
+        ),
     }
+}
+
+pub(crate) fn delete_preview_banner_icon(
+    target: &DeleteTargetKind,
+) -> DeleteBannerIcon {
+    match target {
+        DeleteTargetKind::Items => DeleteBannerIcon::Items,
+        DeleteTargetKind::Tags(_) => DeleteBannerIcon::Tags,
+        DeleteTargetKind::Types(_) => DeleteBannerIcon::Types,
+    }
+}
+
+fn tags_banner_texts(
+    names: &str,
+    summary: DeleteSummary,
+    selected: usize,
+) -> (String, String, bool) {
+    if summary.affected_items == 0 {
+        return (
+            format!("タグ {names} を削除する"),
+            format!(
+                "対象アイテム: 0 件 / 定義削除: {} 件",
+                summary.stored_tag_defs
+            ),
+            true,
+        );
+    }
+    let btn =
+        format!("選択した {selected} 件のアイテムからタグ {names} を除去");
+    if selected >= summary.affected_items {
+        let detail = format!(
+            "対象アイテム: {} 件 / 定義削除: {} 件\
+             （{names} タグは完全に消去されます）",
+            summary.affected_items, summary.stored_tag_defs
+        );
+        return (btn, detail, true);
+    }
+    if selected > 0 {
+        let detail = format!(
+            "選択中: {selected} / {} 件（タグ定義は残ります）",
+            summary.affected_items
+        );
+        return (btn, detail, true);
+    }
+    let detail = format!(
+        "選択中: 0 / {} 件（対象アイテムを選択してください）",
+        summary.affected_items
+    );
+    (btn, detail, false)
+}
+
+fn types_banner_texts(
+    names: &str,
+    summary: DeleteSummary,
+    selected: usize,
+) -> (String, String, bool) {
+    if summary.affected_items == 0 {
+        return (
+            format!("タイプ {names} を削除する"),
+            format!(
+                "対象アイテム: 0 件 / タグ定義: {} 件 / Type 定義: {} 件",
+                summary.stored_tag_defs, summary.stored_type_defs
+            ),
+            true,
+        );
+    }
+    let btn =
+        format!("選択した {selected} 件のアイテムからタイプ {names} を除去");
+    if selected >= summary.affected_items {
+        let detail = format!(
+            "対象アイテム: {} 件 / タグ定義: {} 件 / Type 定義: {} 件\
+             （{names} タイプは完全に消去されます）",
+            summary.affected_items,
+            summary.stored_tag_defs,
+            summary.stored_type_defs
+        );
+        return (btn, detail, true);
+    }
+    if selected > 0 {
+        let detail = format!(
+            "選択中: {selected} / {} 件（Type 定義は残ります）",
+            summary.affected_items
+        );
+        return (btn, detail, true);
+    }
+    let detail = format!(
+        "選択中: 0 / {} 件（対象アイテムを選択してください）",
+        summary.affected_items
+    );
+    (btn, detail, false)
 }
 
 pub(crate) fn delete_preview_banner_texts(
     target: &DeleteTargetKind,
     summary: DeleteSummary,
-) -> (String, String) {
+    selected_count: usize,
+) -> (String, String, bool) {
     match target {
+        DeleteTargetKind::Items => (
+            format!("選択した {selected_count} 件のアイテムを削除する"),
+            format!("削除対象: {selected_count} 件"),
+            selected_count > 0,
+        ),
         DeleteTargetKind::Tags(tags) => {
             let names = tags
                 .iter()
                 .map(ToString::to_string)
                 .collect::<Vec<_>>()
                 .join(", ");
-            let btn = if summary.affected_items == 0 {
-                format!("タグ定義 {names} を削除する")
-            } else {
-                format!("以下のアイテムから {names} を取り除く")
-            };
-            let detail = format!(
-                "対象アイテム: {} 件 / 定義削除: {} 件",
-                summary.affected_items, summary.stored_tag_defs
-            );
-            (btn, detail)
+            tags_banner_texts(&names, summary, selected_count)
         }
         DeleteTargetKind::Types(types) => {
             let names = types
@@ -1771,18 +2070,7 @@ pub(crate) fn delete_preview_banner_texts(
                 .map(|ty| format!("{ty}:"))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let btn = if summary.affected_items == 0 {
-                format!("Type {names} を削除する")
-            } else {
-                format!("以下のアイテムから {names} を取り除く")
-            };
-            let detail = format!(
-                "対象アイテム: {} 件 / タグ定義: {} 件 / Type 定義: {} 件",
-                summary.affected_items,
-                summary.stored_tag_defs,
-                summary.stored_type_defs
-            );
-            (btn, detail)
+            types_banner_texts(&names, summary, selected_count)
         }
     }
 }
@@ -1794,6 +2082,7 @@ pub(crate) fn should_auto_clear_finder(msg: &Msg) -> bool {
         msg,
         Msg::ClickItem(_)
             | Msg::ClickBackground
+            | Msg::SelectAll
             | Msg::FocusSelection
             | Msg::Enter
             | Msg::OpenFocused
@@ -1940,6 +2229,7 @@ pub(crate) fn blocked_by_delete_preview(msg: &Msg, in_preview: bool) -> bool {
                 | Msg::ClickItem(_)
                 | Msg::ClickBackground
                 | Msg::SelectionChanged
+                | Msg::SelectAll
                 | Msg::FocusSelection
                 | Msg::FocusItems(_)
                 | Msg::FocusTag(_)
@@ -2007,6 +2297,9 @@ pub fn key_action(
         }
         gdk::Key::c | gdk::Key::C if ctrl && !shift => {
             Some(KeyAction::Emit(Msg::CopySelection))
+        }
+        gdk::Key::a | gdk::Key::A if ctrl && !shift => {
+            Some(KeyAction::Emit(Msg::SelectAll))
         }
         _ => None,
     }
@@ -2109,6 +2402,7 @@ impl SimpleComponent for App {
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
         style::load_css();
+        crate::ui::install_default_icon_theme();
         let db = Db::with_samples().expect("the sample data must be creatable");
         let tx = sender.input_sender().clone();
         let status = gtk::Label::new(Some("準備完了"));
@@ -2129,6 +2423,7 @@ impl SimpleComponent for App {
         let focus_flag = Rc::new(Cell::new(false));
         route_keys(&window, &ctx, &modal, &focus_flag);
         side.bind_modifier_keys(&window);
+        list.bind_modifier_keys(&window);
         let preview_flag = Rc::new(Cell::new(false));
         route_outside_side_clicks(
             &window,
@@ -2168,7 +2463,6 @@ impl SimpleComponent for App {
             focus: Vec::new(),
             focus_items: Vec::new(),
             selected_tags: Vec::new(),
-            trash_mode: false,
             list_view: false,
             staged,
             favorites,
@@ -2177,6 +2471,7 @@ impl SimpleComponent for App {
             tags_epoch: 0,
             settings,
             delete_preview: None,
+            all_selection: AllSelection::default(),
             preview_flag,
             focus_flag,
         };
@@ -2219,10 +2514,11 @@ mod tests {
 
     use super::{
         blocked_by_delete_preview, blocked_by_focus, commit_draft_into,
-        copy_image_to_clipboard, delete_preview_banner_texts,
-        delete_preview_query, focus_key_action, inspector_targets_for,
-        is_click_inside_preview_area, key_action, resolve_focused_items,
-        startup_in, DeleteTargetKind, KeyAction, Msg,
+        copy_image_to_clipboard, delete_preview_banner_icon,
+        delete_preview_banner_texts, delete_preview_query, focus_key_action,
+        inspector_targets_for, is_click_inside_preview_area, key_action,
+        resolve_focused_items, startup_in, AllSelection, DeleteTargetKind,
+        KeyAction, Msg,
     };
     use crate::model::db::{Db, DeleteSummary};
     use crate::model::favorites::{FavoritesStore, FAVORITES_FILE};
@@ -2233,6 +2529,7 @@ mod tests {
     use crate::model::ui_prefs::{UiPrefsStore, UI_PREFS_FILE};
     use crate::test_support::TempHome;
     use crate::ui::dnd::{Payload, Zone};
+    use crate::ui::items::DeleteBannerIcon;
 
     #[test]
     fn invalid_home_keeps_history_persistence() {
@@ -2348,6 +2645,17 @@ mod tests {
             key_action(gdk::Key::c, ctrl, false, false),
             Some(KeyAction::Emit(Msg::CopySelection))
         ));
+        assert!(matches!(
+            key_action(gdk::Key::a, ctrl, false, false),
+            Some(KeyAction::Emit(Msg::SelectAll))
+        ));
+        assert!(matches!(
+            key_action(gdk::Key::A, ctrl, false, false),
+            Some(KeyAction::Emit(Msg::SelectAll))
+        ));
+        assert!(key_action(gdk::Key::a, ctrl_shift, false, false).is_none());
+        assert!(key_action(gdk::Key::a, ctrl, true, false).is_none());
+        assert!(key_action(gdk::Key::a, ctrl, false, true).is_none());
         assert!(key_action(gdk::Key::c, ctrl_shift, false, false).is_none());
         assert!(key_action(gdk::Key::c, ctrl, true, false).is_none());
         assert!(key_action(gdk::Key::c, ctrl, false, true).is_none());
@@ -2679,61 +2987,139 @@ mod tests {
 
     #[test]
     fn delete_preview_helpers_format_queries_banners_blocks_and_area() {
+        // Items delete mode.
+        assert_eq!(delete_preview_query(&DeleteTargetKind::Items), None);
+        assert_eq!(
+            delete_preview_banner_icon(&DeleteTargetKind::Items),
+            DeleteBannerIcon::Items
+        );
+        let (item_zero_btn, item_zero_detail, item_zero_ok) =
+            delete_preview_banner_texts(
+                &DeleteTargetKind::Items,
+                DeleteSummary::default(),
+                0,
+            );
+        assert_eq!(item_zero_btn, "選択した 0 件のアイテムを削除する");
+        assert_eq!(item_zero_detail, "削除対象: 0 件");
+        assert!(!item_zero_ok);
+
+        let (item_btn, item_detail, item_ok) = delete_preview_banner_texts(
+            &DeleteTargetKind::Items,
+            DeleteSummary::default(),
+            2,
+        );
+        assert_eq!(item_btn, "選択した 2 件のアイテムを削除する");
+        assert_eq!(item_detail, "削除対象: 2 件");
+        assert!(item_ok);
+
+        // Tags delete mode (all / partial / zero-selection / def-only).
         let tags = vec![
             parse_tag("project:alpha").unwrap(),
             parse_tag("status:todo").unwrap(),
         ];
         let tag_target = DeleteTargetKind::Tags(tags);
         assert_eq!(
-            delete_preview_query(&tag_target),
-            "project:alpha | status:todo"
+            delete_preview_query(&tag_target).as_deref(),
+            Some("project:alpha | status:todo")
         );
-        let (btn, detail) = delete_preview_banner_texts(
-            &tag_target,
-            DeleteSummary {
-                affected_items: 3,
-                stored_tag_defs: 1,
-                stored_type_defs: 0,
-            },
+        assert_eq!(
+            delete_preview_banner_icon(&tag_target),
+            DeleteBannerIcon::Tags
         );
+        let tag_sum = DeleteSummary {
+            affected_items: 3,
+            stored_tag_defs: 1,
+            stored_type_defs: 0,
+        };
+
+        let (btn, detail, ok) =
+            delete_preview_banner_texts(&tag_target, tag_sum, 3);
         assert_eq!(
             btn,
-            "以下のアイテムから project:alpha, status:todo を取り除く"
+            "選択した 3 件のアイテムからタグ project:alpha, status:todo を除去"
         );
+        assert!(ok);
         assert!(detail.contains("3 件"), "{detail}");
         assert!(detail.contains("1 件"), "{detail}");
+        assert!(detail.contains("完全に消去されます"), "{detail}");
 
-        let (empty_tag_btn, _) =
-            delete_preview_banner_texts(&tag_target, DeleteSummary::default());
+        let (part_btn, part_detail, part_ok) =
+            delete_preview_banner_texts(&tag_target, tag_sum, 2);
         assert_eq!(
-            empty_tag_btn,
-            "タグ定義 project:alpha, status:todo を削除する"
+            part_btn,
+            "選択した 2 件のアイテムからタグ project:alpha, status:todo を除去"
         );
+        assert!(part_ok);
+        assert!(part_detail.contains("2 / 3 件"), "{part_detail}");
+        assert!(part_detail.contains("タグ定義は残ります"), "{part_detail}");
+        assert!(!part_detail.contains("完全に消去されます"), "{part_detail}");
 
+        let (_, none_detail, none_ok) =
+            delete_preview_banner_texts(&tag_target, tag_sum, 0);
+        assert!(!none_ok);
+        assert!(none_detail.contains("0 / 3 件"), "{none_detail}");
+
+        let (empty_tag_btn, _, empty_tag_ok) = delete_preview_banner_texts(
+            &tag_target,
+            DeleteSummary::default(),
+            0,
+        );
+        assert_eq!(empty_tag_btn, "タグ project:alpha, status:todo を削除する");
+        assert!(empty_tag_ok);
+
+        // Types delete mode (all / partial / def-only).
         let types = vec![TagType::from("project"), TagType::from("status")];
         let type_target = DeleteTargetKind::Types(types);
-        assert_eq!(delete_preview_query(&type_target), "project:* | status:*");
-        let (type_btn, type_detail) = delete_preview_banner_texts(
-            &type_target,
-            DeleteSummary {
-                affected_items: 5,
-                stored_tag_defs: 2,
-                stored_type_defs: 1,
-            },
+        assert_eq!(
+            delete_preview_query(&type_target).as_deref(),
+            Some("project:* | status:*")
         );
-        assert_eq!(type_btn, "以下のアイテムから project:, status: を取り除く");
+        assert_eq!(
+            delete_preview_banner_icon(&type_target),
+            DeleteBannerIcon::Types
+        );
+        let type_sum = DeleteSummary {
+            affected_items: 5,
+            stored_tag_defs: 2,
+            stored_type_defs: 1,
+        };
+        let (type_btn, type_detail, type_ok) =
+            delete_preview_banner_texts(&type_target, type_sum, 5);
+        assert_eq!(
+            type_btn,
+            "選択した 5 件のアイテムからタイプ project:, status: を除去"
+        );
+        assert!(type_ok);
         assert!(type_detail.contains("5 件"), "{type_detail}");
         assert!(type_detail.contains("2 件"), "{type_detail}");
         assert!(type_detail.contains("1 件"), "{type_detail}");
+        assert!(
+            type_detail.contains("タイプは完全に消去されます"),
+            "{type_detail}"
+        );
 
-        let (empty_type_btn, _) =
-            delete_preview_banner_texts(&type_target, DeleteSummary::default());
-        assert_eq!(empty_type_btn, "Type project:, status: を削除する");
+        let (_, part_type_detail, part_type_ok) =
+            delete_preview_banner_texts(&type_target, type_sum, 2);
+        assert!(part_type_ok);
+        assert!(part_type_detail.contains("2 / 5 件"), "{part_type_detail}");
+        assert!(
+            part_type_detail.contains("Type 定義は残ります"),
+            "{part_type_detail}"
+        );
+
+        let (empty_type_btn, _, empty_type_ok) = delete_preview_banner_texts(
+            &type_target,
+            DeleteSummary::default(),
+            0,
+        );
+        assert_eq!(empty_type_btn, "タイプ project:, status: を削除する");
+        assert!(empty_type_ok);
 
         assert!(!blocked_by_delete_preview(&Msg::ConfirmDeletePreview, true));
         assert!(!blocked_by_delete_preview(&Msg::CancelDeletePreview, true));
         assert!(!blocked_by_delete_preview(&Msg::ToggleTrash, true));
         assert!(!blocked_by_delete_preview(&Msg::ToggleView, true));
+        assert!(!blocked_by_delete_preview(&Msg::SelectAll, true));
         assert!(blocked_by_delete_preview(
             &Msg::SetQuery("a:1".into()),
             true
@@ -2797,5 +3183,43 @@ mod tests {
             ));
             panel.close();
         });
+    }
+
+    #[test]
+    fn all_selection_tracks_total_and_excluded_across_partial_unloads() {
+        use ttfm::{Item, ItemKind};
+
+        let item = |id| Item::new_empty(ItemId::Stored(id), ItemKind::File);
+        let loaded = [item(1), item(2)];
+        let mut all = AllSelection::default();
+        assert_eq!(all.effective_count(1), 1);
+
+        // Activate for 5 matching items (only 2 loaded).
+        all.activate(5);
+        assert!(all.active);
+        assert_eq!(all.effective_count(2), 5);
+        assert!(all.is_unexcluded_all());
+
+        // Unchecking loaded item 1 leaves 4 items (1 loaded + 3 unloaded).
+        all.sync_loaded(&loaded, &[ItemId::Stored(2)]);
+        assert_eq!(all.effective_count(1), 4);
+        assert!(!all.is_unexcluded_all());
+        assert!(all.excluded.contains(&ItemId::Stored(1)));
+
+        // Re-checking loaded item 1 restores full 5 items.
+        all.sync_loaded(&loaded, &[ItemId::Stored(1), ItemId::Stored(2)]);
+        assert_eq!(all.effective_count(2), 5);
+        assert!(all.is_unexcluded_all());
+
+        // Clearing resets active state.
+        all.clear();
+        assert!(!all.active);
+        assert_eq!(all.effective_count(0), 0);
+
+        // When total == loaded and all items unchecked, active clears itself.
+        all.activate(2);
+        all.sync_loaded(&loaded, &[]);
+        assert!(!all.active);
+        assert_eq!(all.effective_count(0), 0);
     }
 }

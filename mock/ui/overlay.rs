@@ -251,11 +251,27 @@ impl Panel {
         }
     }
 
-    pub fn button(&self, label: &str, tx: &Tx, msg: Msg) -> gtk::Button {
-        let button = gtk::Button::with_label(label);
+    fn wire_button(&self, button: &gtk::Button, tx: &Tx, msg: Msg) {
         let panel = self.clone();
         button.connect_clicked(move |_| panel.close());
-        on_click(&button, tx, msg);
+        on_click(button, tx, msg);
+    }
+
+    pub fn button(&self, label: &str, tx: &Tx, msg: Msg) -> gtk::Button {
+        let button = gtk::Button::with_label(label);
+        self.wire_button(&button, tx, msg);
+        button
+    }
+
+    pub fn widget_button(
+        &self,
+        child: &impl IsA<gtk::Widget>,
+        tx: &Tx,
+        msg: Msg,
+    ) -> gtk::Button {
+        let button = gtk::Button::new();
+        button.set_child(Some(child));
+        self.wire_button(&button, tx, msg);
         button
     }
 }

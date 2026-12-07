@@ -53,7 +53,7 @@ pub enum Zone {
     Side,
     SideSelected,
     SideTypeTab,
-    SideFuncButton,
+    SideFuncButton(QueryFunc),
     SideFinder,
     Query,
     QueryBlock(usize),
@@ -204,13 +204,16 @@ pub fn can_accept_drop(payload: &Payload, zone: &Zone, focused: bool) -> bool {
                 }
         }
         Zone::SideTypeTab => extract_cut_types(payload).is_some(),
-        Zone::SideFuncButton => matches!(
-            payload,
-            Payload::Tag(..)
-                | Payload::Tags(..)
-                | Payload::Type(..)
-                | Payload::Types(..)
-        ),
+        Zone::SideFuncButton(func) => {
+            *func != QueryFunc::Id
+                && matches!(
+                    payload,
+                    Payload::Tag(..)
+                        | Payload::Tags(..)
+                        | Payload::Type(..)
+                        | Payload::Types(..)
+                )
+        }
         Zone::SideFinder => {
             matches!(payload, Payload::Tag(..) | Payload::Type(..))
         }
@@ -737,11 +740,51 @@ mod tests {
         assert!(!can_accept_drop(&fn_id, &Zone::QueryBlock(0), false));
         assert!(!can_accept_drop(&lib_proj, &Zone::QueryBlock(0), false));
         assert!(!can_accept_drop(&fn_sum, &Zone::Query, false));
-        assert!(can_accept_drop(&lib_proj, &Zone::SideFuncButton, false));
-        assert!(can_accept_drop(&lib_type, &Zone::SideFuncButton, false));
-        assert!(can_accept_drop(&lib_many_ok, &Zone::SideFuncButton, false));
-        assert!(can_accept_drop(&many_types, &Zone::SideFuncButton, false));
-        assert!(!can_accept_drop(&items, &Zone::SideFuncButton, false));
+        assert!(!can_accept_drop(
+            &lib_proj,
+            &Zone::SideFuncButton(QueryFunc::Id),
+            false
+        ));
+        assert!(!can_accept_drop(
+            &lib_type,
+            &Zone::SideFuncButton(QueryFunc::Id),
+            false
+        ));
+        assert!(!can_accept_drop(
+            &lib_many_ok,
+            &Zone::SideFuncButton(QueryFunc::Id),
+            false
+        ));
+        assert!(!can_accept_drop(
+            &many_types,
+            &Zone::SideFuncButton(QueryFunc::Id),
+            false
+        ));
+        assert!(can_accept_drop(
+            &lib_proj,
+            &Zone::SideFuncButton(QueryFunc::Count),
+            false
+        ));
+        assert!(can_accept_drop(
+            &lib_type,
+            &Zone::SideFuncButton(QueryFunc::Count),
+            false
+        ));
+        assert!(can_accept_drop(
+            &lib_many_ok,
+            &Zone::SideFuncButton(QueryFunc::Count),
+            false
+        ));
+        assert!(can_accept_drop(
+            &many_types,
+            &Zone::SideFuncButton(QueryFunc::Count),
+            false
+        ));
+        assert!(!can_accept_drop(
+            &items,
+            &Zone::SideFuncButton(QueryFunc::Count),
+            false
+        ));
         assert!(can_accept_drop(&cut_op, &Zone::Trash, false));
         assert!(can_accept_drop(&cut_op, &Zone::Query, false));
     }

@@ -3,7 +3,7 @@ use relm4::gtk::gdk;
 use relm4::gtk::prelude::*;
 
 use crate::model::identicon::{
-    is_always_icon_type, should_compact_single, CompactSlot, Identicon,
+    is_always_icon_label, should_compact_single, CompactSlot, Identicon,
     LabelIdenticon, GRID, LABEL_ICON_COLS, LABEL_ICON_ROWS,
 };
 
@@ -169,7 +169,7 @@ impl CompactTagChip {
         let (_, compact_width, _, _) =
             root.measure(gtk::Orientation::Horizontal, -1);
         let always_compact =
-            prefix.is_some_and(is_always_icon_type) && !label_text.is_empty();
+            prefix.is_some_and(|p| is_always_icon_label(p, label_text));
         full_label.set_visible(!always_compact);
         compact_box.set_visible(always_compact);
 
@@ -397,6 +397,18 @@ mod tests {
             id_chip.apply_max_width(1000);
             assert!(!id_chip.full_label.is_visible());
             assert!(id_chip.compact_box.is_visible());
+
+            let wild_chip = CompactTagChip::new(
+                Some(kind),
+                "*",
+                None,
+                &format!("{kind}*"),
+                &format!("{kind}*"),
+                "tag-chip",
+            );
+            assert!(!wild_chip.slot.always_compact);
+            assert!(wild_chip.full_label.is_visible());
+            assert!(!wild_chip.compact_box.is_visible());
         }
     }
 

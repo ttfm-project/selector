@@ -22,7 +22,7 @@ use ttfm::{
 };
 
 use super::tags::{
-    can_delete_library_tag, can_delete_library_type, item_title,
+    can_delete_library_tag, can_delete_library_type, id_query, item_title,
     meta_wildcard_tags, parse_tag, resolve_type_properties, tag_text,
     TypeProperties,
 };
@@ -953,6 +953,9 @@ fn create_temp_root() -> Result<PathBuf> {
     Ok(root.canonicalize()?)
 }
 
+#[cfg(test)]
+type SharedSampleSlot = std::mem::ManuallyDrop<RefCell<Option<Rc<Db>>>>;
+
 impl Db {
     fn open_db_dir(
         db_dir: PathBuf,
@@ -1007,9 +1010,12 @@ impl Db {
 
     #[cfg(test)]
     pub fn shared_samples() -> Rc<Self> {
+        // DuckDB's C++ thread_local BlockAllocatorThreadLocalState can be
+        // destroyed before Rust TLS dtors in __call_tls_dtors, causing a UAF
+        // in ~BlockAllocator(). owned_root is None so no temp dir needs drop.
         thread_local! {
-            static SHARED: RefCell<Option<Rc<Db>>> = const {
-                RefCell::new(None)
+            static SHARED: SharedSampleSlot = const {
+                std::mem::ManuallyDrop::new(RefCell::new(None))
             };
         }
         SHARED.with(|slot| {
@@ -2369,6 +2375,44 @@ impl Db {
         Ok(out)
     }
 
+    /// Untag `tags` from selected `ids` while preserving library definitions.
+    pub fn untag_items_tags(
+        &self,
+        ids: &[ItemId],
+        tags: &[TypedTag],
+    ) -> Result<usize> {
+        let unique = dedup_tags(tags)?;
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let search = id_query(ids);
+        let edit = unique.iter().map(tag_text).collect::<Vec<_>>().join(" ");
+        let res =
+            self.edit_noconfirm(&search, Some(&edit), QueryType::Untag)?;
+        Ok(res.updated + res.deleted)
+    }
+
+    /// Untag all tags of `types` from selected `ids` while keeping defs.
+    pub fn untag_items_types(
+        &self,
+        ids: &[ItemId],
+        types: &[TagType],
+    ) -> Result<usize> {
+        let unique = dedup_types(types)?;
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let search = id_query(ids);
+        let edit = unique
+            .iter()
+            .map(|ty| format!("{ty}:"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let res =
+            self.edit_noconfirm(&search, Some(&edit), QueryType::Untag)?;
+        Ok(res.updated + res.deleted)
+    }
+
     pub fn register(&self, paths: &[PathBuf]) -> Result<Vec<ItemId>> {
         self.invalidate_cache();
         Indexer::new(&self.store, &self.registry).run(paths, None, false)?;
@@ -2412,6 +2456,11 @@ mod tests {
 
     use super::Db;
     use crate::model::tags::parse_tag;
+
+    #[test]
+    fn shared_samples_tls_slot_has_no_destructor() {
+        assert!(!std::mem::needs_drop::<super::SharedSampleSlot>());
+    }
 
     #[test]
     fn with_samples_isolates_copies_and_shared_samples_reuses_instance() {

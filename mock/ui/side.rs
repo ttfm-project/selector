@@ -4,7 +4,6 @@ use std::time::Duration;
 
 use relm4::gtk;
 use relm4::gtk::gdk;
-use relm4::gtk::gio;
 use relm4::gtk::glib;
 use relm4::gtk::graphene;
 use relm4::gtk::prelude::*;
@@ -20,7 +19,7 @@ use super::{
 use crate::app::Msg;
 use crate::model::db::{TagCursor, TagFilter, TypeEntry, TypeMatch, TAG_PAGE};
 use crate::model::identicon::{
-    is_always_icon_type, plan_label_compaction, should_compact_single,
+    is_always_icon_label, plan_label_compaction, should_compact_single,
     CompactSlot,
 };
 use crate::model::query::{ChipQueryRole, QueryChipStates, QueryFunc};
@@ -135,6 +134,8 @@ struct GhostEntry {
     entry: gtk::Entry,
     ghost: Rc<RefCell<Option<String>>>,
     focused: Rc<Cell<bool>>,
+    suppress_ghost_once: Rc<Cell<bool>>,
+    focus_gen: Rc<Cell<u64>>,
     suppress_change: Rc<Cell<bool>>,
     pending: Rc<RefCell<Option<glib::SourceId>>>,
     tx: Tx,
@@ -182,6 +183,8 @@ impl GhostEntry {
             entry: entry.clone(),
             ghost: Rc::default(),
             focused: Rc::new(Cell::new(false)),
+            suppress_ghost_once: Rc::new(Cell::new(false)),
+            focus_gen: Rc::new(Cell::new(0)),
             suppress_change: Rc::new(Cell::new(false)),
             pending: pending.clone(),
             tx: tx.clone(),
@@ -240,6 +243,9 @@ impl GhostEntry {
         if self.focused.replace(true) {
             return;
         }
+        if self.suppress_ghost_once.replace(false) {
+            return;
+        }
         let cur = self.entry.text().trim().to_string();
         if cur.is_empty() || cur == "*" {
             return;
@@ -252,6 +258,7 @@ impl GhostEntry {
     }
 
     fn on_focus_out(&self) {
+        self.suppress_ghost_once.set(false);
         if !self.focused.replace(false) {
             return;
         }
@@ -279,6 +286,8 @@ impl GhostEntry {
     }
 
     fn set_value(&self, text: &str, immediate: bool) {
+        self.focus_gen.set(self.focus_gen.get().wrapping_add(1));
+        self.suppress_ghost_once.set(false);
         self.ghost.borrow_mut().take();
         self.entry.set_placeholder_text(Some("*"));
         if immediate {
@@ -289,6 +298,27 @@ impl GhostEntry {
         } else {
             self.entry.set_text(text);
         }
+    }
+
+    fn focus_for_edit(&self) {
+        self.suppress_ghost_once.set(!self.focused.get());
+        self.entry.grab_focus_without_selecting();
+        self.entry.set_position(-1);
+    }
+
+    fn set_value_for_edit(&self, text: &str) {
+        self.set_value(text, true);
+        if text.is_empty() {
+            return;
+        }
+        self.focus_for_edit();
+        let gen = self.focus_gen.get();
+        let ge = self.clone();
+        glib::idle_add_local_once(move || {
+            if ge.focus_gen.get() == gen && !super::focused_within(&ge.entry) {
+                ge.focus_for_edit();
+            }
+        });
     }
 
     fn effective_text(&self) -> String {
@@ -438,7 +468,7 @@ impl Finder {
     }
 
     fn set_filter(&self, query: &str) {
-        self.input.set_value(query, true);
+        self.input.set_value_for_edit(query);
     }
 
     fn filter(&self) -> TagFilter {
@@ -1005,7 +1035,11 @@ fn sync_click_button_visual(
 ) {
     let mode = effective_click_mode(base, focused, ctrl, alt, prefs);
     let (label, class, tip) = click_mode_visual(mode, focused);
-    button.set_label(label);
+    if mode == ClickMode::Replace && !focused {
+        button.set_child(Some(&super::replace_arrow_icon(14)));
+    } else {
+        button.set_label(label);
+    }
     button.set_tooltip_text(Some(tip));
     set_class(button, "click-mode-or", class == Some("click-mode-or"));
     set_class(button, "click-mode-and", class == Some("click-mode-and"));
@@ -1014,7 +1048,11 @@ fn sync_click_button_visual(
 }
 
 fn sync_func_button_visual(button: &gtk::Button, func: QueryFunc) {
-    button.set_label(func.button_label());
+    if let Some(icon) = super::func_icon(func, 14) {
+        button.set_child(Some(&icon));
+    } else {
+        button.set_label(func.button_label());
+    }
     set_class(button, "func-mode-active", func != QueryFunc::Id);
     let tip = match func {
         QueryFunc::Id => {
@@ -1321,7 +1359,16 @@ fn open_click_mode_menu(
         }
         alt_rb.set_active(prefs_now.alt == mode);
 
-        let name_btn = gtk::Button::with_label(click_mode_menu_label(mode));
+        let name_btn = if mode == ClickMode::Replace {
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+            row.append(&super::replace_arrow_icon(14));
+            row.append(&gtk::Label::new(Some("置換")));
+            let btn = gtk::Button::new();
+            btn.set_child(Some(&row));
+            btn
+        } else {
+            gtk::Button::with_label(click_mode_menu_label(mode))
+        };
         name_btn.set_widget_name(&format!("click-mode-name-{key}"));
         name_btn.add_css_class("flat");
         name_btn.set_halign(gtk::Align::Fill);
@@ -1410,7 +1457,13 @@ fn open_func_mode_menu(
     menu.set_widget_name("func-mode-menu");
     let current = func_mode.current();
     for func in QueryFunc::ALL {
-        let item = gtk::Button::with_label(func.menu_label());
+        let item = if let Some(row) = super::func_menu_content(func, 14) {
+            let btn = gtk::Button::new();
+            btn.set_child(Some(&row));
+            btn
+        } else {
+            gtk::Button::with_label(func.menu_label())
+        };
         item.set_widget_name(&format!("func-mode-item-{}", func_key(func)));
         item.add_css_class("flat");
         item.set_halign(gtk::Align::Fill);
@@ -2732,8 +2785,9 @@ impl StagePane {
         let compact_box =
             if let Some((prefix, lbl_text, suffix)) = compact_parts {
                 label_chars = lbl_text.chars().count();
-                always_compact = !lbl_text.is_empty()
-                    && prefix.as_deref().is_some_and(is_always_icon_type);
+                always_compact = prefix
+                    .as_deref()
+                    .is_some_and(|p| is_always_icon_label(p, &lbl_text));
                 let cbox = gtk::Box::new(gtk::Orientation::Horizontal, 3);
                 cbox.set_valign(gtk::Align::Center);
                 if let Some(prefix) = &prefix {
@@ -3164,23 +3218,6 @@ pub struct Side {
     stage_pane: Rc<StagePane>,
 }
 
-fn resource_icon_image(filename: &str, name: &str, size: i32) -> gtk::Image {
-    let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("resource/icon")
-        .join(filename);
-    let path = if base.exists() {
-        base
-    } else {
-        std::path::PathBuf::from("resource/icon").join(filename)
-    };
-    let file = gio::File::for_path(&path);
-    let icon = gio::FileIcon::new(&file);
-    let img = gtk::Image::from_gicon(&icon);
-    img.set_widget_name(name);
-    img.set_pixel_size(size);
-    img
-}
-
 fn sync_type_toggle_icon(btn: &gtk::ToggleButton, active: bool) {
     if btn.has_css_class("side-type-scissors") {
         return;
@@ -3205,14 +3242,14 @@ fn build_type_toggle_button(ctx: &Ctx) -> gtk::ToggleButton {
     stack.set_vhomogeneous(true);
     stack.set_transition_type(gtk::StackTransitionType::None);
 
-    let icon_off = resource_icon_image(
+    let icon_off = super::resource_icon_image(
         "typedtag-type-outline-symbolic.svg",
         "type-toggle-icon-off",
         22,
     );
     stack.add_named(&icon_off, Some("icon-off"));
 
-    let icon_on = resource_icon_image(
+    let icon_on = super::resource_icon_image(
         "typedtag-type-symbolic.svg",
         "type-toggle-icon-on",
         22,
@@ -3304,36 +3341,34 @@ fn wire_type_toggle(
     });
 }
 
-fn build_func_button_widget(ctx: &Ctx) -> gtk::Button {
+fn build_func_button_widget() -> gtk::Button {
     let btn = gtk::Button::new();
     btn.set_widget_name("side-func-mode");
     btn.add_css_class("flat");
     btn.add_css_class("side-func-mode");
     btn.set_valign(gtk::Align::Center);
     sync_func_button_visual(&btn, QueryFunc::Id);
-
-    dnd::drop_target(&btn, &ctx.tx, || Zone::SideFuncButton);
-    let weak_btn = btn.downgrade();
-    dnd::on_active_drag_changed(move |payload| {
-        let Some(b) = weak_btn.upgrade() else {
-            return false;
-        };
-        let ready = payload.is_some_and(|p| {
-            dnd::can_accept_drop(
-                p,
-                &Zone::SideFuncButton,
-                dnd::is_focus_active(),
-            )
-        });
-        set_class(&b, "func-drop-ready", ready);
-        true
-    });
-
     btn
 }
 
 fn wire_func_button(func_mode: &FuncModeState, ctx: &Ctx) {
     let btn = &func_mode.button;
+    let fm_drop = func_mode.func.clone();
+    dnd::drop_target(btn, &ctx.tx, move || Zone::SideFuncButton(fm_drop.get()));
+    let weak_btn = btn.downgrade();
+    let fm_ready = func_mode.func.clone();
+    dnd::on_active_drag_changed(move |payload| {
+        let Some(b) = weak_btn.upgrade() else {
+            return false;
+        };
+        let zone = Zone::SideFuncButton(fm_ready.get());
+        let ready = payload.is_some_and(|p| {
+            dnd::can_accept_drop(p, &zone, dnd::is_focus_active())
+        });
+        set_class(&b, "func-drop-ready", ready);
+        true
+    });
+
     let fm_click = func_mode.clone();
     btn.connect_clicked(move |_| {
         if fm_click.focus_active.get() {
@@ -3581,7 +3616,7 @@ impl Side {
         click_mode_btn.add_css_class("side-click-mode");
         click_mode_btn.set_valign(gtk::Align::Center);
 
-        let func_mode_btn = build_func_button_widget(ctx);
+        let func_mode_btn = build_func_button_widget();
 
         let clear_btn = gtk::Button::from_icon_name("edit-clear-symbolic");
         clear_btn.set_widget_name("side-clear-button");
@@ -3897,6 +3932,7 @@ impl Side {
 
     pub fn set_preview_readonly(&self, readonly: bool) {
         dnd::set_drag_blocked(readonly);
+        set_class(&self.inspector, "side-preview-readonly", readonly);
         if self.preview_readonly.replace(readonly) == readonly {
             return;
         }
@@ -4550,9 +4586,6 @@ impl Side {
     }
 
     pub fn apply_finder_filter(&self, query: &str) {
-        if finder_has_focus(&self.finder.input.entry) {
-            clear_window_focus(&self.finder.root);
-        }
         self.finder.set_filter(query);
         self.refresh_inspector_view();
     }
@@ -5571,6 +5604,35 @@ mod tests {
     }
 
     #[test]
+    fn ghost_entry_set_value_for_edit_keeps_text_until_reentry() {
+        crate::on_gtk_thread(|| {
+            use super::GhostEntry;
+
+            let (ctx, _rx) = test_ctx_with_rx();
+            let pending = Rc::new(RefCell::new(None));
+            let ge = GhostEntry::new(&ctx.tx, &pending, "Type");
+            ge.set_value_for_edit("status:");
+            assert_eq!(ge.entry.text(), "status:");
+            assert_eq!(ge.entry.placeholder_text().as_deref(), Some("*"));
+
+            let ctrls = ge.entry.observe_controllers();
+            let focus = (0..ctrls.n_items())
+                .filter_map(|i| ctrls.item(i))
+                .find_map(|c| c.downcast::<gtk::EventControllerFocus>().ok())
+                .expect("GhostEntry must use EventControllerFocus");
+
+            focus.emit_by_name::<()>("enter", &[]);
+            assert_eq!(ge.entry.text(), "status:");
+            assert_eq!(ge.entry.placeholder_text().as_deref(), Some("*"));
+
+            focus.emit_by_name::<()>("leave", &[]);
+            focus.emit_by_name::<()>("enter", &[]);
+            assert_eq!(ge.entry.text(), "");
+            assert_eq!(ge.entry.placeholder_text().as_deref(), Some("status:"));
+        });
+    }
+
+    #[test]
     fn should_clear_finder_focus_excludes_only_finder_entries() {
         crate::on_gtk_thread(|| {
             use super::should_clear_finder_focus;
@@ -5846,6 +5908,7 @@ mod tests {
             assert!(side.has_tag_selection());
 
             side.set_preview_readonly(true);
+            assert!(side.inspector.has_css_class("side-preview-readonly"));
             assert!(is_drag_blocked());
             assert!(!side.has_tag_selection());
             assert!(!side.create_tag.button.is_visible());
@@ -5870,6 +5933,7 @@ mod tests {
 
             side.apply_finder_filter("newkind:demo");
             side.set_preview_readonly(false);
+            assert!(!side.inspector.has_css_class("side-preview-readonly"));
             assert!(!is_drag_blocked());
             assert!(side.create_tag.button.is_visible());
         });
@@ -6285,7 +6349,13 @@ mod tests {
             assert_eq!(mode_btn.label().as_deref(), Some("&:"));
             assert_eq!(side.tab(), SideTab::Types);
             side.set_modifier_keys_for_test(false, false);
-            assert_eq!(mode_btn.label().as_deref(), Some("🡔"));
+            assert!(mode_btn.label().is_none());
+            let replace_icon = mode_btn
+                .child()
+                .and_downcast::<gtk::Image>()
+                .expect("replace mode must show icon");
+            assert_eq!(replace_icon.widget_name(), "click-replace-icon");
+            assert!(replace_icon.has_css_class("icon-rotate-replace"));
             assert_eq!(side.tab(), SideTab::Tags);
 
             // Function menu selects Avg -> auto Types + chip label update + oneshot reset.
@@ -6471,6 +6541,36 @@ mod tests {
     }
 
     #[test]
+    fn func_button_glows_on_tag_drag_only_when_not_id() {
+        crate::on_gtk_thread(|| {
+            use crate::ui::dnd::{set_active_drag, Origin, Payload};
+
+            let ctx = test_ctx();
+            let side = Side::new(&ctx);
+            let func_btn =
+                find_widget_by_name(&side.inspector, "side-func-mode")
+                    .downcast::<gtk::Button>()
+                    .unwrap();
+            let tag = Payload::Tag(
+                parse_tag("status:todo").unwrap(),
+                Origin::Library,
+            );
+
+            assert_eq!(side.current_func(), QueryFunc::Id);
+            set_active_drag(Some(tag.clone()));
+            assert!(!func_btn.has_css_class("func-drop-ready"));
+            set_active_drag(None);
+
+            func_btn.emit_clicked();
+            assert_eq!(side.current_func(), QueryFunc::Count);
+            set_active_drag(Some(tag));
+            assert!(func_btn.has_css_class("func-drop-ready"));
+            set_active_drag(None);
+            assert!(!func_btn.has_css_class("func-drop-ready"));
+        });
+    }
+
+    #[test]
     fn type_toggle_symbolic_icon_svg_has_baked_rotation() {
         let svg_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("resource/icon/typedtag-type-symbolic.svg");
@@ -6478,5 +6578,28 @@ mod tests {
             .expect("typedtag-type-symbolic.svg must exist");
         assert!(!svg.contains("transform="), "{svg}");
         assert!(svg.contains("<path"), "{svg}");
+    }
+
+    #[test]
+    fn type_toggle_outline_svg_is_filled_evenodd_with_baked_rotation() {
+        let svg_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("resource/icon/typedtag-type-outline-symbolic.svg");
+        let svg = std::fs::read_to_string(&svg_path)
+            .expect("typedtag-type-outline-symbolic.svg must exist");
+        assert!(!svg.contains("transform="), "{svg}");
+        assert!(!svg.contains("fill=\"none\""), "{svg}");
+        assert!(!svg.contains("stroke="), "{svg}");
+        assert!(svg.contains("fill-rule=\"evenodd\""), "{svg}");
+        assert!(svg.contains("<path"), "{svg}");
+        crate::on_gtk_thread(move || {
+            use relm4::gtk::{self, gio};
+
+            let paintable = gtk::IconPaintable::for_file(
+                &gio::File::for_path(&svg_path),
+                32,
+                1,
+            );
+            assert!(paintable.file().is_some());
+        });
     }
 }

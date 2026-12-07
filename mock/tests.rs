@@ -16,6 +16,7 @@ type GtkJob = Box<dyn FnOnce() + Send>;
 #[cfg(test)]
 fn run_gtk_loop(rx: std::sync::mpsc::Receiver<GtkJob>) {
     relm4::gtk::init().unwrap();
+    crate::ui::install_default_icon_theme();
     while let Ok(job) = rx.recv() {
         job();
     }
@@ -72,6 +73,38 @@ pub(crate) fn pump_until(
         }
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
+}
+
+#[cfg(test)]
+pub(crate) fn assert_replace_mode_icon(btn: &relm4::gtk::Button) {
+    use relm4::gtk::{self, prelude::*};
+
+    assert!(btn.label().is_none());
+    let img = btn
+        .child()
+        .and_downcast::<gtk::Image>()
+        .expect("replace mode button must show icon");
+    assert_eq!(img.widget_name(), "click-replace-icon");
+    assert!(img.has_css_class("icon-rotate-replace"));
+}
+
+#[cfg(test)]
+pub(crate) fn widget_descendants(
+    root: &relm4::gtk::Widget,
+) -> Vec<relm4::gtk::Widget> {
+    use relm4::gtk::prelude::*;
+
+    let mut out = vec![root.clone()];
+    let mut index = 0;
+    while index < out.len() {
+        let mut child = out[index].first_child();
+        while let Some(widget) = child {
+            child = widget.next_sibling();
+            out.push(widget);
+        }
+        index += 1;
+    }
+    out
 }
 
 #[cfg(test)]
@@ -3404,6 +3437,7 @@ mod stage_stack_and_tag_selection {
         is_click_inside_preview_area, key_action, resolve_focused_items,
         KeyAction, Msg, StageClickOutcome, StageShelf, Staged,
     };
+    use crate::assert_replace_mode_icon;
     use crate::drops::{
         should_auto_demote_stage_drop, side_filter_drop_target,
         side_tag_drop_action, staged_payload_id, SideTagAction,
@@ -3425,7 +3459,7 @@ mod stage_stack_and_tag_selection {
         is_focus_active, preview_type_tab_hover, set_active_badge,
         set_active_drag, set_focus_active, Origin, Payload, Zone,
     };
-    use crate::ui::items::Items;
+    use crate::ui::items::{DeleteBannerIcon, Items};
     use crate::ui::overlay::Panel;
     use crate::ui::side::{ClickMods, Side, SideTab, TagList};
     use crate::ui::style::MOCK_CSS;
@@ -7786,13 +7820,12 @@ mod stage_stack_and_tag_selection {
             );
         };
 
-        assert!(!crate::ui::focused_within(finder_entry));
-        assert!(finder_entry.grab_focus());
         assert!(crate::pump_until(Duration::from_millis(120), || {
             crate::ui::focused_within(finder_entry)
         }));
-        assert_eq!(finder_entry.text(), "");
-        assert_eq!(finder_entry.placeholder_text().as_deref(), Some("status:"));
+        assert_eq!(finder_entry.text(), "status:");
+        assert_eq!(finder_entry.position(), 7);
+        assert_eq!(finder_entry.placeholder_text().as_deref(), Some("*"));
         assert!(side.has_finder_filter());
         assert!(filter_frame.has_css_class("filter-results-frame"));
 
@@ -7808,7 +7841,10 @@ mod stage_stack_and_tag_selection {
         assert!(crate::pump_until(Duration::from_millis(120), || {
             crate::ui::focused_within(finder_entry)
         }));
+        assert_eq!(finder_entry.text(), "");
         assert_eq!(finder_entry.placeholder_text().as_deref(), Some("status:"));
+        assert!(side.has_finder_filter());
+        assert!(filter_frame.has_css_class("filter-results-frame"));
         finder_entry.set_text("proj");
         assert_eq!(finder_entry.placeholder_text().as_deref(), Some("*"));
         pump(Duration::from_millis(280));
@@ -7941,56 +7977,50 @@ mod stage_stack_and_tag_selection {
         crate::on_gtk_thread(run_trash_drag_feedback_and_library_deletion);
     }
 
-    fn run_trash_drag_feedback_and_library_deletion() {
-        use std::path::Path;
-        use ttfm::edit::confirm::{
-            ConfirmPrompt, ConfirmSummary, ConflictChoice, HardlinkChoice,
-            ReplaceChoice, TargetConflict,
-        };
-        use ttfm::edit::{FsMove, QueryType};
-        use ttfm::types::Label;
-
-        struct Yes;
-        impl ConfirmPrompt for Yes {
-            fn ask_confirmation(
-                &mut self,
-                _: &ConfirmSummary,
-            ) -> anyhow::Result<bool> {
-                Ok(true)
-            }
-            fn ask_replace_resolution(
-                &mut self,
-                _: &ItemId,
-                _: &TagType,
-                c: &[Label],
-            ) -> anyhow::Result<ReplaceChoice> {
-                Ok(ReplaceChoice {
-                    label: c[0].clone(),
-                    for_all: true,
-                })
-            }
-            fn ask_conflict_resolution(
-                &mut self,
-                _: &ItemId,
-                _: &Path,
-                _: TargetConflict,
-            ) -> anyhow::Result<ConflictChoice> {
-                Ok(ConflictChoice::Skip)
-            }
-            fn ask_hardlink_resolution(
-                &mut self,
-                _: &ItemId,
-                _: &[FsMove],
-            ) -> anyhow::Result<HardlinkChoice> {
-                Ok(HardlinkChoice::All)
-            }
-            fn ask_mkdir_confirmation(
-                &mut self,
-                _: &Path,
-            ) -> anyhow::Result<bool> {
-                Ok(true)
-            }
+    struct Yes;
+    impl ttfm::edit::confirm::ConfirmPrompt for Yes {
+        fn ask_confirmation(
+            &mut self,
+            _: &ttfm::edit::confirm::ConfirmSummary,
+        ) -> anyhow::Result<bool> {
+            Ok(true)
         }
+        fn ask_replace_resolution(
+            &mut self,
+            _: &ItemId,
+            _: &TagType,
+            c: &[ttfm::types::Label],
+        ) -> anyhow::Result<ttfm::edit::confirm::ReplaceChoice> {
+            Ok(ttfm::edit::confirm::ReplaceChoice {
+                label: c[0].clone(),
+                for_all: true,
+            })
+        }
+        fn ask_conflict_resolution(
+            &mut self,
+            _: &ItemId,
+            _: &std::path::Path,
+            _: ttfm::edit::confirm::TargetConflict,
+        ) -> anyhow::Result<ttfm::edit::confirm::ConflictChoice> {
+            Ok(ttfm::edit::confirm::ConflictChoice::Skip)
+        }
+        fn ask_hardlink_resolution(
+            &mut self,
+            _: &ItemId,
+            _: &[ttfm::edit::FsMove],
+        ) -> anyhow::Result<ttfm::edit::confirm::HardlinkChoice> {
+            Ok(ttfm::edit::confirm::HardlinkChoice::All)
+        }
+        fn ask_mkdir_confirmation(
+            &mut self,
+            _: &std::path::Path,
+        ) -> anyhow::Result<bool> {
+            Ok(true)
+        }
+    }
+
+    fn run_trash_drag_feedback_and_library_deletion() {
+        use ttfm::edit::QueryType;
 
         let (ctx, overlay, _seen) = setup_mutable();
         let side = Side::new(&ctx);
@@ -8154,8 +8184,11 @@ mod stage_stack_and_tag_selection {
 
         let sample = ctx.db.items("item_kind:file").unwrap()[0].clone();
         items.show_delete_preview(Some((
-            "以下のアイテムから project:selector を取り除く",
-            "対象アイテム: 4 件 / 定義削除: 0 件",
+            DeleteBannerIcon::Tags,
+            "選択した 4 件のアイテムから project:selector を除去",
+            "対象アイテム: 4 件 / 定義削除: 0 件\
+             （project:selector タグは完全に消去されます）",
+            true,
         )));
         items.show(false, false, &[sample.clone()], Some(false), None);
         pump(Duration::from_millis(20));
@@ -8173,11 +8206,14 @@ mod stage_stack_and_tag_selection {
         assert!(confirm.has_css_class("destructive-action"));
 
         items.show_delete_preview(Some((
-            "以下のアイテムから project:selector を取り除く",
-            "対象アイテム: 4 件 / 定義削除: 0 件",
+            DeleteBannerIcon::Tags,
+            "選択した 4 件のアイテムから project:selector を除去",
+            "対象アイテム: 4 件 / 定義削除: 0 件\
+             （project:selector タグは完全に消去されます）",
+            true,
         )));
-        assert_eq!(confirm.parent().as_ref(), Some(&bar));
-        assert_eq!(cancel.parent().as_ref(), Some(&bar));
+        assert!(confirm.is_ancestor(&bar));
+        assert!(cancel.is_ancestor(&bar));
 
         let focus_card = descendants(&items.root.clone().upcast())
             .into_iter()
@@ -8205,6 +8241,7 @@ mod stage_stack_and_tag_selection {
         // Right-pane read-only preview state keeps search/view & blocks edits.
         side.apply_finder_filter("newtag:demo");
         side.set_preview_readonly(true);
+        assert!(side.inspector.has_css_class("side-preview-readonly"));
         assert!(is_drag_blocked());
         side.show_inspector(0, Vec::new(), 1);
         side.show_stage(&StageShelf::default(), true);
@@ -8288,6 +8325,7 @@ mod stage_stack_and_tag_selection {
         items.show_delete_preview(None);
         items.show(false, false, &[sample], Some(false), None);
         side.set_preview_readonly(false);
+        assert!(!side.inspector.has_css_class("side-preview-readonly"));
         assert!(!is_drag_blocked());
         assert!(!bar.is_visible());
 
@@ -8316,6 +8354,242 @@ mod stage_stack_and_tag_selection {
             &Msg::SetQuery("a:1".into()),
             false
         ));
+    }
+
+    #[test]
+    fn trash_checkboxes_and_unified_delete_preview_work_in_grid_and_list() {
+        crate::on_gtk_thread(run_trash_checkboxes_and_unified_preview);
+    }
+
+    fn trash_checkbox_widgets(root: &gtk::Widget) -> Vec<gtk::Widget> {
+        descendants(root)
+            .into_iter()
+            .filter(|w| w.widget_name() == "trash-checkbox")
+            .collect()
+    }
+
+    struct TempCss {
+        provider: gtk::CssProvider,
+    }
+
+    impl TempCss {
+        fn load() -> Self {
+            let provider = gtk::CssProvider::new();
+            provider.load_from_string(MOCK_CSS);
+            if let Some(display) = gdk::Display::default() {
+                gtk::style_context_add_provider_for_display(
+                    &display,
+                    &provider,
+                    gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+                );
+            }
+            Self { provider }
+        }
+    }
+
+    impl Drop for TempCss {
+        fn drop(&mut self) {
+            if let Some(display) = gdk::Display::default() {
+                gtk::style_context_remove_provider_for_display(
+                    &display,
+                    &self.provider,
+                );
+            }
+        }
+    }
+
+    fn run_trash_checkboxes_and_unified_preview() {
+        let _css = TempCss::load();
+        let (ctx, overlay, _) = setup_mutable();
+        let items = Items::new(&ctx);
+        overlay.set_child(Some(&items.root));
+        let _win = crate::test_window(960, 680, &overlay);
+
+        let all_files = ctx.db.items("item_kind:file").unwrap();
+        assert!(all_files.len() >= 2);
+        let two = all_files[..2].to_vec();
+        items.set_items(&two, false);
+        items.show(false, false, &[], None, None);
+        pump(Duration::from_millis(30));
+
+        // Normal mode: checkboxes exist in grid overlay top-left, hidden.
+        let grid_widget = named_widget(&items.root, "items-grid-view");
+        let checkboxes = trash_checkbox_widgets(&grid_widget);
+        assert_eq!(checkboxes.len(), 2);
+        for cb in &checkboxes {
+            assert!(!cb.is_visible());
+            assert!(cb.can_target());
+            assert_eq!(cb.halign(), gtk::Align::Start);
+            assert_eq!(cb.valign(), gtk::Align::Start);
+            let parent_overlay = cb
+                .parent()
+                .and_downcast::<gtk::Overlay>()
+                .expect("grid checkbox must be overlay child");
+            assert!(parent_overlay
+                .child()
+                .is_some_and(|c| c.has_css_class("item-card")));
+        }
+
+        // Enter unified item delete mode: checkboxes visible, pill hidden.
+        items.show_delete_preview(Some((
+            DeleteBannerIcon::Items,
+            "選択した 0 件のアイテムを削除する",
+            "削除対象: 0 件",
+            false,
+        )));
+        items.show(false, true, &[], None, None);
+        pump(Duration::from_millis(30));
+
+        let stack = named_widget(&items.root, "items-view-stack");
+        assert!(stack.has_css_class("trash-mode"));
+        let pill = descendants(items.root.upcast_ref())
+            .into_iter()
+            .find(|w| w.has_css_class("floating-action-pill"))
+            .expect("pill must exist");
+        assert!(!pill.is_visible());
+
+        let bar = named_widget(&items.root, "delete-preview-bar");
+        let icon_box = named_widget(&bar, "delete-preview-icon");
+        let confirm = named_widget(&bar, "delete-preview-confirm")
+            .downcast::<gtk::Button>()
+            .unwrap();
+        let detail = named_widget(&bar, "delete-preview-detail")
+            .downcast::<gtk::Label>()
+            .unwrap();
+        assert!(detail.wraps());
+        assert_eq!(detail.ellipsize(), gtk::pango::EllipsizeMode::None);
+        assert!(
+            named_widget(&icon_box, "delete-preview-icon-items").is_visible()
+        );
+        assert!(
+            !named_widget(&icon_box, "delete-preview-icon-tags").is_visible()
+        );
+        assert!(
+            !named_widget(&icon_box, "delete-preview-icon-types").is_visible()
+        );
+        assert!(!confirm.is_sensitive());
+
+        for cb in trash_checkbox_widgets(&grid_widget) {
+            assert!(cb.is_visible());
+            assert!(!cb.has_css_class("trash-checkbox-checked"));
+            let overlay = cb
+                .parent()
+                .and_downcast::<gtk::Overlay>()
+                .expect("overlay parent");
+            let card = overlay.child().expect("item card child");
+            let cb_rect = cb.compute_bounds(&overlay).expect("cb bounds");
+            let card_rect = card.compute_bounds(&overlay).expect("card bounds");
+            let cx = cb_rect.x() + cb_rect.width() / 2.0;
+            let cy = cb_rect.y() + cb_rect.height() / 2.0;
+            assert!(
+                (cx - card_rect.x()).abs() <= 1.5,
+                "checkbox center x={cx} vs card left={}",
+                card_rect.x()
+            );
+            assert!(
+                (cy - card_rect.y()).abs() <= 1.5,
+                "checkbox center y={cy} vs card top={}",
+                card_rect.y()
+            );
+        }
+
+        // Select first item -> only first checkbox is checked.
+        items.toggle_selected(0);
+        items.show(false, true, &[], None, None);
+        pump(Duration::from_millis(20));
+        let checked_grid: Vec<bool> = trash_checkbox_widgets(&grid_widget)
+            .into_iter()
+            .map(|cb| cb.has_css_class("trash-checkbox-checked"))
+            .collect();
+        assert_eq!(checked_grid, vec![true, false]);
+
+        // Switch to list view -> checkbox sits at start of row before icon.
+        items.show(true, true, &[], None, None);
+        pump(Duration::from_millis(30));
+        let col_widget = named_widget(&items.root, "items-column-view");
+        let list_cbs = trash_checkbox_widgets(&col_widget);
+        assert_eq!(list_cbs.len(), 2);
+        for cb in &list_cbs {
+            assert!(cb.is_visible());
+            assert_eq!(cb.valign(), gtk::Align::Center);
+            let row = cb.parent().expect("checkbox must have row parent");
+            assert_eq!(row.first_child().as_ref(), Some(cb));
+            let next_is_img =
+                cb.next_sibling().is_some_and(|w| w.is::<gtk::Image>());
+            assert!(next_is_img);
+        }
+        let checked_list: Vec<bool> = list_cbs
+            .into_iter()
+            .map(|cb| cb.has_css_class("trash-checkbox-checked"))
+            .collect();
+        assert_eq!(checked_list, vec![true, false]);
+
+        // Tag & Type preview icons and select_all.
+        items.select_all();
+        items.show_delete_preview(Some((
+            DeleteBannerIcon::Tags,
+            "選択した 2 件のアイテムから demo:tag を除去",
+            "対象アイテム: 2 件 / 定義削除: 1 件\
+             （demo:tag タグは完全に消去されます）",
+            true,
+        )));
+        items.show(false, true, &[], None, None);
+        pump(Duration::from_millis(20));
+        assert!(
+            named_widget(&icon_box, "delete-preview-icon-tags").is_visible()
+        );
+        assert!(
+            !named_widget(&icon_box, "delete-preview-icon-items").is_visible()
+        );
+        assert!(confirm.is_sensitive());
+        assert!(trash_checkbox_widgets(&grid_widget)
+            .into_iter()
+            .all(|cb| cb.has_css_class("trash-checkbox-checked")));
+
+        items.show_delete_preview(Some((
+            DeleteBannerIcon::Types,
+            "選択した 2 件のアイテムから demo: を除去",
+            "対象アイテム: 2 件 / タグ定義: 1 件 / Type 定義: 1 件\
+             （demo: Type は完全に消去されます）",
+            true,
+        )));
+        assert!(
+            named_widget(&icon_box, "delete-preview-icon-types").is_visible()
+        );
+        assert!(
+            !named_widget(&icon_box, "delete-preview-icon-tags").is_visible()
+        );
+
+        // Partial untag keeps definition; full delete removes definition.
+        let tag = parse_tag("demo:keep").unwrap();
+        let kind = TagType::from("demo");
+        assert!(ctx.db.create_type(&kind).unwrap());
+        assert!(ctx.db.create_tag(&tag).unwrap());
+        let q_two = format!(
+            "item_id:{} | item_id:{}",
+            two[0].id.as_i64(),
+            two[1].id.as_i64(),
+        );
+        ctx.db
+            .edit(
+                &q_two,
+                Some("demo:keep"),
+                ttfm::edit::QueryType::Tag,
+                &mut Yes,
+            )
+            .unwrap();
+        let untagged = ctx
+            .db
+            .untag_items_tags(&[two[0].id], &[tag.clone()])
+            .unwrap();
+        assert_eq!(untagged, 1);
+        assert_eq!(ctx.db.items("demo:keep").unwrap().len(), 1);
+        assert!(ctx.db.find_tag_item(&tag).is_some());
+
+        let del = ctx.db.delete_library_tags(&[tag.clone()]).unwrap();
+        assert_eq!(del.untagged_items, 1);
+        assert_eq!(del.deleted_defs, 1);
+        assert!(ctx.db.find_tag_item(&tag).is_none());
     }
 
     #[test]
@@ -8422,7 +8696,7 @@ mod stage_stack_and_tag_selection {
         assert_eq!(clear_idx, func_idx + 1);
         assert_eq!(func_btn.label().as_deref(), Some("id"));
 
-        assert_eq!(mode_btn.label().as_deref(), Some("🡔"));
+        assert_replace_mode_icon(&mode_btn);
         assert!(!mode_btn.has_css_class("click-mode-or"));
         assert!(!mode_btn.has_css_class("click-mode-and"));
         assert!(!clear_btn.is_sensitive());
@@ -8438,7 +8712,7 @@ mod stage_stack_and_tag_selection {
         assert!(mode_btn.has_css_class("click-mode-and"));
 
         mode_btn.emit_clicked();
-        assert_eq!(mode_btn.label().as_deref(), Some("🡔"));
+        assert_replace_mode_icon(&mode_btn);
         assert!(!mode_btn.has_css_class("click-mode-or"));
         assert!(!mode_btn.has_css_class("click-mode-and"));
 
@@ -8451,7 +8725,7 @@ mod stage_stack_and_tag_selection {
         assert!(mode_btn.has_css_class("click-mode-and"));
 
         side.set_modifier_keys_for_test(false, false);
-        assert_eq!(mode_btn.label().as_deref(), Some("🡔"));
+        assert_replace_mode_icon(&mode_btn);
 
         side.sync_query_chips(&analyze_query_chips("status:todo"));
         assert!(clear_btn.is_sensitive());
@@ -8503,7 +8777,7 @@ mod stage_stack_and_tag_selection {
         assert!(side.has_tag_selection());
         side.set_focused(false);
         assert!(!side.has_tag_selection());
-        assert_eq!(mode_btn.label().as_deref(), Some("🡔"));
+        assert_replace_mode_icon(&mode_btn);
     }
 
     #[test]
@@ -8574,10 +8848,10 @@ mod stage_stack_and_tag_selection {
         assert!(!chip_c.has_css_class("tag-chip-selected"));
         assert!(chip_a.has_css_class("tag-chip-query-and"));
 
-        // Mode 🡔 replaces, mode & appends &.
+        // Mode replace replaces, mode & appends &.
         mode_btn.emit_clicked();
         mode_btn.emit_clicked();
-        assert_eq!(mode_btn.label().as_deref(), Some("🡔"));
+        assert_replace_mode_icon(&mode_btn);
         drain(&seen);
         side.simulate_tag_click_mods(&tag_d, ClickMods::default());
         let msgs = drain(&seen);
@@ -8605,7 +8879,7 @@ mod stage_stack_and_tag_selection {
 
         // Shift+click range selection in normal and focus modes.
         mode_btn.emit_clicked();
-        assert_eq!(mode_btn.label().as_deref(), Some("🡔"));
+        assert_replace_mode_icon(&mode_btn);
         side.sync_query_chips(&analyze_query_chips(STAR_QUERY));
         let ordered = side.visible_tag_order_for_test();
         assert!(ordered.len() >= 3);
@@ -9410,6 +9684,7 @@ mod click_mode_and_func_integration {
     use ttfm::TagType;
 
     use crate::app::Msg;
+    use crate::assert_replace_mode_icon;
     use crate::model::db::Db;
     use crate::model::query::{
         analyze_query_chips, apply_func_to_block, blocks, join_diff, join_nest,
@@ -9544,7 +9819,7 @@ mod click_mode_and_func_integration {
             let mode_btn = named(&side.inspector, "side-click-mode")
                 .downcast::<gtk::Button>()
                 .unwrap();
-            assert_eq!(mode_btn.label().as_deref(), Some("🡔"));
+            assert_replace_mode_icon(&mode_btn);
 
             let tag = parse_tag("status:todo").unwrap();
             side.simulate_tag_click_mods(
@@ -9630,7 +9905,7 @@ mod click_mode_and_func_integration {
             assert!(type_toggle.is_active());
 
             mode_btn.emit_clicked();
-            assert_eq!(mode_btn.label().as_deref(), Some("🡔"));
+            assert_replace_mode_icon(&mode_btn);
             assert_eq!(side.tab(), SideTab::Tags);
 
             mode_btn.emit_clicked();
@@ -9638,7 +9913,7 @@ mod click_mode_and_func_integration {
             assert_eq!(side.tab(), SideTab::Types);
             type_toggle.set_active(false);
             assert_eq!(side.tab(), SideTab::Tags);
-            assert_eq!(mode_btn.label().as_deref(), Some("🡔"));
+            assert_replace_mode_icon(&mode_btn);
 
             // Id -> n (count) -> sum (auto Types) -> avg -> ... -> Id (restores)
             func_btn.emit_clicked();
@@ -9810,7 +10085,7 @@ mod click_mode_and_func_integration {
 
             // And mode click deselect (And role and sole Or role)
             side.show_tags_tab();
-            assert_eq!(mode_btn.label().as_deref(), Some("🡔"));
+            assert_replace_mode_icon(&mode_btn);
             mode_btn.emit_clicked(); // Replace -> And
             assert_eq!(mode_btn.label().as_deref(), Some("&"));
             side.sync_query_chips(&analyze_query_chips(
@@ -9980,14 +10255,14 @@ mod click_mode_and_func_integration {
                 "project:"
             );
 
-            // Replace mode (🡔) still deselects highlighted & chips (func & id)
+            // Replace mode still deselects highlighted & chips (func & id)
             side.apply_finder_filter("");
             side.show_tags_tab();
             side.show_inspector(0, Vec::new(), 1);
             let mode_btn = named(&side.inspector, "side-click-mode")
                 .downcast::<gtk::Button>()
                 .unwrap();
-            assert_eq!(mode_btn.label().as_deref(), Some("🡔"));
+            assert_replace_mode_icon(&mode_btn);
             let holiday = parse_tag("album:holiday").unwrap();
             let and_func_q = "project:selector & count(album:holiday)";
             side.sync_query_chips(&analyze_query_chips(and_func_q));
@@ -10081,11 +10356,14 @@ mod click_mode_and_func_integration {
             assert!(panel.is_open());
 
             let mut buttons = Vec::new();
+            let mut widget_buttons = Vec::new();
             let mut pstack = vec![overlay.clone().upcast::<gtk::Widget>()];
             while let Some(w) = pstack.pop() {
                 if let Ok(btn) = w.clone().downcast::<gtk::Button>() {
                     if let Some(lbl) = btn.label() {
-                        buttons.push((lbl.to_string(), btn));
+                        buttons.push((lbl.to_string(), btn.clone()));
+                    } else {
+                        widget_buttons.push(btn);
                     }
                 }
                 let mut child = w.first_child();
@@ -10098,8 +10376,6 @@ mod click_mode_and_func_integration {
                 "n (count)",
                 "Σ (sum)",
                 "μ (avg)",
-                "⤒ (max)",
-                "⤓ (min)",
                 "q (Eval)",
                 "() (括弧)",
                 "✖ 削除",
@@ -10108,6 +10384,25 @@ mod click_mode_and_func_integration {
                     buttons.iter().any(|(l, _)| l == expected),
                     "missing {expected} in {buttons:?}"
                 );
+            }
+            for (icon_name, rotated, text) in [
+                ("func-max-icon", true, "(max)"),
+                ("func-min-icon", false, "(min)"),
+            ] {
+                let found = widget_buttons.iter().any(|b| {
+                    let parts = crate::widget_descendants(b.upcast_ref());
+                    let has_icon = parts.iter().any(|w| {
+                        w.is::<gtk::Image>()
+                            && w.widget_name() == icon_name
+                            && w.has_css_class("icon-rotate-max") == rotated
+                    });
+                    let has_lbl = parts.iter().any(|w| {
+                        w.downcast_ref::<gtk::Label>()
+                            .is_some_and(|l| l.label() == text)
+                    });
+                    has_icon && has_lbl
+                });
+                assert!(found, "missing {icon_name} {text}");
             }
             let sum_btn = buttons
                 .iter()

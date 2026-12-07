@@ -1,6 +1,6 @@
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
-use std::rc::Rc;
+use std::collections::{BTreeMap, HashSet};
+use std::rc::{Rc, Weak};
 
 use relm4::gtk;
 use relm4::gtk::gdk;
@@ -34,6 +34,9 @@ use crate::model::tags::{
 use crate::model::ui_prefs::{focus_preview_enabled_in, focus_preview_mode_in};
 
 const HANDLE: &str = "item-drag-handle";
+const SHIFT_CURSOR_SIZE: i32 = 32;
+const SHIFT_CURSOR_HOTSPOT_X: i32 = 2;
+const SHIFT_CURSOR_HOTSPOT_Y: i32 = 12;
 const COLUMNS: [(&str, &str, i32, fn(&Item) -> String); 4] = [
     ("name", "名前", -1, display_name),
     ("size", "サイズ", 90, size_text),
@@ -75,6 +78,35 @@ fn wire_tag_chip(
     tag_menu(chip, ctx, tag.clone(), origin, false);
 }
 
+fn make_trash_checkbox(
+    visible: bool,
+    checked: bool,
+    valign: gtk::Align,
+    can_target: bool,
+) -> gtk::Box {
+    let cb = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    cb.set_widget_name("trash-checkbox");
+    cb.add_css_class("trash-checkbox");
+    cb.set_size_request(20, 20);
+    cb.set_can_target(can_target);
+    cb.set_halign(gtk::Align::Start);
+    cb.set_valign(valign);
+    cb.set_hexpand(false);
+    cb.set_vexpand(false);
+    cb.set_visible(visible);
+    set_class(&cb, "trash-checkbox-checked", checked);
+
+    let mark = gtk::Image::from_icon_name("object-select-symbolic");
+    mark.set_pixel_size(14);
+    mark.add_css_class("trash-checkbox-mark");
+    mark.set_halign(gtk::Align::Center);
+    mark.set_valign(gtk::Align::Center);
+    mark.set_hexpand(true);
+    mark.set_vexpand(true);
+    cb.append(&mark);
+    cb
+}
+
 fn fill_card(ctx: &Ctx, card: &gtk::Box, item: &Item) {
     let icon = gtk::Image::from_icon_name(icon_name(item));
     icon.set_pixel_size(40);
@@ -110,7 +142,13 @@ fn fill_card(ctx: &Ctx, card: &gtk::Box, item: &Item) {
     }
 }
 
-fn fill_name(row: &gtk::Box, item: &Item) {
+fn fill_name(row: &gtk::Box, item: &Item, trash_mode: bool, checked: bool) {
+    row.append(&make_trash_checkbox(
+        trash_mode,
+        checked,
+        gtk::Align::Center,
+        false,
+    ));
     row.append(&gtk::Image::from_icon_name(icon_name(item)));
     row.append(&gtk::Label::new(Some(&display_name(item))));
 }
@@ -119,9 +157,19 @@ struct Shared {
     ctx: Ctx,
     store: gio::ListStore,
     selection: gtk::MultiSelection,
+    trash_mode: Cell<bool>,
+    rubberband_base: RefCell<Option<gtk::Bitset>>,
+    rubberband_gen: Cell<u64>,
+    merging_selection: Cell<bool>,
 }
 
 impl Shared {
+    fn clear_rubberband_base(&self) {
+        self.rubberband_gen
+            .set(self.rubberband_gen.get().wrapping_add(1));
+        *self.rubberband_base.borrow_mut() = None;
+    }
+
     fn item_at(&self, position: u32) -> Option<glib::BoxedAnyObject> {
         self.store
             .item(position)
@@ -183,10 +231,19 @@ fn setup_cell(
 ) {
     list_item.set_selectable(false);
     list_item.set_activatable(false);
-    let cell = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     let content = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     content.add_css_class(class);
-    cell.append(&content);
+    let cell: gtk::Widget = if class == "item-card" {
+        let overlay = gtk::Overlay::new();
+        overlay.set_child(Some(&content));
+        let cb = make_trash_checkbox(false, false, gtk::Align::Start, true);
+        overlay.add_overlay(&cb);
+        overlay.upcast()
+    } else {
+        let box_ = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        box_.append(&content);
+        box_.upcast()
+    };
     list_item.set_child(Some(&cell));
     let (of, tx) = (list_item.clone(), &shared.ctx.tx);
     dnd::drop_target(&cell, tx, move || match current(&of) {
@@ -224,22 +281,41 @@ fn setup_cell(
         return;
     }
     content.add_css_class(HANDLE);
-    content.set_cursor_from_name(Some("grab"));
     let (of, source) = (list_item.clone(), shared.clone());
     dnd::drag_source(&content, move |drag| {
         let ctrl = gdk::ModifierType::CONTROL_MASK;
-        if drag.current_event_state().contains(ctrl) {
+        if drag.current_event_state().contains(ctrl) || source.trash_mode.get()
+        {
             return None;
         }
         Some(source.drag(&current(&of)?))
     });
 }
 
+fn sync_overlay_checkbox(
+    cell: Option<&gtk::Widget>,
+    trash_mode: bool,
+    checked: bool,
+) {
+    let Some(overlay) = cell.and_then(|c| c.downcast_ref::<gtk::Overlay>())
+    else {
+        return;
+    };
+    let mut child = overlay.first_child();
+    while let Some(w) = child {
+        if w.widget_name() == "trash-checkbox" {
+            w.set_visible(trash_mode);
+            set_class(&w, "trash-checkbox-checked", checked);
+        }
+        child = w.next_sibling();
+    }
+}
+
 fn factory(
     shared: &Rc<Shared>,
     class: &'static str,
     handle: bool,
-    fill: impl Fn(&gtk::Box, &Item) + 'static,
+    fill: impl Fn(&gtk::Box, &Item, bool, bool) + 'static,
 ) -> gtk::SignalListItemFactory {
     let factory = gtk::SignalListItemFactory::new();
     let setup_shared = shared.clone();
@@ -248,16 +324,20 @@ fn factory(
             setup_cell(list_item, &setup_shared, class, handle);
         }
     });
+    let bind_shared = shared.clone();
     factory.connect_bind(move |_, object| {
         let list_item = object.downcast_ref::<gtk::ListItem>();
         let cell = list_item.and_then(|l| l.child());
-        let content = cell.and_then(|c| c.first_child());
+        let content = cell.as_ref().and_then(|c| c.first_child());
         let content = content.and_downcast::<gtk::Box>();
         let item = list_item.and_then(current);
+        let trash = bind_shared.trash_mode.get();
+        let checked = list_item.is_some_and(|l| l.is_selected());
+        sync_overlay_checkbox(cell.as_ref(), trash, checked);
         if let (Some(content), Some(item)) = (content, item) {
             content.set_widget_name(&item.id.to_string());
             clear(&content);
-            fill(&content, &item);
+            fill(&content, &item, trash, checked);
         }
     });
     factory
@@ -266,14 +346,19 @@ fn factory(
 fn add_columns(column: &gtk::ColumnView, shared: &Rc<Shared>, tx: &super::Tx) {
     for (id, title, width, text_of) in COLUMNS {
         let is_name = id == "name";
-        let cells = factory(shared, "item-row", is_name, move |cell, item| {
-            if is_name {
-                return fill_name(cell, item);
-            }
-            let label = gtk::Label::new(Some(&text_of(item)));
-            label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            cell.append(&label);
-        });
+        let cells = factory(
+            shared,
+            "item-row",
+            is_name,
+            move |cell, item, trash, sel| {
+                if is_name {
+                    return fill_name(cell, item, trash, sel);
+                }
+                let label = gtk::Label::new(Some(&text_of(item)));
+                label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                cell.append(&label);
+            },
+        );
         let view = gtk::ColumnViewColumn::new(Some(title), Some(cells));
         view.set_id(Some(id));
         view.set_resizable(true);
@@ -361,16 +446,268 @@ enum CardLayout {
     Viewer,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeleteBannerIcon {
+    Items,
+    Tags,
+    Types,
+}
+
+impl DeleteBannerIcon {
+    fn widget_name(self) -> &'static str {
+        match self {
+            Self::Items => "delete-preview-icon-items",
+            Self::Tags => "delete-preview-icon-tags",
+            Self::Types => "delete-preview-icon-types",
+        }
+    }
+}
+
+fn build_preview_target_icon() -> gtk::Box {
+    let container = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    container.set_widget_name("delete-preview-icon");
+    container.add_css_class("delete-preview-icon");
+
+    let items_icon = gtk::Image::from_icon_name("folder-documents-symbolic");
+    items_icon.set_widget_name("delete-preview-icon-items");
+    items_icon.set_pixel_size(20);
+    container.append(&items_icon);
+
+    let tags_icon = super::resource_icon_image(
+        "typedtag-symbolic.svg",
+        "delete-preview-icon-tags",
+        24,
+    );
+    tags_icon.set_visible(false);
+    container.append(&tags_icon);
+
+    let types_icon = super::resource_icon_image(
+        "typedtag-type-symbolic.svg",
+        "delete-preview-icon-types",
+        24,
+    );
+    types_icon.set_visible(false);
+    container.append(&types_icon);
+    container
+}
+
+fn push_children(stack: &mut Vec<gtk::Widget>, parent: &gtk::Widget) {
+    let mut child = parent.first_child();
+    while let Some(c) = child {
+        child = c.next_sibling();
+        stack.push(c);
+    }
+}
+
+fn handle_for_widget(widget: &gtk::Widget) -> Option<gtk::Widget> {
+    if let Some(handle) = ancestor(widget, |w| w.has_css_class(HANDLE)) {
+        return Some(handle);
+    }
+    let cb = ancestor(widget, |w| w.widget_name() == "trash-checkbox")?;
+    let overlay = cb.parent().and_downcast::<gtk::Overlay>()?;
+    overlay.child().filter(|w| w.has_css_class(HANDLE))
+}
+
+fn sync_checkbox_subtree(
+    root: &gtk::Widget,
+    trash_mode: bool,
+    selected: &HashSet<String>,
+) {
+    let mut stack = vec![root.clone()];
+    while let Some(widget) = stack.pop() {
+        push_children(&mut stack, &widget);
+        if widget.widget_name() != "trash-checkbox" {
+            continue;
+        }
+        widget.set_visible(trash_mode);
+        let handle = handle_for_widget(&widget);
+        let checked =
+            handle.is_some_and(|w| selected.contains(w.widget_name().as_str()));
+        set_class(&widget, "trash-checkbox-checked", checked);
+    }
+}
+
+#[derive(Clone)]
+struct TrashShiftCursor {
+    stack: glib::WeakRef<gtk::Stack>,
+    grid: glib::WeakRef<gtk::GridView>,
+    column: glib::WeakRef<gtk::ColumnView>,
+    shared: Weak<Shared>,
+    cursor: gdk::Cursor,
+    shift_held: Rc<Cell<bool>>,
+}
+
+fn column_listview(column: &gtk::ColumnView) -> Option<gtk::Widget> {
+    let mut child = column.first_child();
+    while let Some(w) = child {
+        if w.css_name() == "listview" {
+            return Some(w);
+        }
+        child = w.next_sibling();
+    }
+    None
+}
+
+fn trace_pointer_arrow(cr: &gtk::cairo::Context) {
+    cr.move_to(2.0, 12.0);
+    cr.line_to(2.0, 26.0);
+    cr.line_to(5.5, 22.8);
+    cr.line_to(8.2, 28.0);
+    cr.line_to(10.3, 26.9);
+    cr.line_to(7.6, 21.7);
+    cr.line_to(12.2, 21.7);
+    cr.close_path();
+}
+
+fn paint_shift_deselect_cursor(
+    cr: &gtk::cairo::Context,
+    size: i32,
+) -> Result<(), gtk::cairo::Error> {
+    let scale = f64::from(size) / 32.0;
+    cr.save()?;
+    cr.scale(scale, scale);
+    cr.set_line_join(gtk::cairo::LineJoin::Round);
+    cr.set_line_cap(gtk::cairo::LineCap::Round);
+
+    trace_pointer_arrow(cr);
+    cr.set_source_rgba(1.0, 1.0, 1.0, 1.0);
+    cr.set_line_width(2.2);
+    cr.stroke_preserve()?;
+    cr.set_source_rgba(0.07, 0.07, 0.07, 1.0);
+    cr.fill()?;
+
+    // Small dashed square (□) upper-right of the pointer arrow.
+    cr.set_line_cap(gtk::cairo::LineCap::Butt);
+    cr.set_line_join(gtk::cairo::LineJoin::Miter);
+    cr.rectangle(12.5, 7.5, 10.0, 10.0);
+    cr.set_dash(&[3.0, 2.0], 1.5);
+    cr.set_source_rgba(1.0, 1.0, 1.0, 1.0);
+    cr.set_line_width(2.6);
+    cr.stroke_preserve()?;
+    cr.set_dash(&[2.4, 2.6], 1.2);
+    cr.set_source_rgba(0.07, 0.07, 0.07, 1.0);
+    cr.set_line_width(1.3);
+    cr.stroke()?;
+    cr.set_dash(&[], 0.0);
+
+    // Small minus (-) upper-right of the dashed square.
+    cr.set_line_cap(gtk::cairo::LineCap::Round);
+    cr.move_to(24.0, 4.0);
+    cr.line_to(30.0, 4.0);
+    cr.set_source_rgba(1.0, 1.0, 1.0, 1.0);
+    cr.set_line_width(3.2);
+    cr.stroke_preserve()?;
+    cr.set_source_rgba(0.07, 0.07, 0.07, 1.0);
+    cr.set_line_width(1.8);
+    cr.stroke()?;
+    cr.restore()
+}
+
+fn build_shift_deselect_texture() -> Option<gdk::MemoryTexture> {
+    let size = SHIFT_CURSOR_SIZE;
+    // Cursor construction in widget init cannot propagate errors; on
+    // offscreen surface failure we fall back to a named system cursor.
+    let mut surface = gtk::cairo::ImageSurface::create(
+        gtk::cairo::Format::ARgb32,
+        size,
+        size,
+    )
+    .ok()?;
+    let cr = gtk::cairo::Context::new(&surface).ok()?;
+    paint_shift_deselect_cursor(&cr, size).ok()?;
+    drop(cr);
+    let stride = surface.stride() as usize;
+    let data = surface.data().ok()?;
+    let bytes = glib::Bytes::from(&*data);
+    #[cfg(target_endian = "little")]
+    let fmt = gdk::MemoryFormat::B8g8r8a8Premultiplied;
+    #[cfg(target_endian = "big")]
+    let fmt = gdk::MemoryFormat::A8r8g8b8Premultiplied;
+    Some(gdk::MemoryTexture::new(size, size, fmt, &bytes, stride))
+}
+
+fn build_shift_deselect_cursor() -> gdk::Cursor {
+    if let Some(texture) = build_shift_deselect_texture() {
+        return gdk::Cursor::from_texture(
+            &texture,
+            SHIFT_CURSOR_HOTSPOT_X,
+            SHIFT_CURSOR_HOTSPOT_Y,
+            None,
+        );
+    }
+    // Fallback when offscreen cursor texture creation fails.
+    gdk::Cursor::from_name("crosshair", None)
+        .unwrap_or_else(|| gdk::Cursor::from_name("default", None).unwrap())
+}
+
+fn shift_after_key(
+    key: gdk::Key,
+    mods: gdk::ModifierType,
+    pressed: bool,
+) -> bool {
+    if matches!(key, gdk::Key::Shift_L | gdk::Key::Shift_R) {
+        return pressed;
+    }
+    mods.contains(gdk::ModifierType::SHIFT_MASK)
+}
+
+impl TrashShiftCursor {
+    fn new(
+        stack: &gtk::Stack,
+        grid: &gtk::GridView,
+        column: &gtk::ColumnView,
+        shared: &Rc<Shared>,
+    ) -> Self {
+        Self {
+            stack: stack.downgrade(),
+            grid: grid.downgrade(),
+            column: column.downgrade(),
+            shared: Rc::downgrade(shared),
+            cursor: build_shift_deselect_cursor(),
+            shift_held: Rc::new(Cell::new(false)),
+        }
+    }
+
+    fn set_shift(&self, shift: bool) {
+        if self.shift_held.replace(shift) != shift {
+            self.sync();
+        }
+    }
+
+    fn sync(&self) {
+        let Some(shared) = self.shared.upgrade() else {
+            return;
+        };
+        let active = shared.trash_mode.get() && self.shift_held.get();
+        let cur = active.then_some(&self.cursor);
+        if let Some(stack) = self.stack.upgrade() {
+            stack.set_cursor(cur);
+        }
+        if let Some(grid) = self.grid.upgrade() {
+            grid.set_cursor(cur);
+        }
+        if let Some(column) = self.column.upgrade() {
+            column.set_cursor(cur);
+            if let Some(listview) = column_listview(&column) {
+                listview.set_cursor(cur);
+            }
+        }
+    }
+}
+
 pub struct Items {
     pub root: gtk::Box,
     shared: Rc<Shared>,
     grid: gtk::GridView,
     column: gtk::ColumnView,
     stack: gtk::Stack,
+    shift_cursor: TrashShiftCursor,
     preview_bar: gtk::Box,
+    preview_icon: gtk::Box,
     preview_confirm: gtk::Button,
     preview_detail: gtk::Label,
     preview_active: Cell<bool>,
+    selection_count_override: Cell<Option<usize>>,
     create: gtk::Button,
     missing: Rc<RefCell<Option<TypedTag>>>,
     pill: gtk::Box,
@@ -394,6 +731,17 @@ fn item_at_handle(
     shared.items().find(|item| item.id.to_string() == *name)
 }
 
+fn should_merge_trash_rubberband(
+    trash: bool,
+    drags: bool,
+    mods: gdk::ModifierType,
+) -> bool {
+    let has_mod = mods.intersects(
+        gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK,
+    );
+    trash && !drags && !has_mod
+}
+
 // A press decides between dragging and rubberband selection by its position:
 // on a drag handle without Ctrl the item is dragged, anywhere else the
 // rubberband runs. GTK would otherwise start both from the same press.
@@ -415,7 +763,7 @@ fn route_presses(stack: &gtk::Stack, items: &Items) {
         {
             return None;
         }
-        Some(ancestor(&picked, |widget| widget.has_css_class(HANDLE)))
+        Some(handle_for_widget(&picked))
     };
     let (grid, column) = (items.grid.clone(), items.column.clone());
     let pressed_at = Rc::new(Cell::new((0, 0)));
@@ -425,18 +773,34 @@ fn route_presses(stack: &gtk::Stack, items: &Items) {
         let ctrl = gdk::ModifierType::CONTROL_MASK;
         let handle = handle_at(gesture, x, y);
         let on_handle = matches!(handle, Some(Some(_)));
-        let drags = on_handle && !gesture.current_event_state().contains(ctrl);
+        let trash = shared_press.trash_mode.get();
+        let drags = !trash
+            && on_handle
+            && !gesture.current_event_state().contains(ctrl);
         grid.set_enable_rubberband(!drags);
         column.set_enable_rubberband(!drags);
-        if let Some(item) =
-            handle.and_then(|found| item_at_handle(&shared_press, found))
-        {
-            let ids = shared_press.drag_targets(item.id);
-            shared_press.ctx.tx.emit(Msg::StageTempItems(ids));
+        shared_press.clear_rubberband_base();
+        let merge = should_merge_trash_rubberband(
+            trash,
+            drags,
+            gesture.current_event_state(),
+        );
+        if merge {
+            let base = shared_press.selection.selection().copy();
+            *shared_press.rubberband_base.borrow_mut() = Some(base);
+        }
+        if !trash {
+            if let Some(item) =
+                handle.and_then(|found| item_at_handle(&shared_press, found))
+            {
+                let ids = shared_press.drag_targets(item.id);
+                shared_press.ctx.tx.emit(Msg::StageTempItems(ids));
+            }
         }
     });
     let shared = items.shared.clone();
     click.connect_released(move |gesture, _, x, y| {
+        shared.clear_rubberband_base();
         let (from_x, from_y) = pressed_at.get();
         let stack = gesture.widget();
         let moved = stack.is_some_and(|stack| {
@@ -453,6 +817,93 @@ fn route_presses(stack: &gtk::Stack, items: &Items) {
         });
     });
     stack.add_controller(click);
+    let legacy = gtk::EventControllerLegacy::new();
+    legacy.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let shared_end = items.shared.clone();
+    legacy.connect_event(move |_, event| {
+        let ended = matches!(
+            event.event_type(),
+            gdk::EventType::ButtonRelease | gdk::EventType::GrabBroken
+        );
+        if !ended || shared_end.rubberband_base.borrow().is_none() {
+            return glib::Propagation::Proceed;
+        }
+        let gen = shared_end.rubberband_gen.get();
+        let shared_idle = shared_end.clone();
+        glib::idle_add_local_once(move || {
+            if shared_idle.rubberband_gen.get() == gen {
+                shared_idle.clear_rubberband_base();
+            }
+        });
+        glib::Propagation::Proceed
+    });
+    stack.add_controller(legacy);
+}
+
+fn merge_rubberband_selection(sel: &gtk::MultiSelection, shared: &Shared) {
+    let Some(base) = shared.rubberband_base.borrow().clone() else {
+        return;
+    };
+    let current = sel.selection();
+    let missing = base.copy();
+    missing.subtract(&current);
+    if missing.is_empty() {
+        return;
+    }
+    let merged = current.copy();
+    merged.union(&base);
+    shared.merging_selection.set(true);
+    sel.set_selection(&merged, &missing);
+    shared.merging_selection.set(false);
+}
+
+fn configure_confirm_label(btn: &gtk::Button) {
+    if let Some(label) = btn.child().and_downcast::<gtk::Label>() {
+        label.set_wrap(true);
+        label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        label.set_xalign(0.0);
+    }
+}
+
+fn build_preview_bar(
+    tx: &super::Tx,
+) -> (gtk::Box, gtk::Box, gtk::Button, gtk::Label) {
+    let bar = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    bar.set_widget_name("delete-preview-bar");
+    bar.add_css_class("delete-preview-bar");
+    bar.set_margin_start(6);
+    bar.set_margin_end(8);
+    bar.set_visible(false);
+
+    let header = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    header.set_widget_name("delete-preview-header");
+    let icon = build_preview_target_icon();
+    icon.set_valign(gtk::Align::Center);
+    let confirm = button("", tx, Msg::ConfirmDeletePreview);
+    confirm.set_widget_name("delete-preview-confirm");
+    confirm.add_css_class("destructive-action");
+    confirm.set_hexpand(true);
+    confirm.set_halign(gtk::Align::Start);
+    configure_confirm_label(&confirm);
+    let cancel = button("キャンセル", tx, Msg::CancelDeletePreview);
+    cancel.set_widget_name("delete-preview-cancel");
+    cancel.set_valign(gtk::Align::Center);
+    header.append(&icon);
+    header.append(&confirm);
+    header.append(&cancel);
+
+    let detail = gtk::Label::new(None);
+    detail.set_widget_name("delete-preview-detail");
+    detail.set_hexpand(true);
+    detail.set_halign(gtk::Align::Fill);
+    detail.set_xalign(0.0);
+    detail.set_wrap(true);
+    detail.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    detail.set_ellipsize(gtk::pango::EllipsizeMode::None);
+
+    bar.append(&header);
+    bar.append(&detail);
+    (bar, icon, confirm, detail)
 }
 
 fn is_on_focus_backdrop(gesture: &gtk::GestureClick, x: f64, y: f64) -> bool {
@@ -584,28 +1035,41 @@ impl Items {
         let tx = &ctx.tx;
         let store = gio::ListStore::new::<glib::BoxedAnyObject>();
         let selection = gtk::MultiSelection::new(Some(store.clone()));
-        let changed = tx.clone();
-        selection.connect_selection_changed(move |_, _, _| {
-            changed.emit(Msg::SelectionChanged);
-        });
         let shared = Rc::new(Shared {
             ctx: ctx.clone(),
             store,
             selection: selection.clone(),
+            trash_mode: Cell::new(false),
+            rubberband_base: RefCell::new(None),
+            rubberband_gen: Cell::new(0),
+            merging_selection: Cell::new(false),
+        });
+        let changed = tx.clone();
+        let shared_sel = shared.clone();
+        selection.connect_selection_changed(move |sel, _, _| {
+            if shared_sel.merging_selection.get() {
+                return;
+            }
+            merge_rubberband_selection(sel, &shared_sel);
+            changed.emit(Msg::SelectionChanged);
         });
         let ctx_cards = ctx.clone();
-        let cards = factory(&shared, "item-card", true, move |card, item| {
-            card.set_orientation(gtk::Orientation::Vertical);
-            card.set_hexpand(true);
-            fill_card(&ctx_cards, card, item);
-        });
+        let cards =
+            factory(&shared, "item-card", true, move |card, item, _, _| {
+                card.set_orientation(gtk::Orientation::Vertical);
+                card.set_hexpand(true);
+                fill_card(&ctx_cards, card, item);
+            });
         let grid = gtk::GridView::new(Some(selection.clone()), Some(cards));
+        grid.set_widget_name("items-grid-view");
         grid.set_max_columns(12);
         let column = gtk::ColumnView::new(Some(selection));
+        column.set_widget_name("items-column-view");
         add_columns(&column, &shared, tx);
 
         let can_page = Rc::new(Cell::new(false));
         let stack = gtk::Stack::new();
+        stack.set_widget_name("items-view-stack");
         stack.add_child(&list_page(&grid, tx, &can_page));
         stack.add_child(&list_page(&column, tx, &can_page));
         dnd::drop_target(&stack, tx, || Zone::Center);
@@ -623,29 +1087,14 @@ impl Items {
         let focus_nav = Rc::new(Cell::default());
         let (dimmer, card, nav_prev, nav_next) =
             focus_layer(&overlay, tx, &focus_nav);
+        let shift_cursor =
+            TrashShiftCursor::new(&stack, &grid, &column, &shared);
 
         let root = gtk::Box::new(gtk::Orientation::Vertical, 6);
         root.set_hexpand(true);
         root.set_margin_top(6);
-        let preview_bar = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-        preview_bar.set_widget_name("delete-preview-bar");
-        preview_bar.add_css_class("delete-preview-bar");
-        preview_bar.set_margin_start(6);
-        preview_bar.set_margin_end(8);
-        preview_bar.set_visible(false);
-        let preview_confirm = button("", tx, Msg::ConfirmDeletePreview);
-        preview_confirm.set_widget_name("delete-preview-confirm");
-        preview_confirm.add_css_class("destructive-action");
-        let preview_detail = gtk::Label::new(None);
-        preview_detail.set_widget_name("delete-preview-detail");
-        preview_detail.set_hexpand(true);
-        preview_detail.set_halign(gtk::Align::Start);
-        preview_detail.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        let preview_cancel = button("キャンセル", tx, Msg::CancelDeletePreview);
-        preview_cancel.set_widget_name("delete-preview-cancel");
-        preview_bar.append(&preview_confirm);
-        preview_bar.append(&preview_detail);
-        preview_bar.append(&preview_cancel);
+        let (preview_bar, preview_icon, preview_confirm, preview_detail) =
+            build_preview_bar(tx);
         let create = gtk::Button::new();
         let missing = Rc::new(RefCell::new(None::<TypedTag>));
         let (creating, wanted) = (tx.clone(), missing.clone());
@@ -663,10 +1112,13 @@ impl Items {
             grid,
             column,
             stack,
+            shift_cursor,
             preview_bar,
+            preview_icon,
             preview_confirm,
             preview_detail,
             preview_active: Cell::new(false),
+            selection_count_override: Cell::new(None),
             create,
             missing,
             pill,
@@ -718,6 +1170,7 @@ impl Items {
     }
 
     pub fn toggle_selected(&self, position: u32) {
+        self.shared.clear_rubberband_base();
         let selection = &self.shared.selection;
         if selection.is_selected(position) {
             selection.unselect_item(position);
@@ -727,7 +1180,62 @@ impl Items {
     }
 
     pub fn clear_selection(&self) {
+        self.shared.clear_rubberband_base();
         self.shared.selection.unselect_all();
+    }
+
+    pub fn select_all(&self) {
+        self.shared.selection.select_all();
+    }
+
+    pub fn select_range(&self, start: u32, count: u32) {
+        if count > 0 {
+            self.shared.selection.select_range(start, count, false);
+        }
+    }
+
+    pub fn bind_modifier_keys(&self, window: &impl IsA<gtk::Widget>) {
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let c_mod = self.shift_cursor.clone();
+        keys.connect_modifiers(move |_, mods| {
+            c_mod.set_shift(mods.contains(gdk::ModifierType::SHIFT_MASK));
+            glib::Propagation::Proceed
+        });
+        let c_press = self.shift_cursor.clone();
+        keys.connect_key_pressed(move |_, key, _, mods| {
+            c_press.set_shift(shift_after_key(key, mods, true));
+            glib::Propagation::Proceed
+        });
+        let c_rel = self.shift_cursor.clone();
+        keys.connect_key_released(move |_, key, _, mods| {
+            c_rel.set_shift(shift_after_key(key, mods, false));
+        });
+        window.add_controller(keys);
+        if let Some(win) = window.dynamic_cast_ref::<gtk::Window>() {
+            let c_act = self.shift_cursor.clone();
+            win.connect_is_active_notify(move |w| {
+                if !w.is_active() {
+                    c_act.set_shift(false);
+                }
+            });
+        }
+    }
+
+    fn sync_trash_checkboxes(&self, trash_mode: bool) {
+        self.shared.trash_mode.set(trash_mode);
+        if !trash_mode {
+            self.shared.clear_rubberband_base();
+        }
+        self.shift_cursor.sync();
+        set_class(&self.stack, "trash-mode", trash_mode);
+        let selected: HashSet<String> = self
+            .selected()
+            .into_iter()
+            .map(|id| id.to_string())
+            .collect();
+        sync_checkbox_subtree(self.grid.upcast_ref(), trash_mode, &selected);
+        sync_checkbox_subtree(self.column.upcast_ref(), trash_mode, &selected);
     }
 
     pub fn order(&self) -> Vec<Order> {
@@ -748,40 +1256,51 @@ impl Items {
         }
     }
 
-    fn show_pill(&self, trash_mode: bool, focused: bool) {
+    pub fn set_selection_count_override(&self, count: Option<usize>) {
+        self.selection_count_override.set(count);
+    }
+
+    fn show_pill(&self, delete_mode: bool, focused: bool) {
         let tx = &self.shared.ctx.tx;
-        let count = self.selected().len();
-        let visible = !focused && (trash_mode || count > 0);
+        let count = self
+            .selection_count_override
+            .get()
+            .unwrap_or_else(|| self.selected().len());
+        let visible = !focused && !delete_mode && count > 0;
         clear(&self.pill);
         self.pill.set_visible(visible);
         if !visible {
             return;
         }
-        let prefix = if trash_mode {
-            "削除対象"
-        } else {
-            "選択中"
-        };
-        let label = gtk::Label::new(Some(&format!("{prefix}: {count} 件")));
+        let label = gtk::Label::new(Some(&format!("選択中: {count} 件")));
         self.pill.append(&label);
-        let act = if trash_mode {
-            let delete = button("削除", tx, Msg::DeleteSelected);
-            delete.add_css_class("destructive-action");
-            delete
-        } else {
-            button("フォーカス表示 (Enter)", tx, Msg::FocusSelection)
-        };
-        self.pill.append(&act);
+        self.pill.append(&button(
+            "フォーカス表示 (Enter)",
+            tx,
+            Msg::FocusSelection,
+        ));
         self.pill.append(&button("選択解除 (Esc)", tx, Msg::Escape));
     }
 
-    pub fn show_delete_preview(&self, banner: Option<(&str, &str)>) {
+    pub fn show_delete_preview(
+        &self,
+        banner: Option<(DeleteBannerIcon, &str, &str, bool)>,
+    ) {
         self.preview_active.set(banner.is_some());
         self.preview_bar.set_visible(banner.is_some());
-        if let Some((confirm_label, detail)) = banner {
-            self.preview_confirm.set_label(confirm_label);
-            self.preview_detail.set_text(detail);
+        let Some((icon, confirm_label, detail, can_confirm)) = banner else {
+            return;
+        };
+        let target = icon.widget_name();
+        let mut child = self.preview_icon.first_child();
+        while let Some(w) = child {
+            w.set_visible(w.widget_name() == target);
+            child = w.next_sibling();
         }
+        self.preview_confirm.set_label(confirm_label);
+        configure_confirm_label(&self.preview_confirm);
+        self.preview_confirm.set_sensitive(can_confirm);
+        self.preview_detail.set_text(detail);
     }
 
     pub fn set_focus_preview_modes(
@@ -1225,6 +1744,7 @@ impl Items {
         if let Some(page) = page {
             self.stack.set_visible_child(&page);
         }
+        self.sync_trash_checkboxes(trash_mode);
         self.show_pill(trash_mode, !focused.is_empty());
         self.show_focus(focused, stage_pin);
         self.create.set_visible(missing.is_some());
@@ -1406,7 +1926,7 @@ mod tests {
         use relm4::gtk;
         use relm4::gtk::prelude::*;
 
-        use super::Items;
+        use super::{DeleteBannerIcon, Items};
         use crate::app::Msg;
         use crate::model::db::Db;
         use crate::ui::overlay::Panel;
@@ -1438,35 +1958,68 @@ mod tests {
             assert!(bar.margin_end() >= 8);
 
             items.show_delete_preview(Some((
+                DeleteBannerIcon::Tags,
                 "以下のアイテムから work:a を取り除く",
                 "対象アイテム: 2 件 / 定義削除: 1 件",
+                true,
             )));
             items.show(false, false, &[sample_item(1)], Some(false), None);
             assert!(bar.is_visible());
 
-            let confirm = bar
+            let header = bar
                 .first_child()
+                .and_downcast::<gtk::Box>()
+                .expect("preview header row");
+            assert_eq!(header.widget_name(), "delete-preview-header");
+            let icon = header
+                .first_child()
+                .and_downcast::<gtk::Box>()
+                .expect("target icon box");
+            let confirm = icon
+                .next_sibling()
                 .and_downcast::<gtk::Button>()
                 .expect("confirm button");
-            let detail = confirm
-                .next_sibling()
-                .and_downcast::<gtk::Label>()
-                .expect("detail label");
-            let cancel = detail
+            let cancel = confirm
                 .next_sibling()
                 .and_downcast::<gtk::Button>()
                 .expect("cancel button");
+            let detail = header
+                .next_sibling()
+                .and_downcast::<gtk::Label>()
+                .expect("detail label");
+            assert!(detail.wraps());
+            assert_eq!(detail.ellipsize(), gtk::pango::EllipsizeMode::None);
+            let confirm_lbl = confirm
+                .child()
+                .and_downcast::<gtk::Label>()
+                .expect("confirm inner label");
+            assert!(confirm_lbl.wraps());
+            assert_eq!(
+                visible_preview_icon_name(&icon).as_deref(),
+                Some("delete-preview-icon-tags")
+            );
             assert!(confirm.has_css_class("destructive-action"));
+            assert!(confirm.is_sensitive());
             assert_eq!(detail.text(), "対象アイテム: 2 件 / 定義削除: 1 件");
 
-            items.show_delete_preview(Some(("更新後ラベル", "更新後詳細")));
+            items.show_delete_preview(Some((
+                DeleteBannerIcon::Items,
+                "更新後ラベル",
+                "更新後詳細",
+                false,
+            )));
+            assert_eq!(
+                visible_preview_icon_name(&icon).as_deref(),
+                Some("delete-preview-icon-items")
+            );
+            assert!(!confirm.is_sensitive());
             assert_eq!(
                 confirm.parent().as_ref(),
-                Some(bar.upcast_ref::<gtk::Widget>())
+                Some(header.upcast_ref::<gtk::Widget>())
             );
             assert_eq!(
                 cancel.parent().as_ref(),
-                Some(bar.upcast_ref::<gtk::Widget>())
+                Some(header.upcast_ref::<gtk::Widget>())
             );
             assert_eq!(confirm.label().as_deref(), Some("更新後ラベル"));
             assert_eq!(detail.text(), "更新後詳細");
@@ -1607,6 +2160,579 @@ mod tests {
             items.show(false, false, &[], None, None);
             assert!(!items.nav_prev.is_visible());
             assert!(!items.nav_next.is_visible());
+        });
+    }
+
+    fn visible_preview_icon_name(
+        container: &relm4::gtk::Box,
+    ) -> Option<String> {
+        use relm4::gtk::prelude::*;
+
+        let mut child = container.first_child();
+        while let Some(w) = child {
+            if w.is_visible() {
+                return Some(w.widget_name().to_string());
+            }
+            child = w.next_sibling();
+        }
+        None
+    }
+
+    fn collect_checkboxes(
+        root: &relm4::gtk::Widget,
+    ) -> Vec<relm4::gtk::Widget> {
+        use relm4::gtk::prelude::*;
+
+        let mut all = vec![root.clone()];
+        let mut idx = 0;
+        while idx < all.len() {
+            let mut child = all[idx].first_child();
+            while let Some(c) = child {
+                child = c.next_sibling();
+                all.push(c);
+            }
+            idx += 1;
+        }
+        all.into_iter()
+            .filter(|w| w.widget_name() == "trash-checkbox")
+            .collect()
+    }
+
+    fn pump_once() {
+        let main = glib::MainContext::default();
+        while main.iteration(false) {}
+    }
+
+    #[test]
+    fn trash_checkbox_visible_and_checked_sync_in_grid_and_list() {
+        crate::on_gtk_thread(|| {
+            use relm4::gtk;
+            use relm4::gtk::prelude::*;
+
+            use super::Items;
+            use crate::app::Msg;
+            use crate::model::db::Db;
+            use crate::ui::overlay::Panel;
+            use crate::ui::Ctx;
+
+            let db = Db::shared_samples();
+            let (tx, _rx) = relm4::channel::<Msg>();
+            let overlay = gtk::Overlay::new();
+            let ctx = Ctx {
+                tx,
+                db,
+                panel: Panel::new(&overlay),
+            };
+            let items = Items::new(&ctx);
+            overlay.set_child(Some(&items.root));
+            let _win = crate::test_window(640, 480, &overlay);
+
+            let list = [sample_item(1), sample_item(2)];
+            items.set_items(&list, false);
+            items.show(false, false, &[], None, None);
+            pump_once();
+
+            let grid_root: gtk::Widget = items.grid.clone().upcast();
+            let cbs = collect_checkboxes(&grid_root);
+            assert_eq!(cbs.len(), 2);
+            assert!(cbs.iter().all(|c| !c.is_visible()));
+
+            items.toggle_selected(0);
+            items.show(false, true, &[], None, None);
+            pump_once();
+            assert!(items.stack.has_css_class("trash-mode"));
+            assert!(!items.pill.is_visible());
+            let checked: Vec<bool> = collect_checkboxes(&grid_root)
+                .into_iter()
+                .map(|c| c.has_css_class("trash-checkbox-checked"))
+                .collect();
+            assert_eq!(checked, vec![true, false]);
+
+            items.select_all();
+            items.show(true, true, &[], None, None);
+            pump_once();
+            let col_root: gtk::Widget = items.column.clone().upcast();
+            let col_cbs = collect_checkboxes(&col_root);
+            assert_eq!(col_cbs.len(), 2);
+            assert!(col_cbs
+                .iter()
+                .all(|c| c.is_visible()
+                    && c.has_css_class("trash-checkbox-checked")));
+        });
+    }
+
+    #[test]
+    fn delete_preview_bar_switches_target_icon_and_confirm_sensitivity() {
+        crate::on_gtk_thread(|| {
+            use relm4::gtk;
+            use relm4::gtk::prelude::*;
+
+            use super::{DeleteBannerIcon, Items};
+            use crate::app::Msg;
+            use crate::model::db::Db;
+            use crate::ui::overlay::Panel;
+            use crate::ui::Ctx;
+
+            let db = Db::shared_samples();
+            let (tx, _rx) = relm4::channel::<Msg>();
+            let overlay = gtk::Overlay::new();
+            let ctx = Ctx {
+                tx,
+                db,
+                panel: Panel::new(&overlay),
+            };
+            let items = Items::new(&ctx);
+
+            items.show_delete_preview(Some((
+                DeleteBannerIcon::Items,
+                "削除",
+                "0 件",
+                false,
+            )));
+            assert_eq!(
+                visible_preview_icon_name(&items.preview_icon).as_deref(),
+                Some("delete-preview-icon-items")
+            );
+            assert!(!items.preview_confirm.is_sensitive());
+
+            items.show_delete_preview(Some((
+                DeleteBannerIcon::Tags,
+                "除去",
+                "1 件",
+                true,
+            )));
+            assert_eq!(
+                visible_preview_icon_name(&items.preview_icon).as_deref(),
+                Some("delete-preview-icon-tags")
+            );
+            assert!(items.preview_confirm.is_sensitive());
+
+            items.show_delete_preview(Some((
+                DeleteBannerIcon::Types,
+                "除去",
+                "1 件",
+                true,
+            )));
+            assert_eq!(
+                visible_preview_icon_name(&items.preview_icon).as_deref(),
+                Some("delete-preview-icon-types")
+            );
+            assert_eq!(
+                preview_icon_pixel_sizes(&items.preview_icon),
+                vec![
+                    ("delete-preview-icon-items".to_string(), 20),
+                    ("delete-preview-icon-tags".to_string(), 24),
+                    ("delete-preview-icon-types".to_string(), 24),
+                ]
+            );
+        });
+    }
+
+    fn preview_icon_pixel_sizes(
+        container: &relm4::gtk::Box,
+    ) -> Vec<(String, i32)> {
+        use relm4::gtk;
+        use relm4::gtk::prelude::*;
+
+        let mut out = Vec::new();
+        let mut child = container.first_child();
+        while let Some(w) = child {
+            if let Ok(img) = w.clone().downcast::<gtk::Image>() {
+                out.push((img.widget_name().to_string(), img.pixel_size()));
+            }
+            child = w.next_sibling();
+        }
+        out
+    }
+
+    #[test]
+    fn typedtag_symbolic_svg_has_baked_rotation() {
+        let svg_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("resource/icon/typedtag-symbolic.svg");
+        let svg = std::fs::read_to_string(&svg_path)
+            .expect("typedtag-symbolic.svg must exist");
+        assert!(!svg.contains("transform="), "{svg}");
+        assert!(svg.contains("<path"), "{svg}");
+    }
+
+    #[test]
+    fn trash_mode_rubberband_merges_prior_selection() {
+        crate::on_gtk_thread(|| {
+            use relm4::gtk;
+            use relm4::gtk::prelude::*;
+
+            use super::Items;
+            use crate::app::Msg;
+            use crate::model::db::Db;
+            use crate::ui::overlay::Panel;
+            use crate::ui::Ctx;
+
+            let db = Db::shared_samples();
+            let (tx, _rx) = relm4::channel::<Msg>();
+            let overlay = gtk::Overlay::new();
+            let ctx = Ctx {
+                tx,
+                db,
+                panel: Panel::new(&overlay),
+            };
+            let items = Items::new(&ctx);
+            items.set_items(&[sample_item(1), sample_item(2)], false);
+            items.toggle_selected(0);
+            items.show(false, true, &[], None, None);
+
+            *items.shared.rubberband_base.borrow_mut() =
+                Some(items.shared.selection.selection().copy());
+            items.shared.selection.select_item(1, true);
+            assert_eq!(
+                items.selected(),
+                vec![ItemId::Stored(1), ItemId::Stored(2)]
+            );
+
+            items.shared.rubberband_base.borrow_mut().take();
+            items.toggle_selected(0);
+            assert_eq!(items.selected(), vec![ItemId::Stored(2)]);
+        });
+    }
+
+    #[test]
+    fn trash_mode_rubberband_survives_gesture_click_stopped() {
+        crate::on_gtk_thread(|| {
+            use relm4::gtk;
+            use relm4::gtk::gdk;
+            use relm4::gtk::prelude::*;
+
+            use super::Items;
+            use crate::app::Msg;
+            use crate::model::db::Db;
+            use crate::ui::overlay::Panel;
+            use crate::ui::Ctx;
+
+            let db = Db::shared_samples();
+            let (tx, _rx) = relm4::channel::<Msg>();
+            let overlay = gtk::Overlay::new();
+            let ctx = Ctx {
+                tx,
+                db,
+                panel: Panel::new(&overlay),
+            };
+            let items = Items::new(&ctx);
+            items.set_items(&[sample_item(1), sample_item(2)], false);
+            items.toggle_selected(0);
+            items.show(false, true, &[], None, None);
+
+            let ctrls = items.stack.observe_controllers();
+            let click = (0..ctrls.n_items())
+                .filter_map(|i| ctrls.item(i))
+                .filter_map(|c| c.downcast::<gtk::GestureClick>().ok())
+                .find(|c| {
+                    c.button() == gdk::BUTTON_PRIMARY
+                        && c.propagation_phase()
+                            == gtk::PropagationPhase::Capture
+                })
+                .expect("stack must have primary capture GestureClick");
+            click.emit_by_name::<()>("pressed", &[&1i32, &0.0f64, &0.0f64]);
+            click.emit_by_name::<()>("stopped", &[]);
+
+            items.shared.selection.select_item(1, true);
+            assert_eq!(
+                items.selected(),
+                vec![ItemId::Stored(1), ItemId::Stored(2)]
+            );
+
+            items.toggle_selected(0);
+            assert!(items.shared.rubberband_base.borrow().is_none());
+            assert_eq!(items.selected(), vec![ItemId::Stored(2)]);
+
+            items.clear_selection();
+            assert!(items.selected().is_empty());
+        });
+    }
+
+    #[test]
+    fn pill_uses_selection_count_override_when_set() {
+        crate::on_gtk_thread(|| {
+            use relm4::gtk;
+            use relm4::gtk::prelude::*;
+
+            use super::Items;
+            use crate::app::Msg;
+            use crate::model::db::Db;
+            use crate::ui::overlay::Panel;
+            use crate::ui::Ctx;
+
+            let db = Db::shared_samples();
+            let (tx, _rx) = relm4::channel::<Msg>();
+            let overlay = gtk::Overlay::new();
+            let ctx = Ctx {
+                tx,
+                db,
+                panel: Panel::new(&overlay),
+            };
+            let items = Items::new(&ctx);
+            items.set_items(&[sample_item(1)], false);
+            items.toggle_selected(0);
+            items.set_selection_count_override(Some(120));
+            items.show(false, false, &[], None, None);
+
+            let lbl = items
+                .pill
+                .first_child()
+                .and_downcast::<gtk::Label>()
+                .expect("pill label");
+            assert_eq!(lbl.label(), "選択中: 120 件");
+
+            items.set_selection_count_override(None);
+            items.show(false, false, &[], None, None);
+            let lbl = items
+                .pill
+                .first_child()
+                .and_downcast::<gtk::Label>()
+                .expect("pill label");
+            assert_eq!(lbl.label(), "選択中: 1 件");
+        });
+    }
+
+    #[test]
+    fn trash_checkbox_does_not_expand_list_row_horizontally() {
+        crate::on_gtk_thread(|| {
+            use relm4::gtk;
+            use relm4::gtk::prelude::*;
+
+            use super::make_trash_checkbox;
+
+            let cb =
+                make_trash_checkbox(true, false, gtk::Align::Center, false);
+            assert!(!cb.compute_expand(gtk::Orientation::Horizontal));
+            assert!(!cb.compute_expand(gtk::Orientation::Vertical));
+        });
+    }
+
+    #[test]
+    fn should_merge_trash_rubberband_requires_trash_and_no_modifiers() {
+        use relm4::gtk::gdk::ModifierType;
+
+        use super::should_merge_trash_rubberband;
+
+        assert!(should_merge_trash_rubberband(
+            true,
+            false,
+            ModifierType::empty()
+        ));
+        assert!(!should_merge_trash_rubberband(
+            true,
+            false,
+            ModifierType::CONTROL_MASK
+        ));
+        assert!(!should_merge_trash_rubberband(
+            true,
+            false,
+            ModifierType::SHIFT_MASK
+        ));
+        assert!(!should_merge_trash_rubberband(
+            true,
+            false,
+            ModifierType::CONTROL_MASK | ModifierType::SHIFT_MASK
+        ));
+        assert!(!should_merge_trash_rubberband(
+            false,
+            false,
+            ModifierType::empty()
+        ));
+        assert!(!should_merge_trash_rubberband(
+            true,
+            true,
+            ModifierType::empty()
+        ));
+    }
+
+    #[test]
+    fn shift_deselect_cursor_paints_pointer_and_box_minus() {
+        use relm4::gtk::cairo;
+
+        use super::{paint_shift_deselect_cursor, SHIFT_CURSOR_SIZE};
+
+        let size = SHIFT_CURSOR_SIZE;
+        let mut surface =
+            cairo::ImageSurface::create(cairo::Format::ARgb32, size, size)
+                .unwrap();
+        let cr = cairo::Context::new(&surface).unwrap();
+        paint_shift_deselect_cursor(&cr, size).unwrap();
+        drop(cr);
+        let bytes = surface.data().unwrap().to_vec();
+        let alpha_at =
+            |x: i32, y: i32| -> u8 { bytes[((y * size + x) * 4 + 3) as usize] };
+
+        let pointer_ink = (12..29)
+            .flat_map(|y| (1..13).map(move |x| alpha_at(x, y)))
+            .any(|a| a > 0);
+        let box_border_ink = (7..18)
+            .flat_map(|y| (12..23).map(move |x| alpha_at(x, y)))
+            .any(|a| a > 0);
+        assert!(pointer_ink);
+        assert!(box_border_ink);
+
+        for y in 11..=13 {
+            for x in 16..=18 {
+                assert_eq!(
+                    alpha_at(x, y),
+                    0,
+                    "box interior must be clear at ({x}, {y})"
+                );
+            }
+        }
+
+        for (cx, cy) in [(12, 7), (22, 7), (12, 17), (22, 17)] {
+            assert!(
+                alpha_at(cx, cy) > 0,
+                "box corner ({cx}, {cy}) must have ink"
+            );
+        }
+        assert!(alpha_at(17, 7) > 0, "top-edge center dash must have ink");
+        for x in [14, 15, 19, 20] {
+            assert_eq!(
+                alpha_at(x, 7),
+                0,
+                "top edge must have transparent gap at x={x}"
+            );
+        }
+
+        assert!(alpha_at(27, 4) > 0, "minus bar must be upper-right of box");
+        assert_eq!(alpha_at(27, 21), 0, "lower-right area must stay clear");
+    }
+
+    #[test]
+    fn build_shift_deselect_cursor_has_texture_and_hotspot() {
+        crate::on_gtk_thread(|| {
+            use super::{
+                build_shift_deselect_cursor, SHIFT_CURSOR_HOTSPOT_X,
+                SHIFT_CURSOR_HOTSPOT_Y,
+            };
+
+            let cursor = build_shift_deselect_cursor();
+            assert!(cursor.texture().is_some());
+            assert_eq!(cursor.hotspot_x(), SHIFT_CURSOR_HOTSPOT_X);
+            assert_eq!(cursor.hotspot_y(), SHIFT_CURSOR_HOTSPOT_Y);
+        });
+    }
+
+    #[test]
+    fn shift_after_key_tracks_shift_press_release_and_mask() {
+        use relm4::gtk::gdk::{Key, ModifierType};
+
+        use super::shift_after_key;
+
+        assert!(shift_after_key(Key::Shift_L, ModifierType::empty(), true));
+        assert!(shift_after_key(Key::Shift_R, ModifierType::empty(), true));
+        assert!(!shift_after_key(
+            Key::Shift_R,
+            ModifierType::SHIFT_MASK,
+            false
+        ));
+        assert!(shift_after_key(Key::a, ModifierType::SHIFT_MASK, true));
+        assert!(!shift_after_key(Key::a, ModifierType::CONTROL_MASK, true));
+    }
+
+    #[test]
+    fn trash_shift_cursor_tracks_trash_mode_and_shift_state() {
+        crate::on_gtk_thread(|| {
+            use relm4::gtk;
+            use relm4::gtk::prelude::*;
+
+            use super::{column_listview, Items};
+            use crate::app::Msg;
+            use crate::model::db::Db;
+            use crate::ui::overlay::Panel;
+            use crate::ui::Ctx;
+
+            let db = Db::shared_samples();
+            let (tx, _rx) = relm4::channel::<Msg>();
+            let overlay = gtk::Overlay::new();
+            let ctx = Ctx {
+                tx,
+                db,
+                panel: Panel::new(&overlay),
+            };
+            let items = Items::new(&ctx);
+            let listview = column_listview(&items.column)
+                .expect("columnview must have listview child");
+            let targets: [gtk::Widget; 4] = [
+                items.stack.clone().upcast(),
+                items.grid.clone().upcast(),
+                items.column.clone().upcast(),
+                listview,
+            ];
+            let assert_none = || {
+                assert!(targets.iter().all(|w| w.cursor().is_none()));
+            };
+            let assert_active = || {
+                assert!(targets.iter().all(|w| {
+                    w.cursor().and_then(|c| c.texture()).is_some()
+                }));
+            };
+
+            assert_none();
+
+            items.show(false, true, &[], None, None);
+            assert_none();
+
+            items.shift_cursor.set_shift(true);
+            assert_active();
+
+            items.shift_cursor.set_shift(false);
+            assert_none();
+
+            items.shift_cursor.set_shift(true);
+            assert_active();
+            items.show(false, false, &[], None, None);
+            assert_none();
+        });
+    }
+
+    #[test]
+    fn item_drag_handles_do_not_set_grab_cursor() {
+        crate::on_gtk_thread(|| {
+            use relm4::gtk::{self, glib, prelude::*};
+
+            use super::{Items, HANDLE};
+            use crate::app::Msg;
+            use crate::model::db::Db;
+            use crate::ui::overlay::Panel;
+            use crate::ui::Ctx;
+
+            let db = Db::shared_samples();
+            let (tx, _rx) = relm4::channel::<Msg>();
+            let overlay = gtk::Overlay::new();
+            let ctx = Ctx {
+                tx,
+                db,
+                panel: Panel::new(&overlay),
+            };
+            let items = Items::new(&ctx);
+            items.set_items(&[sample_item(1)], false);
+            let _win = crate::test_window(600, 400, &items.root);
+            let main = glib::MainContext::default();
+            for _ in 0..20 {
+                main.iteration(false);
+            }
+
+            let find_handles = |root: &gtk::Widget| -> Vec<gtk::Widget> {
+                crate::widget_descendants(root)
+                    .into_iter()
+                    .filter(|w| w.has_css_class(HANDLE))
+                    .collect()
+            };
+
+            let grid_handles = find_handles(items.grid.upcast_ref());
+            assert!(!grid_handles.is_empty());
+            assert!(grid_handles.iter().all(|w| w.cursor().is_none()));
+
+            items.show(true, false, &[], None, None);
+            for _ in 0..20 {
+                main.iteration(false);
+            }
+            let col_handles = find_handles(items.column.upcast_ref());
+            assert!(!col_handles.is_empty());
+            assert!(col_handles.iter().all(|w| w.cursor().is_none()));
         });
     }
 }

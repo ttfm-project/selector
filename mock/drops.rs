@@ -49,7 +49,7 @@ pub(crate) fn should_auto_clear_finder_drop(zone: &Zone) -> bool {
         Zone::Side
             | Zone::SideSelected
             | Zone::SideTypeTab
-            | Zone::SideFuncButton
+            | Zone::SideFuncButton(_)
             | Zone::SideFinder
             | Zone::Chip(..)
     )
@@ -443,6 +443,9 @@ impl App {
 
     fn drop_on_side_func_button(&mut self, payload: Payload) {
         let func = self.side.current_func();
+        if func == QueryFunc::Id {
+            return;
+        }
         let expr = match &payload {
             Payload::Tag(tag, _) => Some(tag_text(tag)),
             Payload::Tags(tags, _) if !tags.is_empty() => {
@@ -495,7 +498,7 @@ impl App {
                 }
                 Ok(())
             }
-            Zone::SideFuncButton => {
+            Zone::SideFuncButton(_) => {
                 self.drop_on_side_func_button(payload);
                 Ok(())
             }
@@ -563,6 +566,7 @@ mod tests {
         side_filter_drop_target, side_tag_drop_action, staged_payload_id,
         SideTagAction,
     };
+    use crate::model::query::QueryFunc;
     use crate::model::tags::parse_tag;
     use crate::ui::dnd::{Origin, Payload, Zone};
 
@@ -844,7 +848,9 @@ mod tests {
         assert!(should_auto_clear_finder_drop(&Zone::Trash));
         assert!(should_auto_clear_finder_drop(&Zone::Favorites));
         assert!(should_auto_clear_finder_drop(&Zone::Home));
-        assert!(!should_auto_clear_finder_drop(&Zone::SideFuncButton));
+        assert!(!should_auto_clear_finder_drop(&Zone::SideFuncButton(
+            QueryFunc::Id
+        )));
         assert!(should_auto_clear_finder_drop(&Zone::QueryBlock(0)));
         assert_eq!(
             cut_type_payload_id(&Payload::CutOperand("sum(size:)".into(), 12)),

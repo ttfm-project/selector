@@ -2236,6 +2236,74 @@ mod db_tests {
             assert!(db.delete_library_types(&[sys]).is_err(), "{bad}");
         }
     }
+
+    #[test]
+    fn untag_items_tags_removes_tags_from_selected_items_and_keeps_defs() {
+        let db = Db::with_samples().unwrap();
+        let files = db.items("item_kind:file").unwrap();
+        assert!(files.len() >= 2);
+        let q_two = id_query(&[files[0].id, files[1].id]);
+
+        let tag_a = parse_tag("parttag:alpha").unwrap();
+        let tag_b = parse_tag("parttag:beta").unwrap();
+        assert!(db.create_tag(&tag_a).unwrap());
+        db.edit(
+            &q_two,
+            Some("parttag:alpha parttag:beta"),
+            QueryType::Tag,
+            &mut Answer(true, 0),
+        )
+        .unwrap();
+
+        assert_eq!(db.untag_items_tags(&[], &[tag_a.clone()]).unwrap(), 0);
+        let removed = db
+            .untag_items_tags(
+                &[files[0].id],
+                &[tag_a.clone(), tag_b.clone(), tag_a.clone()],
+            )
+            .unwrap();
+        assert!(removed >= 1);
+        assert_eq!(db.items("parttag:alpha").unwrap().len(), 1);
+        assert_eq!(db.items("parttag:beta").unwrap().len(), 1);
+        assert!(db.find_tag_item(&tag_a).is_some());
+
+        let sys = parse_tag("size:10").unwrap();
+        assert!(db.untag_items_tags(&[files[0].id], &[sys]).is_err());
+    }
+
+    #[test]
+    fn untag_items_types_removes_type_tags_from_selected_items_and_keeps_defs()
+    {
+        let db = Db::with_samples().unwrap();
+        let files = db.items("item_kind:file").unwrap();
+        assert!(files.len() >= 2);
+        let q_two = id_query(&[files[0].id, files[1].id]);
+
+        let kind = TagType::from("partkind");
+        let stored_tag = parse_tag("partkind:stored").unwrap();
+        assert!(db.create_type(&kind).unwrap());
+        assert!(db.create_tag(&stored_tag).unwrap());
+        db.edit(
+            &q_two,
+            Some("partkind:one partkind:two"),
+            QueryType::Tag,
+            &mut Answer(true, 0),
+        )
+        .unwrap();
+
+        assert_eq!(db.untag_items_types(&[], &[kind.clone()]).unwrap(), 0);
+        let removed = db
+            .untag_items_types(&[files[0].id], &[kind.clone(), kind.clone()])
+            .unwrap();
+        assert!(removed >= 1);
+        assert_eq!(db.items("partkind:*").unwrap().len(), 1);
+        assert!(db.knows_type(&kind));
+        assert!(db.find_type_item(&kind).is_some());
+        assert!(db.find_tag_item(&stored_tag).is_some());
+
+        let sys = TagType::from("rank");
+        assert!(db.untag_items_types(&[files[0].id], &[sys]).is_err());
+    }
 }
 
 #[cfg(test)]
@@ -3517,9 +3585,9 @@ mod ui_prefs_tests {
 
 mod identicon_tests {
     use crate::model::identicon::{
-        is_always_icon_type, plan_label_compaction, should_compact_single,
-        unquote_label, CompactSlot, Identicon, LabelIdenticon, GRID,
-        LABEL_ICON_COLS, LABEL_ICON_ROWS,
+        is_always_icon_label, is_always_icon_type, plan_label_compaction,
+        should_compact_single, unquote_label, CompactSlot, Identicon,
+        LabelIdenticon, GRID, LABEL_ICON_COLS, LABEL_ICON_ROWS,
     };
     use crate::model::query::STAR_QUERY;
 
@@ -3633,6 +3701,14 @@ mod identicon_tests {
         assert!(is_always_icon_type("file_id:"));
         assert!(is_always_icon_type("FILE_ID:"));
         assert!(!is_always_icon_type("project"));
+
+        assert!(!is_always_icon_label("file_id:", "*"));
+        assert!(!is_always_icon_label("item_id:", "*"));
+        assert!(!is_always_icon_label("file_id:", ""));
+        assert!(!is_always_icon_label("project:", "abc"));
+        assert!(is_always_icon_label("file_id:", "abc"));
+        assert!(is_always_icon_label("item_id", "123"));
+        assert!(is_always_icon_label("FILE_ID:", "deadbeef"));
 
         let id_slot = CompactSlot {
             full_width: 220,

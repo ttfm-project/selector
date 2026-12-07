@@ -5,10 +5,10 @@ use ttfm::TagType;
 
 use super::dnd::{self, Origin, Payload, Zone};
 use super::identicon::label_identicon_widget;
-use super::{clear, scrolled, Ctx};
+use super::{clear, func_icon, func_menu_content, scrolled, Ctx};
 use crate::app::Msg;
 use crate::model::identicon::{
-    is_always_icon_type, unquote_label, CompactSlot,
+    is_always_icon_label, unquote_label, CompactSlot,
 };
 use crate::model::query::{
     block_has_parts, is_func_open, is_operator, is_paren, operators,
@@ -112,11 +112,12 @@ fn append_func_replacements(
         let Some(open) = func.open_token() else {
             continue;
         };
-        let btn = ctx.panel.button(
-            func.menu_label(),
-            &ctx.tx,
-            Msg::ReplaceBlock(index, open.to_string()),
-        );
+        let msg = Msg::ReplaceBlock(index, open.to_string());
+        let btn = if let Some(row) = func_menu_content(func, 14) {
+            ctx.panel.widget_button(&row, &ctx.tx, msg)
+        } else {
+            ctx.panel.button(func.menu_label(), &ctx.tx, msg)
+        };
         if func == current {
             btn.add_css_class("tag-chip-selected");
         }
@@ -171,18 +172,22 @@ fn block_context_menu(root: &gtk::Box, index: usize, token: &str, ctx: &Ctx) {
     click.set_button(gdk::BUTTON_SECONDARY);
     let Ctx { panel, tx, .. } = ctx.clone();
     let anchor = root.clone();
-    let func_title = QueryFunc::from_open_token(token)
-        .filter(|f| *f != QueryFunc::Paren)
-        .map(|f| f.menu_label());
+    let func_title =
+        QueryFunc::from_open_token(token).filter(|f| *f != QueryFunc::Paren);
     let copy = parse_tag(token).map(|tag| tag.to_string());
     click.connect_pressed(move |gesture, _, x, y| {
         gesture.set_state(gtk::EventSequenceState::Claimed);
         let menu = gtk::Box::new(gtk::Orientation::Vertical, 4);
-        if let Some(title) = func_title {
-            let lbl = gtk::Label::new(Some(title));
-            lbl.set_widget_name("block-func-menu-title");
-            lbl.add_css_class("click-mode-menu-header");
-            menu.append(&lbl);
+        if let Some(func) = func_title {
+            let header: gtk::Widget =
+                if let Some(row) = func_menu_content(func, 14) {
+                    row.upcast()
+                } else {
+                    gtk::Label::new(Some(func.menu_label())).upcast()
+                };
+            header.set_widget_name("block-func-menu-title");
+            header.add_css_class("click-mode-menu-header");
+            menu.append(&header);
         }
         if let Some(text) = &copy {
             menu.append(&panel.button(
@@ -251,8 +256,8 @@ pub fn block(ctx: &Ctx, index: usize, token: &str) -> BlockView {
         if part == BlockPart::Label {
             let clean = unquote_label(&text);
             label_chars = clean.chars().count();
-            always_compact = !clean.is_empty()
-                && is_always_icon_type(part_text(token, BlockPart::Type));
+            always_compact =
+                is_always_icon_label(part_text(token, BlockPart::Type), clean);
             let content = gtk::Box::new(gtk::Orientation::Horizontal, 0);
             let lbl = gtk::Label::new(Some(&text));
             let icon = label_identicon_widget(clean);
@@ -262,6 +267,14 @@ pub fn block(ctx: &Ctx, index: usize, token: &str) -> BlockView {
             button.set_child(Some(&content));
             label_widget = Some(lbl.upcast());
             icon_widget = Some(icon.upcast());
+        } else if let Some(icon) = QueryFunc::from_open_token(token)
+            .filter(|_| part == BlockPart::Whole)
+            .and_then(|f| func_icon(f, 13))
+        {
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+            row.append(&icon);
+            row.append(&gtk::Label::new(Some("(")));
+            button.set_child(Some(&row));
         } else {
             button.set_child(Some(&gtk::Label::new(Some(&text))));
         }
@@ -450,6 +463,48 @@ mod tests {
             .unwrap_or_default()
     }
 
+    fn block_first_has_icon_and_text(
+        view: &BlockView,
+        icon_name: &str,
+        rotated: bool,
+        text: &str,
+    ) -> bool {
+        let Some(btn) = view.root.first_child().and_downcast::<gtk::Button>()
+        else {
+            return false;
+        };
+        let all = collect_descendants(btn.upcast_ref());
+        let has_icon = all.iter().any(|w| {
+            w.is::<gtk::Image>()
+                && w.widget_name() == icon_name
+                && w.has_css_class("icon-rotate-max") == rotated
+        });
+        let has_text = all.iter().any(|w| {
+            w.downcast_ref::<gtk::Label>()
+                .is_some_and(|l| l.label() == text)
+        });
+        has_icon && has_text
+    }
+
+    fn button_has_icon_and_text(
+        btn: &gtk::Button,
+        icon_name: &str,
+        rotated: bool,
+        text: &str,
+    ) -> bool {
+        let all = collect_descendants(btn.upcast_ref());
+        let has_icon = all.iter().any(|w| {
+            w.is::<gtk::Image>()
+                && w.widget_name() == icon_name
+                && w.has_css_class("icon-rotate-max") == rotated
+        });
+        let has_text = all.iter().any(|w| {
+            w.downcast_ref::<gtk::Label>()
+                .is_some_and(|l| l.label() == text)
+        });
+        has_icon && has_text
+    }
+
     #[test]
     fn func_block_displays_symbol_and_opens_replace_and_context_menus() {
         use std::cell::RefCell;
@@ -478,8 +533,18 @@ mod tests {
                 .root
                 .tooltip_text()
                 .is_some_and(|t| t.contains("count(")));
-            assert_eq!(block_first_label(&block(&ctx, 1, "max(")), "⤒(");
-            assert_eq!(block_first_label(&block(&ctx, 2, "min(")), "⤓(");
+            assert!(block_first_has_icon_and_text(
+                &block(&ctx, 1, "max("),
+                "func-max-icon",
+                true,
+                "("
+            ));
+            assert!(block_first_has_icon_and_text(
+                &block(&ctx, 2, "min("),
+                "func-min-icon",
+                false,
+                "("
+            ));
 
             let content = super::panel_content(
                 &ctx,
@@ -502,13 +567,17 @@ mod tests {
                     "n (count)",
                     "Σ (sum)",
                     "μ (avg)",
-                    "⤒ (max)",
-                    "⤓ (min)",
                     "q (Eval)",
                     "() (括弧)",
                     "✖ 削除",
                 ]
             );
+            assert!(btns.iter().any(|b| {
+                button_has_icon_and_text(b, "func-max-icon", true, "(max)")
+            }));
+            assert!(btns.iter().any(|b| {
+                button_has_icon_and_text(b, "func-min-icon", false, "(min)")
+            }));
             assert!(btns[0].has_css_class("tag-chip-selected"));
             btns[1].emit_clicked();
             let main = relm4::gtk::glib::MainContext::default();

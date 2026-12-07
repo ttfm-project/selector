@@ -83,6 +83,11 @@ pub fn is_always_icon_type(tag_type: &str) -> bool {
     name.eq_ignore_ascii_case("item_id") || name.eq_ignore_ascii_case("file_id")
 }
 
+/// Return true when an identifier label should always render as an identicon.
+pub fn is_always_icon_label(tag_type: &str, label: &str) -> bool {
+    is_always_icon_type(tag_type) && !label.is_empty() && label != "*"
+}
+
 /// Width and label-length metrics for a single label compaction candidate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CompactSlot {

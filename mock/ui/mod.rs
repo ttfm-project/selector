@@ -19,6 +19,7 @@ use std::rc::Rc;
 
 use relm4::gtk;
 use relm4::gtk::gdk;
+use relm4::gtk::gio;
 use relm4::gtk::prelude::*;
 
 use ttfm::{TagType, TypedTag};
@@ -56,6 +57,120 @@ pub fn icon_button(icon: &str, tip: &str, tx: &Tx, msg: Msg) -> gtk::Button {
     button.set_tooltip_text(Some(tip));
     on_click(&button, tx, msg);
     button
+}
+
+fn resource_icon_root() -> std::path::PathBuf {
+    let base =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resource/icon");
+    if base.exists() {
+        base
+    } else {
+        std::path::PathBuf::from("resource/icon")
+    }
+}
+
+fn file_icon_image(
+    path: &std::path::Path,
+    name: &str,
+    size: i32,
+) -> gtk::Image {
+    let file = gio::File::for_path(path);
+    let icon = gio::FileIcon::new(&file);
+    let img = gtk::Image::from_gicon(&icon);
+    img.set_widget_name(name);
+    img.set_pixel_size(size);
+    img
+}
+
+pub fn bundled_icon_theme_dir() -> std::path::PathBuf {
+    resource_icon_root().join("theme")
+}
+
+pub fn install_default_icon_theme() {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    INSTALLED.call_once(|| {
+        let Some(display) = gdk::Display::default() else {
+            return;
+        };
+        let theme = gtk::IconTheme::for_display(&display);
+        theme.add_search_path(&bundled_icon_theme_dir());
+        gtk::Settings::for_display(&display)
+            .set_gtk_icon_theme_name(Some("Adwaita"));
+    });
+}
+
+pub fn resource_icon_image(
+    filename: &str,
+    name: &str,
+    size: i32,
+) -> gtk::Image {
+    file_icon_image(&resource_icon_root().join(filename), name, size)
+}
+
+pub fn bundled_adwaita_icon_image(
+    rel_path: &str,
+    name: &str,
+    size: i32,
+) -> gtk::Image {
+    let path = bundled_icon_theme_dir()
+        .join("Adwaita/symbolic")
+        .join(rel_path);
+    file_icon_image(&path, name, size)
+}
+
+pub fn replace_arrow_icon(size: i32) -> gtk::Image {
+    let img = bundled_adwaita_icon_image(
+        "actions/go-up-symbolic.svg",
+        "click-replace-icon",
+        size,
+    );
+    img.add_css_class("icon-rotate-replace");
+    img
+}
+
+pub fn func_min_icon(size: i32) -> gtk::Image {
+    bundled_adwaita_icon_image(
+        "places/folder-download-symbolic.svg",
+        "func-min-icon",
+        size,
+    )
+}
+
+pub fn func_max_icon(size: i32) -> gtk::Image {
+    let img = bundled_adwaita_icon_image(
+        "places/folder-download-symbolic.svg",
+        "func-max-icon",
+        size,
+    );
+    img.add_css_class("icon-rotate-max");
+    img
+}
+
+pub fn func_icon(
+    func: crate::model::query::QueryFunc,
+    size: i32,
+) -> Option<gtk::Image> {
+    match func {
+        crate::model::query::QueryFunc::Max => Some(func_max_icon(size)),
+        crate::model::query::QueryFunc::Min => Some(func_min_icon(size)),
+        _ => None,
+    }
+}
+
+pub fn func_menu_content(
+    func: crate::model::query::QueryFunc,
+    size: i32,
+) -> Option<gtk::Box> {
+    let icon = func_icon(func, size)?;
+    let suffix = match func {
+        crate::model::query::QueryFunc::Max => "(max)",
+        crate::model::query::QueryFunc::Min => "(min)",
+        _ => return None,
+    };
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    row.append(&icon);
+    row.append(&gtk::Label::new(Some(suffix)));
+    Some(row)
 }
 
 pub fn set_class(widget: &impl IsA<gtk::Widget>, class: &str, on: bool) {
@@ -366,6 +481,84 @@ mod tests {
                 TagType::from("project"),
             ));
             assert_eq!(ro_type, vec!["フォーカス"]);
+        });
+    }
+
+    #[test]
+    fn bundled_adwaita_theme_and_fixed_arrow_icons_are_available() {
+        let theme_dir = super::bundled_icon_theme_dir().join("Adwaita");
+        assert!(theme_dir.join("index.theme").is_file());
+        assert!(theme_dir.join("COPYING").is_file());
+
+        let expected = [
+            "actions/action-unavailable-symbolic.svg",
+            "actions/document-open-recent-symbolic.svg",
+            "actions/edit-clear-symbolic.svg",
+            "actions/edit-cut-symbolic.svg",
+            "actions/go-down-symbolic.svg",
+            "actions/go-next-symbolic.svg",
+            "actions/go-previous-symbolic.svg",
+            "actions/go-up-symbolic.svg",
+            "actions/object-select-symbolic.svg",
+            "actions/system-search-symbolic.svg",
+            "actions/view-app-grid-symbolic.svg",
+            "actions/view-grid-symbolic.svg",
+            "actions/view-list-symbolic.svg",
+            "actions/view-pin-symbolic.svg",
+            "categories/preferences-system-symbolic.svg",
+            "devices/input-keyboard-symbolic.svg",
+            "legacy/emblem-system-symbolic.svg",
+            "mimetypes/text-x-generic-symbolic.svg",
+            "places/folder-documents-symbolic.svg",
+            "places/folder-download-symbolic.svg",
+            "places/folder-symbolic.svg",
+            "places/user-home-symbolic.svg",
+            "places/user-trash-symbolic.svg",
+            "status/dialog-warning-symbolic.svg",
+            "status/starred-symbolic.svg",
+            "ui/window-close-symbolic.svg",
+            "ui/window-maximize-symbolic.svg",
+            "ui/window-minimize-symbolic.svg",
+            "ui/window-restore-symbolic.svg",
+        ];
+        for rel in expected {
+            assert!(
+                theme_dir.join("symbolic").join(rel).is_file(),
+                "missing bundled SVG: {rel}"
+            );
+        }
+
+        crate::on_gtk_thread(|| {
+            use super::gdk;
+
+            super::install_default_icon_theme();
+            let display = gdk::Display::default().unwrap();
+            let theme = gtk::IconTheme::for_display(&display);
+            assert_eq!(theme.theme_name().as_str(), "Adwaita");
+            for name in [
+                "folder-download-symbolic",
+                "go-up-symbolic",
+                "user-home-symbolic",
+                "view-pin-symbolic",
+                "object-select-symbolic",
+            ] {
+                assert!(theme.has_icon(name), "missing theme icon: {name}");
+            }
+
+            let replace = super::replace_arrow_icon(14);
+            assert_eq!(replace.widget_name(), "click-replace-icon");
+            assert!(replace.has_css_class("icon-rotate-replace"));
+            assert!(replace.gicon().is_some());
+
+            let min = super::func_min_icon(14);
+            assert_eq!(min.widget_name(), "func-min-icon");
+            assert!(!min.has_css_class("icon-rotate-max"));
+            assert!(min.gicon().is_some());
+
+            let max = super::func_max_icon(14);
+            assert_eq!(max.widget_name(), "func-max-icon");
+            assert!(max.has_css_class("icon-rotate-max"));
+            assert!(max.gicon().is_some());
         });
     }
 }

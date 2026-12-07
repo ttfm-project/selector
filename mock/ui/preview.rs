@@ -295,8 +295,24 @@ struct CanvasState {
     zoom: Cell<ImageZoom>,
     pan: Cell<(f64, f64)>,
     pointer: Cell<(f64, f64)>,
+    dragging: Cell<bool>,
     img_w: f64,
     img_h: f64,
+}
+
+fn canvas_cursor_name(zoom: ImageZoom, dragging: bool) -> Option<&'static str> {
+    match zoom {
+        ImageZoom::AutoFit | ImageZoom::FitFill => None,
+        ImageZoom::Scale(_) if dragging => Some("grabbing"),
+        ImageZoom::Scale(_) => Some("grab"),
+    }
+}
+
+fn sync_canvas_cursor(canvas: &gtk::DrawingArea, state: &CanvasState) {
+    canvas.set_cursor_from_name(canvas_cursor_name(
+        state.zoom.get(),
+        state.dragging.get(),
+    ));
 }
 
 impl CanvasState {
@@ -367,6 +383,7 @@ impl PreparedImageViewer {
             zoom: Cell::new(ImageZoom::AutoFit),
             pan: Cell::new((0.0, 0.0)),
             pointer: Cell::new((0.0, 0.0)),
+            dragging: Cell::new(false),
             img_w: surface.width() as f64,
             img_h: surface.height() as f64,
         });
@@ -427,6 +444,7 @@ impl PreparedImageViewer {
             }
         }
         label.set_text(&format_zoom_label(next));
+        sync_canvas_cursor(canvas, state);
         canvas.queue_draw();
     }
 
@@ -511,11 +529,19 @@ impl PreparedImageViewer {
         drag.set_button(gdk::BUTTON_PRIMARY);
         let start_pan = Rc::new(Cell::new((0.0_f64, 0.0_f64)));
         let moved = Rc::new(Cell::new(false));
-        let (s_b, sp_b, mv_b) =
-            (self.state.clone(), start_pan.clone(), moved.clone());
+        let (c_b, s_b, sp_b, mv_b) = (
+            self.canvas.downgrade(),
+            self.state.clone(),
+            start_pan.clone(),
+            moved.clone(),
+        );
         drag.connect_drag_begin(move |_, _, _| {
             sp_b.set(s_b.pan.get());
             mv_b.set(false);
+            s_b.dragging.set(true);
+            if let Some(c) = c_b.upgrade() {
+                sync_canvas_cursor(&c, &s_b);
+            }
         });
         let (c_weak, s_u, mv_u) =
             (self.canvas.downgrade(), self.state.clone(), moved.clone());
@@ -535,10 +561,22 @@ impl PreparedImageViewer {
             s_u.pan.set((sx + dx, sy + dy));
             c_u.queue_draw();
         });
-        let h_end = hud.clone();
+        let (c_e, s_e, h_end) =
+            (self.canvas.downgrade(), self.state.clone(), hud.clone());
         drag.connect_drag_end(move |_, _, _| {
+            s_e.dragging.set(false);
+            if let Some(c) = c_e.upgrade() {
+                sync_canvas_cursor(&c, &s_e);
+            }
             if !moved.get() {
                 toggle_hud(&h_end);
+            }
+        });
+        let (c_c, s_c) = (self.canvas.downgrade(), self.state.clone());
+        drag.connect_cancel(move |_, _| {
+            s_c.dragging.set(false);
+            if let Some(c) = c_c.upgrade() {
+                sync_canvas_cursor(&c, &s_c);
             }
         });
         self.canvas.add_controller(drag);
@@ -1416,6 +1454,68 @@ mod tests {
             assert!(!wrap_btn.is_active());
             wrap_btn.set_active(true);
             assert_eq!(huge_tv.wrap_mode(), gtk::WrapMode::WordChar);
+        });
+    }
+
+    #[test]
+    fn large_image_canvas_cursor_name_matches_zoom_and_drag() {
+        use super::{canvas_cursor_name, ImageZoom};
+
+        assert_eq!(canvas_cursor_name(ImageZoom::AutoFit, false), None);
+        assert_eq!(canvas_cursor_name(ImageZoom::AutoFit, true), None);
+        assert_eq!(canvas_cursor_name(ImageZoom::FitFill, false), None);
+        assert_eq!(canvas_cursor_name(ImageZoom::FitFill, true), None);
+        assert_eq!(
+            canvas_cursor_name(ImageZoom::Scale(1.0), false),
+            Some("grab")
+        );
+        assert_eq!(
+            canvas_cursor_name(ImageZoom::Scale(1.0), true),
+            Some("grabbing")
+        );
+        assert_eq!(
+            canvas_cursor_name(ImageZoom::Scale(2.0), false),
+            Some("grab")
+        );
+    }
+
+    #[test]
+    fn large_image_viewer_updates_canvas_cursor_on_zoom() {
+        crate::on_gtk_thread(|| {
+            let dir = TempHome::new("preview-pan-cursor");
+            let img = dir.join("tiny.png");
+            let tex = gdk::MemoryTexture::new(
+                1,
+                1,
+                gdk::MemoryFormat::R8g8b8a8,
+                &glib::Bytes::from_static(&[0, 128, 255, 255]),
+                4,
+            );
+            fs::write(&img, &tex.save_to_png_bytes()).unwrap();
+
+            let viewer = PreparedImageViewer::prepare(&img).expect("valid png");
+            assert!(viewer.canvas.cursor().is_none());
+
+            let by_name = |name: &str| -> gtk::Button {
+                descendants(viewer.toolbar().upcast_ref())
+                    .into_iter()
+                    .find_map(|w| {
+                        (w.widget_name() == name)
+                            .then(|| w.downcast::<gtk::Button>().ok())
+                            .flatten()
+                    })
+                    .expect(name)
+            };
+            by_name("focus-image-zoom-100").emit_clicked();
+            let grab_name = viewer
+                .canvas
+                .cursor()
+                .and_then(|c| c.name())
+                .map(|s| s.to_string());
+            assert_eq!(grab_name.as_deref(), Some("grab"));
+
+            by_name("focus-image-zoom-fit").emit_clicked();
+            assert!(viewer.canvas.cursor().is_none());
         });
     }
 }
