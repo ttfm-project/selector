@@ -230,3 +230,11 @@ columnview > listview > row > cell {
 .item-thumb-display-active {
     font-weight: bold;
 }
+.item-drop-cell:drop(active) .item-card,
+.item-drop-cell:drop(active) .item-row,
+.item-drop-cell.item-drop-group-active .item-card,
+.item-drop-cell.item-drop-group-active .item-row {
+    outline: 2px dashed @accent_color;
+    outline-offset: -2px;
+    background-color: rgba(53, 132, 228, 0.12);
+}

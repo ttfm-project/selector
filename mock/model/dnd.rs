@@ -5,7 +5,7 @@ use super::query::QueryFunc;
 use super::stage::{tags_query, StageId};
 use super::tags::{
     can_delete_library_tag, can_delete_library_type, can_untag, id_query,
-    is_editable, tag_text,
+    is_editable, tag_definition_query, tag_text, type_definition_query,
 };
 
 pub const UNKNOWN_FAVORITE: &str = "ドロップされたお気に入りが見つかりません";
@@ -20,8 +20,49 @@ pub enum Origin {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub enum DefDragItem {
+    Tag { id: ItemId, tag: TypedTag },
+    Type { id: ItemId, tag_type: TagType },
+}
+
+impl DefDragItem {
+    pub fn id(&self) -> ItemId {
+        match self {
+            Self::Tag { id, .. } | Self::Type { id, .. } => *id,
+        }
+    }
+
+    pub fn def_query(&self) -> String {
+        match self {
+            Self::Tag { tag, .. } => tag_definition_query(tag),
+            Self::Type { tag_type, .. } => type_definition_query(tag_type),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum DropItemTarget {
+    Normal(ItemId),
+    TagDef { id: ItemId, tag: TypedTag },
+    TypeDef { id: ItemId, tag_type: TagType },
+}
+
+impl DropItemTarget {
+    pub fn def_query(&self) -> Option<String> {
+        match self {
+            Self::Normal(_) => None,
+            Self::TagDef { tag, .. } => Some(tag_definition_query(tag)),
+            Self::TypeDef { tag_type, .. } => {
+                Some(type_definition_query(tag_type))
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum Payload {
     Items(Vec<ItemId>),
+    DefItems(Vec<DefDragItem>),
     StagedItems(StageId, Vec<ItemId>),
     Tag(TypedTag, Origin),
     Tags(Vec<TypedTag>, Origin),
@@ -37,6 +78,7 @@ pub enum Payload {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Zone {
     Stage,
+    StageItems { stage_id: StageId, ids: Vec<ItemId> },
     Trash,
     Home,
     Pinned(Option<usize>),
@@ -49,7 +91,7 @@ pub enum Zone {
     Query,
     QueryBlock(usize),
     Center,
-    Item(ItemId),
+    Item(DropItemTarget),
     Chip(TypedTag, Origin),
 }
 
@@ -112,6 +154,22 @@ pub enum DropAction {
         target: AttachTarget,
         tags: Vec<TypedTag>,
     },
+    AttachTagsToDef {
+        target: DropItemTarget,
+        tags: Vec<TypedTag>,
+    },
+    DecalItems {
+        from: Vec<ItemId>,
+        to: ItemId,
+    },
+    DecalItemList {
+        from: Vec<ItemId>,
+        to: Vec<ItemId>,
+    },
+    DecalDefs {
+        from: Vec<DefDragItem>,
+        to: DropItemTarget,
+    },
     AddCutTypes(Vec<TagType>),
     AddCutOperand {
         expr: String,
@@ -128,6 +186,81 @@ pub struct DropResolution {
     pub clear_finder: bool,
 }
 
+fn def_items_editable_tags(defs: &[DefDragItem]) -> Option<Vec<TypedTag>> {
+    if defs.is_empty() {
+        return None;
+    }
+    let mut tags = Vec::with_capacity(defs.len());
+    for def in defs {
+        let DefDragItem::Tag { tag, .. } = def else {
+            return None;
+        };
+        if !is_editable(&tag.tag_type()) {
+            return None;
+        }
+        tags.push(tag.clone());
+    }
+    Some(tags)
+}
+
+fn def_items_tag_types(defs: &[DefDragItem]) -> Option<Vec<TagType>> {
+    let mut types = Vec::new();
+    for def in defs {
+        let DefDragItem::Tag { tag, .. } = def else {
+            return None;
+        };
+        let kind = tag.tag_type();
+        if !types.contains(&kind) {
+            types.push(kind);
+        }
+    }
+    (!types.is_empty()).then_some(types)
+}
+
+fn can_decal_defs(defs: &[DefDragItem], target_id: ItemId) -> bool {
+    target_id.is_stored()
+        && !defs.is_empty()
+        && defs
+            .iter()
+            .all(|d| d.id().is_stored() && d.id() != target_id)
+}
+
+fn can_accept_item_drop(payload: &Payload, target: &DropItemTarget) -> bool {
+    match target {
+        DropItemTarget::Normal(target_id) => match payload {
+            Payload::Items(ids) | Payload::StagedItems(_, ids) => {
+                !ids.is_empty() && !ids.contains(target_id)
+            }
+            Payload::DefItems(defs) => def_items_editable_tags(defs).is_some(),
+            Payload::Query(_) | Payload::Favorite(_) => true,
+            Payload::Tag(t, _) => is_editable(&t.tag_type()),
+            Payload::Tags(ts, _) => tags_editable(ts),
+            Payload::Type(..)
+            | Payload::Types(..)
+            | Payload::Operand(_)
+            | Payload::CutOperand(_, _)
+            | Payload::Func(_) => false,
+        },
+        DropItemTarget::TagDef { id, tag } => match payload {
+            Payload::Items(ids) | Payload::StagedItems(_, ids) => {
+                !ids.is_empty() && is_editable(&tag.tag_type())
+            }
+            Payload::DefItems(defs) => can_decal_defs(defs, *id),
+            Payload::Tag(t, _) => id.is_stored() && is_editable(&t.tag_type()),
+            Payload::Tags(ts, _) => id.is_stored() && tags_editable(ts),
+            Payload::Query(_) | Payload::Favorite(_) => true,
+            _ => false,
+        },
+        DropItemTarget::TypeDef { id, .. } => match payload {
+            Payload::DefItems(defs) => can_decal_defs(defs, *id),
+            Payload::Tag(t, _) => id.is_stored() && is_editable(&t.tag_type()),
+            Payload::Tags(ts, _) => id.is_stored() && tags_editable(ts),
+            Payload::Query(_) | Payload::Favorite(_) => true,
+            _ => false,
+        },
+    }
+}
+
 pub fn extract_cut_types(payload: &Payload) -> Option<Vec<TagType>> {
     match payload {
         Payload::Tag(tag, _) => Some(vec![tag.tag_type()]),
@@ -141,6 +274,7 @@ pub fn extract_cut_types(payload: &Payload) -> Option<Vec<TagType>> {
             }
             (!types.is_empty()).then_some(types)
         }
+        Payload::DefItems(defs) => def_items_tag_types(defs),
         _ => None,
     }
 }
@@ -162,8 +296,40 @@ fn tags_untaggable(tags: &[TypedTag]) -> bool {
     !tags.is_empty() && tags.iter().all(|tag| can_untag(&tag.tag_type()))
 }
 
+fn can_accept_stage_items_drop(
+    payload: &Payload,
+    stage_id: StageId,
+    ids: &[ItemId],
+) -> bool {
+    if ids.is_empty() {
+        return false;
+    }
+    match payload {
+        Payload::Items(from) => {
+            !from.is_empty() && ids.iter().any(|id| !from.contains(id))
+        }
+        Payload::StagedItems(src_stage, from) => {
+            *src_stage != stage_id
+                && !from.is_empty()
+                && ids.iter().any(|id| !from.contains(id))
+        }
+        Payload::DefItems(defs) => def_items_editable_tags(defs).is_some(),
+        Payload::Query(_) | Payload::Favorite(_) => true,
+        Payload::Tag(t, _) => is_editable(&t.tag_type()),
+        Payload::Tags(ts, _) => tags_editable(ts),
+        Payload::Type(..)
+        | Payload::Types(..)
+        | Payload::Operand(_)
+        | Payload::CutOperand(_, _)
+        | Payload::Func(_) => false,
+    }
+}
+
 pub fn can_accept_drop(payload: &Payload, zone: &Zone, focused: bool) -> bool {
     match zone {
+        Zone::StageItems { stage_id, ids } => {
+            can_accept_stage_items_drop(payload, *stage_id, ids)
+        }
         Zone::Chip(tag, _) => {
             matches!(payload, Payload::Items(_) | Payload::StagedItems(_, _))
                 && is_editable(&tag.tag_type())
@@ -176,6 +342,9 @@ pub fn can_accept_drop(payload: &Payload, zone: &Zone, focused: bool) -> bool {
                     }
                     Payload::Tags(ts, o) if *o != Origin::Inspector => {
                         tags_editable(ts)
+                    }
+                    Payload::DefItems(defs) => {
+                        def_items_editable_tags(defs).is_some()
                     }
                     _ => false,
                 }
@@ -215,6 +384,9 @@ pub fn can_accept_drop(payload: &Payload, zone: &Zone, focused: bool) -> bool {
             )
             | Payload::Types(_, Origin::Staged(_) | Origin::CutType(_))
             | Payload::CutOperand(_, _) => true,
+            Payload::DefItems(defs) => {
+                !defs.is_empty() && defs.iter().all(|d| d.id().is_stored())
+            }
             Payload::Tag(t, Origin::Library) => can_delete_library_tag(t),
             Payload::Tags(ts, Origin::Library) => {
                 !ts.is_empty() && ts.iter().all(can_delete_library_tag)
@@ -231,11 +403,13 @@ pub fn can_accept_drop(payload: &Payload, zone: &Zone, focused: bool) -> bool {
             }
             _ => false,
         },
-        Zone::Center | Zone::Item(_) => match payload {
+        Zone::Item(target) => can_accept_item_drop(payload, target),
+        Zone::Center => match payload {
             Payload::Items(_)
             | Payload::StagedItems(_, _)
             | Payload::Query(_)
             | Payload::Favorite(_) => true,
+            Payload::DefItems(defs) => def_items_editable_tags(defs).is_some(),
             Payload::Tag(t, _) => is_editable(&t.tag_type()),
             Payload::Tags(ts, _) => tags_editable(ts),
             Payload::Type(..)
@@ -247,6 +421,7 @@ pub fn can_accept_drop(payload: &Payload, zone: &Zone, focused: bool) -> bool {
         Zone::Stage => matches!(
             payload,
             Payload::Items(_)
+                | Payload::DefItems(_)
                 | Payload::StagedItems(_, _)
                 | Payload::Tag(..)
                 | Payload::Tags(..)
@@ -354,6 +529,11 @@ pub fn payload_query_with(
             .collect::<Vec<_>>()
             .join(" & "),
         Payload::Items(ids) | Payload::StagedItems(_, ids) => id_query(ids),
+        Payload::DefItems(defs) => defs
+            .iter()
+            .map(DefDragItem::def_query)
+            .collect::<Vec<_>>()
+            .join(" | "),
     };
     Some(query)
 }
@@ -376,6 +556,18 @@ fn recall_payload(
 fn resolve_trash_drop(payload: Payload) -> Result<DropAction, &'static str> {
     match payload {
         Payload::Items(ids) => Ok(DropAction::DeleteItems(ids)),
+        Payload::DefItems(defs) => {
+            let ids: Vec<ItemId> = defs
+                .iter()
+                .map(DefDragItem::id)
+                .filter(ItemId::is_stored)
+                .collect();
+            if ids.is_empty() {
+                Err("選択された項目は削除できません")
+            } else {
+                Ok(DropAction::DeleteItems(ids))
+            }
+        }
         Payload::StagedItems(id, _)
         | Payload::Tag(_, Origin::Staged(id))
         | Payload::Tags(_, Origin::Staged(id))
@@ -420,6 +612,46 @@ fn resolve_trash_drop(payload: Payload) -> Result<DropAction, &'static str> {
 fn resolve_stage_drop(payload: Payload) -> DropAction {
     match payload {
         Payload::Items(ids) => DropAction::StageItems(ids),
+        Payload::DefItems(defs) => {
+            let tags: Vec<TypedTag> = defs
+                .iter()
+                .filter_map(|d| match d {
+                    DefDragItem::Tag { tag, .. } => Some(tag.clone()),
+                    DefDragItem::Type { .. } => None,
+                })
+                .collect();
+            if tags.len() == defs.len() && !tags.is_empty() {
+                return DropAction::StageTags {
+                    tags,
+                    from_stack: false,
+                };
+            }
+            let types: Vec<TagType> = defs
+                .iter()
+                .filter_map(|d| match d {
+                    DefDragItem::Type { tag_type, .. } => {
+                        Some(tag_type.clone())
+                    }
+                    DefDragItem::Tag { .. } => None,
+                })
+                .collect();
+            if types.len() == defs.len() && !types.is_empty() {
+                return DropAction::StageTypes {
+                    types,
+                    from_stack: false,
+                };
+            }
+            let ids: Vec<ItemId> = defs
+                .iter()
+                .map(DefDragItem::id)
+                .filter(ItemId::is_stored)
+                .collect();
+            if ids.is_empty() {
+                DropAction::Noop
+            } else {
+                DropAction::StageItems(ids)
+            }
+        }
         Payload::StagedItems(id, _)
         | Payload::Tag(_, Origin::Staged(id))
         | Payload::Tags(_, Origin::Staged(id))
@@ -479,6 +711,10 @@ fn resolve_query_drop(payload: Payload) -> Result<DropAction, &'static str> {
         Payload::Items(ids) | Payload::StagedItems(_, ids) => {
             Ok(DropAction::AppendQueryIds(ids))
         }
+        Payload::DefItems(defs) => Ok(DropAction::AppendQueryOperands {
+            operands: defs.iter().map(DefDragItem::def_query).collect(),
+            consume_func: false,
+        }),
     }
 }
 
@@ -490,6 +726,10 @@ fn resolve_items_drop(
         Payload::Items(ids) | Payload::StagedItems(_, ids) => {
             Ok(DropAction::ApplyQueryToItems(ids))
         }
+        Payload::DefItems(defs) => match def_items_editable_tags(&defs) {
+            Some(tags) => Ok(DropAction::AttachTags { target, tags }),
+            None => Err("Type はアイテムに付与できません"),
+        },
         Payload::Tag(tag, _) => Ok(DropAction::AttachTags {
             target,
             tags: vec![tag],
@@ -503,6 +743,90 @@ fn resolve_items_drop(
             Ok(DropAction::Noop)
         }
         Payload::Favorite(_) => Err(UNKNOWN_FAVORITE),
+    }
+}
+
+fn resolve_item_target_drop(
+    payload: Payload,
+    target: DropItemTarget,
+) -> Result<DropAction, &'static str> {
+    match target {
+        DropItemTarget::Normal(target_id) => match payload {
+            Payload::Items(ids) | Payload::StagedItems(_, ids) => {
+                if ids.is_empty() || ids.contains(&target_id) {
+                    return Err("同じアイテムへはコピーできません");
+                }
+                Ok(DropAction::DecalItems {
+                    from: ids,
+                    to: target_id,
+                })
+            }
+            other => resolve_items_drop(other, AttachTarget::Drag(target_id)),
+        },
+        DropItemTarget::TagDef { id, tag } => match payload {
+            Payload::Items(ids) | Payload::StagedItems(_, ids) => {
+                if ids.is_empty() || !is_editable(&tag.tag_type()) {
+                    return Err("システム管理タグは付与できません");
+                }
+                Ok(DropAction::AttachTags {
+                    target: AttachTarget::Explicit(ids),
+                    tags: vec![tag],
+                })
+            }
+            Payload::DefItems(defs) => {
+                if !can_decal_defs(&defs, id) {
+                    return Err("定義アイテムへコピーできません");
+                }
+                Ok(DropAction::DecalDefs {
+                    from: defs,
+                    to: DropItemTarget::TagDef { id, tag },
+                })
+            }
+            Payload::Tag(t, _) if id.is_stored() => {
+                Ok(DropAction::AttachTagsToDef {
+                    target: DropItemTarget::TagDef { id, tag },
+                    tags: vec![t],
+                })
+            }
+            Payload::Tags(ts, _) if id.is_stored() => {
+                Ok(DropAction::AttachTagsToDef {
+                    target: DropItemTarget::TagDef { id, tag },
+                    tags: ts,
+                })
+            }
+            Payload::Query(query) => Ok(DropAction::SetQuery(query)),
+            Payload::Favorite(_) => Err(UNKNOWN_FAVORITE),
+            _ => Err("この項目はドロップできません"),
+        },
+        DropItemTarget::TypeDef { id, tag_type } => match payload {
+            Payload::Items(_) | Payload::StagedItems(_, _) => {
+                Err("Type はアイテムに付与できません")
+            }
+            Payload::DefItems(defs) => {
+                if !can_decal_defs(&defs, id) {
+                    return Err("定義アイテムへコピーできません");
+                }
+                Ok(DropAction::DecalDefs {
+                    from: defs,
+                    to: DropItemTarget::TypeDef { id, tag_type },
+                })
+            }
+            Payload::Tag(t, _) if id.is_stored() => {
+                Ok(DropAction::AttachTagsToDef {
+                    target: DropItemTarget::TypeDef { id, tag_type },
+                    tags: vec![t],
+                })
+            }
+            Payload::Tags(ts, _) if id.is_stored() => {
+                Ok(DropAction::AttachTagsToDef {
+                    target: DropItemTarget::TypeDef { id, tag_type },
+                    tags: ts,
+                })
+            }
+            Payload::Query(query) => Ok(DropAction::SetQuery(query)),
+            Payload::Favorite(_) => Err(UNKNOWN_FAVORITE),
+            _ => Err("この項目はドロップできません"),
+        },
     }
 }
 
@@ -556,6 +880,30 @@ fn resolve_side_func_drop(payload: &Payload, func: QueryFunc) -> DropAction {
     }
 }
 
+fn resolve_stage_items_drop(
+    payload: Payload,
+    stage_id: StageId,
+    ids: Vec<ItemId>,
+) -> Result<DropAction, &'static str> {
+    if ids.is_empty() {
+        return Err("コピー先のアイテムがありません");
+    }
+    match payload {
+        Payload::StagedItems(src_stage, _) if src_stage == stage_id => {
+            Err("同じアイテムへはコピーできません")
+        }
+        Payload::Items(from) | Payload::StagedItems(_, from) => {
+            let to: Vec<ItemId> =
+                ids.into_iter().filter(|id| !from.contains(id)).collect();
+            if from.is_empty() || to.is_empty() {
+                return Err("同じアイテムへはコピーできません");
+            }
+            Ok(DropAction::DecalItemList { from, to })
+        }
+        other => resolve_items_drop(other, AttachTarget::Explicit(ids)),
+    }
+}
+
 /// Resolve any `(Payload, Zone)` drop into a pure action and post-drop effects.
 pub fn resolve_drop(
     payload: Payload,
@@ -573,6 +921,9 @@ pub fn resolve_drop(
     let action = match zone {
         Zone::Trash => resolve_trash_drop(payload)?,
         Zone::Stage => resolve_stage_drop(payload),
+        Zone::StageItems { stage_id, ids } => {
+            resolve_stage_items_drop(payload, *stage_id, ids.clone())?
+        }
         Zone::Home => {
             let query = payload_query_with(&payload, &favorite_query)
                 .ok_or(UNKNOWN_FAVORITE)?;
@@ -606,7 +957,9 @@ pub fn resolve_drop(
             _ => DropAction::Noop,
         },
         Zone::Center => resolve_items_drop(payload, AttachTarget::Center)?,
-        Zone::Item(id) => resolve_items_drop(payload, AttachTarget::Drag(*id))?,
+        Zone::Item(target) => {
+            resolve_item_target_drop(payload, target.clone())?
+        }
         Zone::Side => resolve_side_drop(payload, false)?,
         Zone::SideSelected => resolve_side_drop(payload, true)?,
         Zone::SideTypeTab => match extract_cut_types(&payload) {
@@ -647,8 +1000,8 @@ mod tests {
         payload_query_with, resolve_drop, should_auto_clear_finder_drop,
         should_auto_demote_stage_drop, side_filter_drop_target,
         side_tag_drop_action, staged_payload_id, type_tab_preview_text,
-        AttachTarget, DropAction, Origin, Payload, SideTagAction, Zone,
-        UNKNOWN_FAVORITE,
+        AttachTarget, DefDragItem, DropAction, DropItemTarget, Origin, Payload,
+        SideTagAction, Zone, UNKNOWN_FAVORITE,
     };
     use crate::model::query::QueryFunc;
     use crate::model::tags::parse_tag;
@@ -836,7 +1189,7 @@ mod tests {
         assert!(can_accept_drop(&items, &Zone::Center, false));
         assert!(can_accept_drop(
             &query,
-            &Zone::Item(ItemId::Stored(1)),
+            &Zone::Item(DropItemTarget::Normal(ItemId::Stored(1))),
             false
         ));
         assert!(can_accept_drop(&lib_proj, &Zone::Center, false));
@@ -1056,5 +1409,109 @@ mod tests {
         assert!(should_auto_demote_stage_drop(&Zone::Query));
         assert!(!should_auto_clear_finder_drop(&Zone::SideFinder));
         assert!(should_auto_clear_finder_drop(&Zone::Query));
+
+        let def_tag = DefDragItem::Tag {
+            id: ItemId::Stored(10),
+            tag: parse_tag("project:selector").unwrap(),
+        };
+        let def_type = DefDragItem::Type {
+            id: ItemId::Stored(20),
+            tag_type: TagType::from("mood"),
+        };
+        let target_normal = DropItemTarget::Normal(ItemId::Stored(2));
+        let target_tag_self = DropItemTarget::TagDef {
+            id: ItemId::Stored(10),
+            tag: parse_tag("project:selector").unwrap(),
+        };
+        let target_tag_other = DropItemTarget::TagDef {
+            id: ItemId::Stored(11),
+            tag: parse_tag("status:todo").unwrap(),
+        };
+        assert!(can_accept_drop(
+            &Payload::DefItems(vec![def_tag.clone()]),
+            &Zone::Item(target_normal.clone()),
+            false
+        ));
+        assert!(!can_accept_drop(
+            &Payload::DefItems(vec![def_type.clone()]),
+            &Zone::Item(target_normal),
+            false
+        ));
+        assert!(!can_accept_drop(
+            &Payload::DefItems(vec![def_tag.clone()]),
+            &Zone::Item(target_tag_self),
+            false
+        ));
+        assert!(can_accept_drop(
+            &Payload::DefItems(vec![def_tag, def_type]),
+            &Zone::Item(target_tag_other),
+            false
+        ));
+    }
+
+    #[test]
+    fn stage_items_zone_accepts_disjoint_items_and_routes_decal_list() {
+        let i1 = ItemId::Stored(1);
+        let i2 = ItemId::Stored(2);
+        let i3 = ItemId::Stored(3);
+        let z_stage = Zone::StageItems {
+            stage_id: 42,
+            ids: vec![i2, i3],
+        };
+        assert!(can_accept_drop(&Payload::Items(vec![i1]), &z_stage, false));
+        assert!(can_accept_drop(
+            &Payload::Items(vec![i1, i2]),
+            &z_stage,
+            false
+        ));
+        assert!(can_accept_drop(
+            &Payload::StagedItems(99, vec![i1]),
+            &z_stage,
+            false
+        ));
+        assert!(!can_accept_drop(
+            &Payload::StagedItems(42, vec![i1]),
+            &z_stage,
+            false
+        ));
+        assert!(!can_accept_drop(
+            &Payload::Items(vec![i2, i3]),
+            &z_stage,
+            false
+        ));
+        assert!(!can_accept_drop(&Payload::Items(vec![]), &z_stage, false));
+        assert!(should_auto_demote_stage_drop(&z_stage));
+
+        let res = resolve_drop(
+            Payload::StagedItems(99, vec![i1, i2]),
+            &z_stage,
+            QueryFunc::Id,
+            |_| None,
+        )
+        .expect("stage stack-to-stack decal");
+        assert_eq!(
+            res.action,
+            DropAction::DecalItemList {
+                from: vec![i1, i2],
+                to: vec![i3],
+            }
+        );
+        assert_eq!(res.demote_stage, Some(99));
+
+        let tag = parse_tag("project:selector").unwrap();
+        let tag_res = resolve_drop(
+            Payload::Tag(tag.clone(), Origin::Library),
+            &z_stage,
+            QueryFunc::Id,
+            |_| None,
+        )
+        .expect("tag onto stage items");
+        assert_eq!(
+            tag_res.action,
+            DropAction::AttachTags {
+                target: AttachTarget::Explicit(vec![i2, i3]),
+                tags: vec![tag],
+            }
+        );
     }
 }

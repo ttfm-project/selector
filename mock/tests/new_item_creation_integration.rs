@@ -15,11 +15,15 @@ use super::helpers::{descendants, drain, listen, pump, AlwaysConfirm};
 use crate::app::{blocked_by_delete_preview, blocked_by_focus, Msg};
 use crate::model::db::Db;
 use crate::model::new_item::{
-    build_create_spec, creation_menu_items, plan_creation_branches,
-    CreateChoice, CreateExecPlan, PROVISIONAL_ITEM_NAME,
+    build_create_spec, creation_menu_header, creation_menu_items,
+    parse_tag_or_type_input, plan_creation_branches, tag_or_type_mode_for,
+    unwritable_file_notice, validate_branch_dirs, CreateChoice, CreateExecPlan,
+    ParsedTagOrType, TagOrTypeMode, PROVISIONAL_ITEM_NAME,
 };
 use crate::model::preview::load_full_editable_text;
-use crate::model::tags::{id_query, item_path, tag_value};
+use crate::model::tags::{
+    id_query, item_path, tag_definition_query, tag_value, type_definition_query,
+};
 use crate::model::templates::discover_templates_in;
 use crate::test_support::TempHome;
 use crate::ui::items::Items;
@@ -116,16 +120,22 @@ fn star_query_and_parentdir_build_expected_menus_with_templates() {
     assert_eq!(
         star_labels,
         vec![
-            "新規アイテム",
-            "新規テキストファイル",
+            "アイテム",
+            "テキストファイル",
+            "タグ / タイプ",
             "Memo.md",
             "Sheet.csv",
         ]
     );
+    assert_eq!(star_menu[0].choice, CreateChoice::Item);
+    assert_eq!(star_menu[1].choice, CreateChoice::TextFile);
+    assert_eq!(star_menu[2].choice, CreateChoice::TagOrType);
     assert!(!star_menu[0].is_template);
     assert!(!star_menu[1].is_template);
-    assert!(star_menu[2].is_template);
+    assert!(!star_menu[2].is_template);
     assert!(star_menu[3].is_template);
+    assert!(star_menu[4].is_template);
+    assert_eq!(creation_menu_header(&star_branches), "+新規作成");
 
     let target_dir = TempHome::new("parent-menu");
     let query =
@@ -134,13 +144,10 @@ fn star_query_and_parentdir_build_expected_menus_with_templates() {
     let dir_menu = creation_menu_items(&dir_branches, &templates);
     let dir_labels: Vec<&str> =
         dir_menu.iter().map(|m| m.label.as_str()).collect();
+    assert_eq!(dir_labels, vec!["テキストファイル", "Memo.md", "Sheet.csv"]);
     assert_eq!(
-        dir_labels,
-        vec![
-            format!("新規テキストファイル ({})", target_dir.display()),
-            "Memo.md".into(),
-            "Sheet.csv".into(),
-        ]
+        creation_menu_header(&dir_branches),
+        format!("+新規作成 ({})", target_dir.display())
     );
 }
 
@@ -234,16 +241,199 @@ fn creation_executes_item_itemfile_template_and_parentdir_flows() {
 
 #[test]
 fn uncreatable_queries_reject_definitions_wildcards_and_syntax_errors() {
-    for q in ["tag:*", "type:*", "type:tag", "type:type"] {
+    let tag_branches = plan_creation_branches("tag:*").unwrap();
+    let tag_menu = creation_menu_items(&tag_branches, &[]);
+    assert_eq!(
+        tag_menu
+            .iter()
+            .map(|m| m.label.as_str())
+            .collect::<Vec<_>>(),
+        vec!["タグ / タイプ"]
+    );
+    assert_eq!(tag_or_type_mode_for(&tag_branches), TagOrTypeMode::TagOnly);
+
+    let type_branches = plan_creation_branches("type:*").unwrap();
+    let type_menu = creation_menu_items(&type_branches, &[]);
+    assert_eq!(
+        type_menu
+            .iter()
+            .map(|m| m.label.as_str())
+            .collect::<Vec<_>>(),
+        vec!["タグ / タイプ"]
+    );
+    assert_eq!(
+        tag_or_type_mode_for(&type_branches),
+        TagOrTypeMode::TypeOnly
+    );
+
+    for q in [
+        "type:tag",
+        "type:type",
+        "parentdir:\"/tmp/*\"",
+        "path:\"/tmp/*\"",
+        "tag:* & path:\"/tmp/a.txt\"",
+        "type:* & parentdir:\"/tmp\"",
+        "item_kind:tag & item_kind:file",
+        "is_dir:true",
+        "item_id:5",
+    ] {
         let branches = plan_creation_branches(q).unwrap();
         assert!(
             creation_menu_items(&branches, &[]).is_empty(),
             "query {q} must not allow creation"
         );
     }
-    let wildcard = plan_creation_branches("parentdir:\"/tmp/*\"").unwrap();
-    assert!(creation_menu_items(&wildcard, &[]).is_empty());
     assert!(plan_creation_branches("a:1 &").is_err());
+}
+
+#[test]
+fn query_filters_creation_kinds_and_templates_end_to_end() {
+    let tpl_dir = TempHome::new("tpl-filter-ext");
+    fs::write(tpl_dir.join("Note.md"), "# Note\n").unwrap();
+    fs::write(tpl_dir.join("Blank.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+    let templates = discover_templates_in(&tpl_dir);
+
+    let path_branches =
+        plan_creation_branches("path:\"/tmp/dir/a.txt\"").unwrap();
+    assert_eq!(
+        creation_menu_items(&path_branches, &templates)
+            .iter()
+            .map(|m| m.label.as_str())
+            .collect::<Vec<_>>(),
+        vec!["テキストファイル", "Blank.png", "Note.md"]
+    );
+
+    let ext_branches = plan_creation_branches("extension:md").unwrap();
+    assert_eq!(
+        creation_menu_items(&ext_branches, &templates)
+            .iter()
+            .map(|m| m.label.as_str())
+            .collect::<Vec<_>>(),
+        vec!["テキストファイル", "Note.md"]
+    );
+
+    let item_branches = plan_creation_branches("item_kind:item").unwrap();
+    assert_eq!(
+        creation_menu_items(&item_branches, &templates)
+            .iter()
+            .map(|m| m.label.as_str())
+            .collect::<Vec<_>>(),
+        vec!["アイテム"]
+    );
+
+    let tag_branches = plan_creation_branches("item_kind:tag").unwrap();
+    assert_eq!(
+        creation_menu_items(&tag_branches, &templates)
+            .iter()
+            .map(|m| m.label.as_str())
+            .collect::<Vec<_>>(),
+        vec!["タグ / タイプ"]
+    );
+    assert_eq!(tag_or_type_mode_for(&tag_branches), TagOrTypeMode::TagOnly);
+
+    let type_branches = plan_creation_branches("item_kind:type").unwrap();
+    assert_eq!(
+        creation_menu_items(&type_branches, &templates)
+            .iter()
+            .map(|m| m.label.as_str())
+            .collect::<Vec<_>>(),
+        vec!["タグ / タイプ"]
+    );
+    assert_eq!(
+        tag_or_type_mode_for(&type_branches),
+        TagOrTypeMode::TypeOnly
+    );
+
+    let or_branches =
+        plan_creation_branches("parentdir:\"/tmp/dir\" | type:*").unwrap();
+    assert_eq!(
+        creation_menu_items(&or_branches, &[])
+            .iter()
+            .map(|m| m.label.as_str())
+            .collect::<Vec<_>>(),
+        vec!["テキストファイル", "タグ / タイプ"]
+    );
+}
+
+#[test]
+fn unwritable_parentdir_reports_notice_and_keeps_other_or_branch() {
+    let mut ro = plan_creation_branches("parentdir:\"/ro/dir\"").unwrap();
+    validate_branch_dirs(&mut ro, |_| Err("書き込み権限がありません"));
+    assert!(creation_menu_items(&ro, &[]).is_empty());
+    assert_eq!(
+        unwritable_file_notice(&ro).as_deref(),
+        Some("書き込み権限がありません")
+    );
+
+    let mut mixed =
+        plan_creation_branches("parentdir:\"/ro/dir\" | parentdir:\"/rw/dir\"")
+            .unwrap();
+    validate_branch_dirs(&mut mixed, |dir| {
+        if dir == std::path::Path::new("/ro/dir") {
+            Err("書き込み権限がありません")
+        } else {
+            Ok(())
+        }
+    });
+    assert_eq!(
+        creation_menu_items(&mixed, &[])
+            .iter()
+            .map(|m| m.label.as_str())
+            .collect::<Vec<_>>(),
+        vec!["テキストファイル"]
+    );
+    assert_eq!(unwritable_file_notice(&mixed), None);
+}
+
+#[test]
+fn tag_and_type_definitions_can_be_created_with_inherited_tags() {
+    let db = Db::with_samples().unwrap();
+    let branches = plan_creation_branches("tag:* & group:ui").unwrap();
+    let mode = tag_or_type_mode_for(&branches);
+    let parsed_tag = parse_tag_or_type_input("project:newtag", mode).unwrap();
+    let ParsedTagOrType::Tag(tag) = parsed_tag else {
+        panic!("expected tag definition");
+    };
+    assert!(db.create_tag(&tag).unwrap());
+    let mut prompt = AlwaysConfirm;
+    let opts = WriteOptions::interactive().on_confirm(ConfirmMode::Never);
+    db.edit_with_options(
+        &tag_definition_query(&tag),
+        Some("group:ui"),
+        QueryType::Tag,
+        opts.clone(),
+        &mut prompt,
+    )
+    .unwrap();
+    let found_tag = db.find_tag_item(&tag).expect("created tag item");
+    assert!(found_tag
+        .tags
+        .entries
+        .iter()
+        .any(|e| e.typed_tag == TypedTag::new("group", "ui")));
+
+    let type_branches = plan_creation_branches("type:* & group:ui").unwrap();
+    let type_mode = tag_or_type_mode_for(&type_branches);
+    let ParsedTagOrType::Type(new_type) =
+        parse_tag_or_type_input("newtype", type_mode).unwrap()
+    else {
+        panic!("expected type definition");
+    };
+    assert!(db.create_type(&new_type).unwrap());
+    db.edit_with_options(
+        &type_definition_query(&new_type),
+        Some("group:ui"),
+        QueryType::Tag,
+        opts,
+        &mut prompt,
+    )
+    .unwrap();
+    let found_type = db.find_type_item(&new_type).expect("created type item");
+    assert!(found_type
+        .tags
+        .entries
+        .iter()
+        .any(|e| e.typed_tag == TypedTag::new("group", "ui")));
 }
 
 #[test]

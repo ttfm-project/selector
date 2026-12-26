@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::rc::Rc;
+use std::time::Duration;
 
 use relm4::gtk;
 use relm4::gtk::gdk;
@@ -10,7 +11,7 @@ use ttfm::types::{ItemId, SType};
 use ttfm::{Item, ItemKind, Origin, TypedTag};
 
 use super::helpers::{
-    descendants, drain, has_named as find_named, listen, named,
+    descendants, drain, has_named as find_named, listen, named, pump,
 };
 use crate::app::{
     blocked_by_delete_preview, copy_image_to_clipboard, focus_key_action,
@@ -464,8 +465,8 @@ fn focus_preview_persistence_and_prev_next_navigation() {
 
         assert_eq!(prev.valign(), gtk::Align::Fill);
         assert_eq!(next.valign(), gtk::Align::Fill);
-        assert_eq!(prev.margin_top(), 64);
-        assert_eq!(prev.margin_bottom(), 64);
+        assert_eq!(prev.margin_top(), 0);
+        assert_eq!(prev.margin_bottom(), 0);
         assert_eq!(prev.margin_start(), 0);
         assert_eq!(next.margin_end(), 0);
 
@@ -473,6 +474,31 @@ fn focus_preview_persistence_and_prev_next_navigation() {
             .into_iter()
             .find(|w| w.has_css_class("focus-dimmer"))
             .expect("focus dimmer");
+        pump(Duration::from_millis(30));
+        let dim_h = dimmer.height();
+        let expected_h = crate::model::preview::side_nav_height(dim_h) as f32;
+        assert!(dim_h > 0);
+        let prev_bounds = prev.compute_bounds(&dimmer).expect("prev bounds");
+        let next_bounds = next.compute_bounds(&dimmer).expect("next bounds");
+        assert!(
+            (prev_bounds.height() - expected_h).abs() <= 1.5,
+            "prev bounds height {} vs expected {} (dim_h={dim_h})",
+            prev_bounds.height(),
+            expected_h
+        );
+        assert!(
+            (next_bounds.height() - expected_h).abs() <= 1.5,
+            "next bounds height {} vs expected {} (dim_h={dim_h})",
+            next_bounds.height(),
+            expected_h
+        );
+        let expected_y = (dim_h as f32 - prev_bounds.height()) * 0.5;
+        assert!(
+            (prev_bounds.y() - expected_y).abs() <= 1.5,
+            "prev y {} vs expected {}",
+            prev_bounds.y(),
+            expected_y
+        );
         let emit_scroll = |w: &gtk::Widget, dy: f64| {
             let c = w.observe_controllers();
             let sc = (0..c.n_items())

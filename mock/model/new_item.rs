@@ -1,11 +1,15 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use relm4::gtk::gio;
+use relm4::gtk::prelude::FileExt;
 use ttfm::query::{BasicOp, ComparisonOp, Operand};
 use ttfm::types::SType;
 use ttfm::{QueryNode, TagType, TypedTag};
 
 use super::rank_adjust::CREATED_ITEM_RANK;
-use super::tags::{escape_ttql_quoted, is_editable, tag_text};
+use super::tags::{
+    definable_tag, definable_type, escape_ttql_quoted, is_editable, tag_text,
+};
 use super::templates::OsTemplate;
 
 pub const PROVISIONAL_ITEM_NAME: &str = "_new_ttfm_item";
@@ -14,10 +18,24 @@ pub const PROVISIONAL_ITEM_NAME: &str = "_new_ttfm_item";
 pub enum CreateChoice {
     Item,
     TextFile,
+    TagOrType,
     Template(OsTemplate),
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TagOrTypeMode {
+    Either,
+    TagOnly,
+    TypeOnly,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ParsedTagOrType {
+    Type(TagType),
+    Tag(TypedTag),
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct CreationBranch {
     pub label: String,
     pub parentdir: Option<PathBuf>,
@@ -26,10 +44,79 @@ pub struct CreationBranch {
     pub has_rank: bool,
     pub default_name: Option<String>,
     pub tags: Vec<TypedTag>,
+    pub extra_def_tags: Vec<TypedTag>,
     pub uncreatable_reason: Option<String>,
+    pub dir_unwritable_reason: Option<String>,
+    pub allow_item: bool,
+    pub allow_text_file: bool,
+    pub allow_templates: bool,
+    pub allow_tag_def: bool,
+    pub allow_type_def: bool,
     stem_hint: Option<String>,
     ext_hint: Option<String>,
     parentdir_conflict: bool,
+}
+
+impl Default for CreationBranch {
+    fn default() -> Self {
+        Self {
+            label: String::new(),
+            parentdir: None,
+            has_itemdata: false,
+            has_itemfile_type: false,
+            has_rank: false,
+            default_name: None,
+            tags: Vec::new(),
+            extra_def_tags: Vec::new(),
+            uncreatable_reason: None,
+            dir_unwritable_reason: None,
+            allow_item: true,
+            allow_text_file: true,
+            allow_templates: true,
+            allow_tag_def: true,
+            allow_type_def: true,
+            stem_hint: None,
+            ext_hint: None,
+            parentdir_conflict: false,
+        }
+    }
+}
+
+impl CreationBranch {
+    fn set_file_only(&mut self) {
+        self.allow_item = false;
+        self.allow_tag_def = false;
+        self.allow_type_def = false;
+    }
+
+    fn set_item_only(&mut self) {
+        self.allow_text_file = false;
+        self.allow_templates = false;
+        self.allow_tag_def = false;
+        self.allow_type_def = false;
+    }
+
+    fn set_tag_def_only(&mut self) {
+        self.allow_item = false;
+        self.allow_text_file = false;
+        self.allow_templates = false;
+        self.allow_type_def = false;
+    }
+
+    fn set_type_def_only(&mut self) {
+        self.allow_item = false;
+        self.allow_text_file = false;
+        self.allow_templates = false;
+        self.allow_tag_def = false;
+    }
+
+    fn any_allowed(&self) -> bool {
+        self.allow_item
+            || self.allow_text_file
+            || self.allow_templates
+            || self.allow_tag_def
+            || self.allow_type_def
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,14 +154,82 @@ fn merge_tag(target: &mut Vec<TypedTag>, tag: TypedTag) {
     }
 }
 
+fn apply_parentdir_path(branch: &mut CreationBranch, path: PathBuf) {
+    match &branch.parentdir {
+        Some(existing) if *existing != path => {
+            branch.parentdir_conflict = true;
+            reject(branch, "複数の異なる parentdir 条件が指定されています");
+        }
+        _ => branch.parentdir = Some(path),
+    }
+}
+
 fn apply_tag_constraint(branch: &mut CreationBranch, tag: TypedTag) {
     let ty = tag.tag_type();
     let val = tag.as_str();
     match ty {
-        TagType::Base(SType::TypedTag | SType::Type) => {
-            reject(branch, "定義クエリからは新規作成できません");
+        TagType::Base(SType::TypedTag) => {
+            branch.set_tag_def_only();
+            if val != "*" && !has_glob_meta(&val) && !val.is_empty() {
+                match definable_tag(&val) {
+                    Ok(def) => branch.default_name = Some(def.to_string()),
+                    Err(_) => {
+                        reject(branch, "このタグ定義は新規作成できません");
+                    }
+                }
+            }
+        }
+        TagType::Base(SType::Type) => {
+            branch.set_type_def_only();
+            if val != "*" && !has_glob_meta(&val) && !val.is_empty() {
+                match definable_type(&val) {
+                    Ok(def) => branch.default_name = Some(def.to_string()),
+                    Err(_) => {
+                        reject(branch, "組み込みの Type は作成できません");
+                    }
+                }
+            }
+        }
+        TagType::Base(SType::ItemKind) => {
+            match val.trim().to_ascii_lowercase().as_str() {
+                "item" => branch.set_item_only(),
+                "file" => branch.set_file_only(),
+                "tag" => branch.set_tag_def_only(),
+                "type" => branch.set_type_def_only(),
+                _ => {
+                    reject(branch, "この item_kind からは新規作成できません");
+                }
+            }
+        }
+        TagType::Base(SType::IsDir) => {
+            match val.trim().to_ascii_lowercase().as_str() {
+                "true" => reject(branch, "ディレクトリは新規作成できません"),
+                "false" => branch.set_file_only(),
+                _ => reject(branch, "この is_dir 条件からは作成できません"),
+            }
+        }
+        TagType::Base(SType::Origin) => {
+            match val.trim().to_ascii_lowercase().as_str() {
+                "file" => branch.set_file_only(),
+                "user" => {}
+                "builtin" | "plugin" => reject(
+                    branch,
+                    "組み込み・プラグインのアイテムは新規作成できません",
+                ),
+                _ => reject(branch, "この origin 条件からは作成できません"),
+            }
+        }
+        TagType::Base(
+            SType::ItemId
+            | SType::Size
+            | SType::Hash
+            | SType::Filelink
+            | SType::Definition,
+        ) => {
+            reject(branch, "この条件からは新規作成できません");
         }
         TagType::Base(SType::Parentdir) => {
+            branch.set_file_only();
             if has_glob_meta(&val) {
                 reject(
                     branch,
@@ -87,22 +242,37 @@ fn apply_tag_constraint(branch: &mut CreationBranch, tag: TypedTag) {
                 reject(branch, "絶対パスの parentdir のみ作成できます");
                 return;
             }
-            match &branch.parentdir {
-                Some(existing) if *existing != path => {
-                    branch.parentdir_conflict = true;
-                    reject(
-                        branch,
-                        "複数の異なる parentdir 条件が指定されています",
-                    );
-                }
-                _ => branch.parentdir = Some(path),
+            apply_parentdir_path(branch, path);
+        }
+        TagType::Base(SType::Path) => {
+            branch.set_file_only();
+            let path = PathBuf::from(&val);
+            if has_glob_meta(&val) || !path.is_absolute() {
+                reject(branch, "この path 条件からは新規作成できません");
+                return;
             }
+            let Some(parent) = path.parent() else {
+                reject(branch, "この path 条件からは新規作成できません");
+                return;
+            };
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                reject(branch, "この path 条件からは新規作成できません");
+                return;
+            };
+            apply_parentdir_path(branch, parent.to_path_buf());
+            branch.default_name = Some(name.to_string());
         }
         TagType::Base(SType::Itemdata) => {
             branch.has_itemdata = true;
+            branch.set_file_only();
+            branch.allow_templates = false;
         }
-        TagType::Base(SType::ItemfileType) => {
+        TagType::Base(SType::Itemfile | SType::ItemfileType) => {
             branch.has_itemfile_type = true;
+            branch.set_file_only();
+        }
+        TagType::Base(SType::Mtime) => {
+            branch.set_file_only();
         }
         TagType::Base(SType::Rank) => {
             branch.has_rank = true;
@@ -111,29 +281,31 @@ fn apply_tag_constraint(branch: &mut CreationBranch, tag: TypedTag) {
             }
         }
         TagType::Base(SType::Filename) => {
+            branch.set_file_only();
             if !has_glob_meta(&val) && !val.is_empty() {
                 branch.default_name = Some(val);
             }
         }
         TagType::Base(SType::Name) => {
-            if !has_glob_meta(&val)
-                && !val.is_empty()
-                && branch.default_name.is_none()
-            {
-                branch.default_name = Some(val);
+            if !has_glob_meta(&val) && !val.is_empty() {
+                if branch.default_name.is_none() {
+                    branch.default_name = Some(val);
+                }
+                merge_tag(&mut branch.extra_def_tags, tag);
             }
         }
         TagType::Base(SType::Stem) => {
+            branch.set_file_only();
             if !has_glob_meta(&val) && !val.is_empty() {
                 branch.stem_hint = Some(val);
             }
         }
         TagType::Base(SType::Extension) => {
+            branch.set_file_only();
             if !has_glob_meta(&val) && !val.is_empty() {
                 branch.ext_hint = Some(val);
             }
         }
-        TagType::Base(SType::Path) => {}
         _ => {
             if is_editable(&ty) && !has_glob_meta(&val) {
                 merge_tag(&mut branch.tags, tag);
@@ -150,6 +322,9 @@ fn merge_branch(
     if out.uncreatable_reason.is_none() {
         out.uncreatable_reason = right.uncreatable_reason.clone();
     }
+    if out.dir_unwritable_reason.is_none() {
+        out.dir_unwritable_reason = right.dir_unwritable_reason.clone();
+    }
     if out.parentdir_conflict || right.parentdir_conflict {
         out.parentdir_conflict = true;
     }
@@ -164,6 +339,11 @@ fn merge_branch(
     out.has_itemdata |= right.has_itemdata;
     out.has_itemfile_type |= right.has_itemfile_type;
     out.has_rank |= right.has_rank;
+    out.allow_item &= right.allow_item;
+    out.allow_text_file &= right.allow_text_file;
+    out.allow_templates &= right.allow_templates;
+    out.allow_tag_def &= right.allow_tag_def;
+    out.allow_type_def &= right.allow_type_def;
     if out.default_name.is_none() {
         out.default_name = right.default_name.clone();
     }
@@ -175,6 +355,9 @@ fn merge_branch(
     }
     for tag in &right.tags {
         merge_tag(&mut out.tags, tag.clone());
+    }
+    for tag in &right.extra_def_tags {
+        merge_tag(&mut out.extra_def_tags, tag.clone());
     }
     out
 }
@@ -265,6 +448,12 @@ fn finalize_branch(mut branch: CreationBranch) -> CreationBranch {
             _ => None,
         };
     }
+    if !branch.any_allowed() {
+        reject(
+            &mut branch,
+            "現在のクエリ条件を満たすアイテムは作成できません",
+        );
+    }
     let mut parts = Vec::new();
     if let Some(dir) = &branch.parentdir {
         parts.push(dir.display().to_string());
@@ -278,6 +467,178 @@ fn finalize_branch(mut branch: CreationBranch) -> CreationBranch {
         parts.join(" & ")
     };
     branch
+}
+
+/// Check whether `dir` exists and is writable by the effective user.
+pub fn check_dir_writable(dir: &Path) -> Result<(), &'static str> {
+    if !dir.is_dir() {
+        return Err("ディレクトリが存在しません");
+    }
+    let info = gio::File::for_path(dir).query_info(
+        "access::can-write",
+        gio::FileQueryInfoFlags::NONE,
+        gio::Cancellable::NONE,
+    );
+    let Ok(info) = info else {
+        return Err("書き込み権限を確認できません");
+    };
+    if info.has_attribute("access::can-write") {
+        if info.boolean("access::can-write") {
+            return Ok(());
+        }
+        return Err("書き込み権限がありません");
+    }
+    // Fallback when filesystem does not expose access::can-write attribute.
+    let Ok(meta) = std::fs::metadata(dir) else {
+        return Err("書き込み権限を確認できません");
+    };
+    if meta.permissions().readonly() {
+        return Err("書き込み権限がありません");
+    }
+    Ok(())
+}
+
+/// Validate directory writability on every creatable branch with `parentdir`.
+pub fn validate_branch_dirs(
+    branches: &mut [CreationBranch],
+    check_dir: impl Fn(&Path) -> Result<(), &'static str>,
+) {
+    for branch in branches {
+        if branch.uncreatable_reason.is_some() {
+            continue;
+        }
+        let Some(dir) = branch.parentdir.as_deref() else {
+            continue;
+        };
+        if let Err(reason) = check_dir(dir) {
+            branch.allow_text_file = false;
+            branch.allow_templates = false;
+            branch.dir_unwritable_reason = Some(reason.to_string());
+            branch.uncreatable_reason = Some(reason.to_string());
+        }
+    }
+}
+
+/// Collect inherited tags for Tag/Type definition creation (including `name:`).
+pub fn def_inherited_tags(branch: &CreationBranch) -> Vec<TypedTag> {
+    let mut out = branch.tags.clone();
+    for tag in &branch.extra_def_tags {
+        merge_tag(&mut out, tag.clone());
+    }
+    out
+}
+
+/// Parse a single-line Tag/Type definition input under `mode`.
+pub fn parse_tag_or_type_input(
+    raw: &str,
+    mode: TagOrTypeMode,
+) -> Result<ParsedTagOrType, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Type 名または Type:Label を入力してください");
+    }
+    match trimmed.split_once(':') {
+        None => {
+            if mode == TagOrTypeMode::TagOnly {
+                return Err(
+                    "このクエリでは Type:Label 形式でタグ定義を入力してください",
+                );
+            }
+            definable_type(trimmed).map(ParsedTagOrType::Type)
+        }
+        Some((type_part, label_part)) if label_part.trim().is_empty() => {
+            if mode == TagOrTypeMode::TagOnly {
+                return Err(
+                    "このクエリでは Type:Label 形式でタグ定義を入力してください",
+                );
+            }
+            definable_type(type_part).map(ParsedTagOrType::Type)
+        }
+        Some(_) => {
+            if mode == TagOrTypeMode::TypeOnly {
+                return Err("このクエリでは Type 名のみ入力してください");
+            }
+            definable_tag(trimmed).map(ParsedTagOrType::Tag)
+        }
+    }
+}
+
+/// Filter existing Type names before `:` is entered in the Tag/Type dialog.
+pub fn filter_create_type_candidates(
+    all_types: &[String],
+    raw_input: &str,
+) -> Vec<String> {
+    if raw_input.contains(':') {
+        return Vec::new();
+    }
+    let needle = raw_input.trim().to_ascii_lowercase();
+    let mut prefix_hits = Vec::new();
+    let mut other_hits = Vec::new();
+    for name in all_types {
+        let lower = name.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            continue;
+        }
+        if !needle.is_empty() && !lower.contains(&needle) {
+            continue;
+        }
+        if prefix_hits.contains(&lower) || other_hits.contains(&lower) {
+            continue;
+        }
+        if !needle.is_empty() && lower.starts_with(&needle) {
+            prefix_hits.push(lower);
+        } else {
+            other_hits.push(lower);
+        }
+    }
+    prefix_hits.sort();
+    other_hits.sort();
+    prefix_hits.extend(other_hits);
+    prefix_hits
+}
+
+/// Determine whether Tag/Type creation allows tags, types, or both.
+pub fn tag_or_type_mode_for(branches: &[CreationBranch]) -> TagOrTypeMode {
+    let mut allow_tag = false;
+    let mut allow_type = false;
+    for branch in branches {
+        if branch.uncreatable_reason.is_some() {
+            continue;
+        }
+        allow_tag |= branch.allow_tag_def;
+        allow_type |= branch.allow_type_def;
+    }
+    match (allow_tag, allow_type) {
+        (true, false) => TagOrTypeMode::TagOnly,
+        (false, true) => TagOrTypeMode::TypeOnly,
+        _ => TagOrTypeMode::Either,
+    }
+}
+
+/// Format the floating creation menu header label for `branches`.
+pub fn creation_menu_header(branches: &[CreationBranch]) -> String {
+    let Some(first) = branches.first() else {
+        return "+新規作成".to_string();
+    };
+    let Some(dir) = first.parentdir.as_deref() else {
+        return "+新規作成".to_string();
+    };
+    let all_same = branches.iter().all(|b| b.parentdir.as_deref() == Some(dir));
+    if all_same {
+        format!("+新規作成 ({})", dir.display())
+    } else {
+        "+新規作成".to_string()
+    }
+}
+
+/// Return the unwritable directory reason when no creation items remain.
+pub fn unwritable_file_notice(branches: &[CreationBranch]) -> Option<String> {
+    if branches.iter().any(|b| b.uncreatable_reason.is_none()) {
+        return None;
+    }
+    branches
+        .iter()
+        .find_map(|b| b.dir_unwritable_reason.clone())
 }
 
 /// Parse a committed TTQL query into per-OR-branch item creation plans.
@@ -298,6 +659,19 @@ pub fn plan_creation_branches(
     Ok(branches)
 }
 
+fn template_matches_ext(tpl: &OsTemplate, ext_hint: Option<&str>) -> bool {
+    let Some(ext) = ext_hint.map(|e| e.trim_start_matches('.')) else {
+        return true;
+    };
+    if ext.is_empty() {
+        return true;
+    }
+    tpl.path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+}
+
 /// Return true if `branch` accepts the requested `choice`.
 pub fn branch_supports_choice(
     branch: &CreationBranch,
@@ -307,13 +681,15 @@ pub fn branch_supports_choice(
         return false;
     }
     match choice {
-        CreateChoice::Item => {
-            branch.parentdir.is_none()
-                && !branch.has_itemdata
-                && !branch.has_itemfile_type
+        CreateChoice::Item => branch.allow_item,
+        CreateChoice::TextFile => branch.allow_text_file,
+        CreateChoice::TagOrType => {
+            branch.allow_tag_def || branch.allow_type_def
         }
-        CreateChoice::TextFile => true,
-        CreateChoice::Template(_) => !branch.has_itemdata,
+        CreateChoice::Template(tpl) => {
+            branch.allow_templates
+                && template_matches_ext(tpl, branch.ext_hint.as_deref())
+        }
     }
 }
 
@@ -322,59 +698,27 @@ pub fn creation_menu_items(
     branches: &[CreationBranch],
     templates: &[OsTemplate],
 ) -> Vec<CreationMenuItem> {
-    let creatable: Vec<&CreationBranch> = branches
-        .iter()
-        .filter(|b| b.uncreatable_reason.is_none())
-        .collect();
-    if creatable.is_empty() {
-        return Vec::new();
-    }
-    let all_parentdir = creatable.iter().all(|b| b.parentdir.is_some());
-    let any_itemfile_mode = creatable.iter().any(|b| {
-        b.parentdir.is_none() && (b.has_itemdata || b.has_itemfile_type)
-    });
-    let allow_templates = creatable.iter().any(|b| !b.has_itemdata);
     let mut items = Vec::new();
-
-    if all_parentdir {
-        let dir_label = if creatable.len() == 1 {
-            creatable[0]
-                .parentdir
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "選択先".into())
-        } else {
-            "選択先".into()
-        };
-        items.push(CreationMenuItem {
-            label: format!("新規テキストファイル ({dir_label})"),
-            choice: CreateChoice::TextFile,
-            is_template: false,
-        });
-    } else if any_itemfile_mode {
-        items.push(CreationMenuItem {
-            label: "新規テキストファイル".into(),
-            choice: CreateChoice::TextFile,
-            is_template: false,
-        });
-    } else {
-        items.push(CreationMenuItem {
-            label: "新規アイテム".into(),
-            choice: CreateChoice::Item,
-            is_template: false,
-        });
-        items.push(CreationMenuItem {
-            label: "新規テキストファイル".into(),
-            choice: CreateChoice::TextFile,
-            is_template: false,
-        });
+    let builtins = [
+        (CreateChoice::Item, "アイテム"),
+        (CreateChoice::TextFile, "テキストファイル"),
+        (CreateChoice::TagOrType, "タグ / タイプ"),
+    ];
+    for (choice, label) in builtins {
+        if branches.iter().any(|b| branch_supports_choice(b, &choice)) {
+            items.push(CreationMenuItem {
+                label: label.to_string(),
+                choice,
+                is_template: false,
+            });
+        }
     }
-
-    if allow_templates {
-        for tpl in templates {
+    for tpl in templates {
+        let choice = CreateChoice::Template(tpl.clone());
+        if branches.iter().any(|b| branch_supports_choice(b, &choice)) {
             items.push(CreationMenuItem {
                 label: tpl.display_name.clone(),
-                choice: CreateChoice::Template(tpl.clone()),
+                choice,
                 is_template: true,
             });
         }
@@ -452,7 +796,7 @@ pub fn build_create_spec(
                 edit: join_edit_parts(parts),
             }
         }
-        (CreateChoice::Item, _) => {
+        (CreateChoice::Item | CreateChoice::TagOrType, _) => {
             let mut parts = vec![format_name_tag(effective_name)];
             parts.extend(default_rank);
             parts.extend(inherited);
@@ -471,7 +815,9 @@ pub fn default_name_for_choice(
 ) -> String {
     match choice {
         CreateChoice::Template(tpl) => tpl.filename.clone(),
-        CreateChoice::Item | CreateChoice::TextFile => {
+        CreateChoice::Item
+        | CreateChoice::TextFile
+        | CreateChoice::TagOrType => {
             branch.default_name.clone().unwrap_or_default()
         }
     }
@@ -573,7 +919,7 @@ mod tests {
         let branches = plan_creation_branches("itemfile_type:gztext").unwrap();
         let menu = creation_menu_items(&branches, &[sample_tpl()]);
         let labels: Vec<&str> = menu.iter().map(|m| m.label.as_str()).collect();
-        assert_eq!(labels, vec!["新規テキストファイル", "My Note.md"]);
+        assert_eq!(labels, vec!["テキストファイル", "My Note.md"]);
     }
 
     #[test]
@@ -581,6 +927,172 @@ mod tests {
         let branches = plan_creation_branches("itemdata:hello").unwrap();
         let menu = creation_menu_items(&branches, &[sample_tpl()]);
         let labels: Vec<&str> = menu.iter().map(|m| m.label.as_str()).collect();
-        assert_eq!(labels, vec!["新規テキストファイル"]);
+        assert_eq!(labels, vec!["テキストファイル"]);
+    }
+
+    #[test]
+    fn parse_tag_or_type_input_splits_type_and_tag_by_colon() {
+        assert_eq!(
+            parse_tag_or_type_input("Mood", TagOrTypeMode::Either),
+            Ok(ParsedTagOrType::Type(TagType::from("mood")))
+        );
+        assert_eq!(
+            parse_tag_or_type_input("mood:", TagOrTypeMode::Either),
+            Ok(ParsedTagOrType::Type(TagType::from("mood")))
+        );
+        assert_eq!(
+            parse_tag_or_type_input("Project:alpha", TagOrTypeMode::Either),
+            Ok(ParsedTagOrType::Tag(TypedTag::new("project", "alpha")))
+        );
+        assert!(
+            parse_tag_or_type_input("mood", TagOrTypeMode::TagOnly).is_err()
+        );
+        assert!(
+            parse_tag_or_type_input("mood:calm", TagOrTypeMode::TypeOnly)
+                .is_err()
+        );
+        assert!(parse_tag_or_type_input("   ", TagOrTypeMode::Either).is_err());
+        assert!(parse_tag_or_type_input("size", TagOrTypeMode::Either).is_err());
+        assert!(
+            parse_tag_or_type_input("size:10", TagOrTypeMode::Either).is_err()
+        );
+    }
+
+    #[test]
+    fn filter_create_type_candidates_stops_after_colon_and_sorts_prefixes() {
+        let all = vec![
+            "status".to_string(),
+            "alpha_project".to_string(),
+            "project".to_string(),
+            "Project".to_string(),
+            "priority".to_string(),
+        ];
+        assert_eq!(
+            filter_create_type_candidates(&all, "pr"),
+            vec!["priority", "project", "alpha_project"]
+        );
+        assert_eq!(
+            filter_create_type_candidates(&all, "pro"),
+            vec!["project", "alpha_project"]
+        );
+        assert!(filter_create_type_candidates(&all, "project:").is_empty());
+        assert!(filter_create_type_candidates(&all, "project:a").is_empty());
+    }
+
+    #[test]
+    fn file_def_and_system_constraints_narrow_capabilities() {
+        let tpl_md = sample_tpl();
+        let tpl_png = OsTemplate {
+            display_name: "Blank.png".into(),
+            filename: "Blank.png".into(),
+            path: PathBuf::from("/tmp/tpl/Blank.png"),
+        };
+        let tpls = [tpl_md, tpl_png];
+
+        let path_ok =
+            plan_creation_branches("path:\"/tmp/d/note.md\"").unwrap();
+        assert_eq!(path_ok[0].parentdir, Some(PathBuf::from("/tmp/d")));
+        assert_eq!(path_ok[0].default_name.as_deref(), Some("note.md"));
+        assert!(!path_ok[0].allow_item);
+        assert!(!path_ok[0].allow_tag_def);
+        assert!(!path_ok[0].allow_type_def);
+        assert!(path_ok[0].allow_text_file);
+
+        let ext = plan_creation_branches("extension:md").unwrap();
+        assert_eq!(
+            creation_menu_items(&ext, &tpls)
+                .iter()
+                .map(|m| m.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["テキストファイル", "My Note.md"]
+        );
+
+        let is_file = plan_creation_branches("is_dir:false").unwrap();
+        assert!(!is_file[0].allow_item);
+        assert!(is_file[0].allow_text_file);
+        assert!(!is_file[0].allow_tag_def);
+
+        let origin_file = plan_creation_branches("origin:file").unwrap();
+        assert!(!origin_file[0].allow_item);
+        assert!(origin_file[0].allow_text_file);
+
+        for bad in [
+            "path:\"relative/a.txt\"",
+            "path:\"/tmp/*\"",
+            "origin:builtin",
+            "origin:plugin",
+            "size:10",
+            "hash:abc",
+            "filelink:1",
+            "definition:foo",
+            "item_kind:unknown",
+            "tag:size:10",
+            "type:size",
+            "tag:* & type:*",
+            "mtime:1700000000 & tag:*",
+            "itemfile:\"/tmp/a\" & item_kind:item",
+        ] {
+            let branches = plan_creation_branches(bad).unwrap();
+            assert!(
+                creation_menu_items(&branches, &tpls).is_empty(),
+                "{bad} must be uncreatable"
+            );
+        }
+
+        let concrete_tag =
+            plan_creation_branches("tag:\"project:demo\"").unwrap();
+        assert_eq!(
+            concrete_tag[0].default_name.as_deref(),
+            Some("project:demo")
+        );
+        assert_eq!(tag_or_type_mode_for(&concrete_tag), TagOrTypeMode::TagOnly);
+
+        let concrete_type = plan_creation_branches("type:mood").unwrap();
+        assert_eq!(concrete_type[0].default_name.as_deref(), Some("mood"));
+        assert_eq!(
+            tag_or_type_mode_for(&concrete_type),
+            TagOrTypeMode::TypeOnly
+        );
+    }
+
+    #[test]
+    fn header_and_unwritable_notice_reflect_branches() {
+        let mut single =
+            plan_creation_branches("parentdir:\"/tmp/x\"").unwrap();
+        assert_eq!(creation_menu_header(&single), "+新規作成 (/tmp/x)");
+        assert_eq!(unwritable_file_notice(&single), None);
+
+        validate_branch_dirs(&mut single, |_| Err("書き込み権限がありません"));
+        assert_eq!(
+            unwritable_file_notice(&single).as_deref(),
+            Some("書き込み権限がありません")
+        );
+        assert!(creation_menu_items(&single, &[]).is_empty());
+
+        let multi = plan_creation_branches(
+            "parentdir:\"/tmp/a\" | parentdir:\"/tmp/b\"",
+        )
+        .unwrap();
+        assert_eq!(creation_menu_header(&multi), "+新規作成");
+
+        let mut dir_ok =
+            crate::test_support::TempHome::new("new-item-writable");
+        assert!(check_dir_writable(&dir_ok).is_ok());
+        let missing = dir_ok.join("nope");
+        assert_eq!(
+            check_dir_writable(&missing),
+            Err("ディレクトリが存在しません")
+        );
+        let _ = &mut dir_ok;
+    }
+
+    #[test]
+    fn tag_or_type_inherits_name_constraint_without_affecting_item() {
+        let branches = plan_creation_branches("name:Label & tag:*").unwrap();
+        let def_tags = def_inherited_tags(&branches[0]);
+        assert!(def_tags.contains(&TypedTag::new(SType::Name, "Label")));
+        assert!(!branches[0]
+            .tags
+            .contains(&TypedTag::new(SType::Name, "Label")));
     }
 }

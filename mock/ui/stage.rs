@@ -26,8 +26,62 @@ use crate::model::stage::{
     STAGE_RESIZE_HANDLE_HEIGHT, STAGE_RESIZE_HANDLE_MARGIN,
 };
 use crate::model::tags::{
-    format_tags_for_clipboard, tags_definition_query, types_definition_query,
+    format_tags_for_clipboard, id_query, is_dir, item_title,
+    tags_definition_query, types_definition_query,
 };
+
+const STAGE_FLASH_SINGLE_MS: u64 = 900;
+const STAGE_FLASH_STACK_STEPS_MS: &[u64] = &[350, 180, 350, 180, 900];
+
+fn run_stack_flash_step(weak: glib::WeakRef<gtk::Button>, step: usize) {
+    let Some(delay) = STAGE_FLASH_STACK_STEPS_MS.get(step).copied() else {
+        return;
+    };
+    glib::timeout_add_local_once(Duration::from_millis(delay), move || {
+        let Some(btn) = weak.upgrade() else {
+            return;
+        };
+        if btn.parent().is_none() {
+            return;
+        }
+        match step {
+            0 | 2 => {
+                btn.remove_css_class("stage-rank-boost");
+                btn.remove_css_class("stage-rank-boost-stack");
+                run_stack_flash_step(weak, step + 1);
+            }
+            1 | 3 => {
+                btn.add_css_class("stage-rank-boost");
+                btn.add_css_class("stage-rank-boost-stack");
+                run_stack_flash_step(weak, step + 1);
+            }
+            _ => {
+                btn.remove_css_class("stage-boost-pulsing");
+                btn.remove_css_class("stage-rank-boost");
+                btn.remove_css_class("stage-rank-boost-stack");
+            }
+        }
+    });
+}
+
+fn schedule_stage_boost_flash(btn: &gtk::Button, is_stack: bool) {
+    btn.add_css_class("stage-rank-boost");
+    if !is_stack {
+        let weak = btn.downgrade();
+        glib::timeout_add_local_once(
+            Duration::from_millis(STAGE_FLASH_SINGLE_MS),
+            move || {
+                if let Some(btn) = weak.upgrade() {
+                    btn.remove_css_class("stage-rank-boost");
+                }
+            },
+        );
+        return;
+    }
+    btn.add_css_class("stage-rank-boost-stack");
+    btn.add_css_class("stage-boost-pulsing");
+    run_stack_flash_step(btn.downgrade(), 0);
+}
 
 fn point_y_in_container(
     widget: &impl IsA<gtk::Widget>,
@@ -538,28 +592,95 @@ impl StagePane {
         } else {
             placed.set_child(Some(&full_widget));
         }
-        if entry.staged.is_stack() {
+        let is_stack = entry.staged.is_stack();
+        if is_stack {
             placed.add_css_class("stack-chip");
         } else {
             placed.add_css_class("tag-chip");
         }
-        on_click(&placed, &self.ctx.tx, Msg::StagedClicked(entry.id));
+        let is_items = matches!(entry.staged, Staged::Items(_));
+        let shift_held = Rc::new(Cell::new(false));
+        if is_items {
+            let click = gtk::GestureClick::new();
+            click.set_button(gdk::BUTTON_PRIMARY);
+            click.set_propagation_phase(gtk::PropagationPhase::Capture);
+            let sh_p = shift_held.clone();
+            click.connect_pressed(move |g, _, _, _| {
+                sh_p.set(
+                    g.current_event_state()
+                        .contains(gdk::ModifierType::SHIFT_MASK),
+                );
+            });
+            let sh_r = shift_held.clone();
+            click.connect_released(move |g, _, _, _| {
+                if g.current_event_state()
+                    .contains(gdk::ModifierType::SHIFT_MASK)
+                {
+                    sh_r.set(true);
+                }
+            });
+            placed.add_controller(click);
+        }
+        let (tx_click, click_id) = (self.ctx.tx.clone(), entry.id);
+        placed.connect_clicked(move |_| {
+            if is_items && shift_held.take() {
+                tx_click.emit(Msg::StageAddToSelection(click_id));
+            } else {
+                tx_click.emit(Msg::StagedClicked(click_id));
+            }
+        });
 
         let payload = entry.staged.payload(entry.id);
+        let entry_id = entry.id;
+        if let Staged::Items(items) = &entry.staged {
+            let target_ids: Vec<_> =
+                items.iter().map(|(item_id, _)| *item_id).collect();
+            let single_dir_badge = if let [only_id] = target_ids.as_slice() {
+                self.ctx.db.items(&id_query(&[*only_id])).ok().and_then(
+                    |list| {
+                        list.into_iter().find(|it| is_dir(it)).map(|it| {
+                            format!("{} へ移動 / コピー", item_title(&it))
+                        })
+                    },
+                )
+            } else {
+                None
+            };
+            placed.add_css_class("stage-item-drop-target");
+            dnd::drop_target_with_hover(
+                &placed,
+                &self.ctx.tx,
+                move || Zone::StageItems {
+                    stage_id: entry_id,
+                    ids: target_ids.clone(),
+                },
+                move |entering, _| {
+                    if !entering {
+                        dnd::preview_active_badge(None);
+                        return;
+                    }
+                    let is_item_drag = matches!(
+                        dnd::active_drag().as_ref(),
+                        Some(
+                            dnd::Payload::Items(_)
+                                | dnd::Payload::StagedItems(_, _)
+                        )
+                    );
+                    if is_item_drag {
+                        if let Some(text) = &single_dir_badge {
+                            dnd::preview_active_badge(Some(text));
+                        }
+                    }
+                },
+            );
+        }
+        if glow {
+            schedule_stage_boost_flash(&placed, is_stack);
+        }
         if is_temp {
             let rank_class = stage_temp_rank_class(entry.rank);
             placed.add_css_class("stage-temp");
             placed.add_css_class(rank_class);
-            if glow {
-                placed.add_css_class("stage-rank-boost");
-                let btn_fade = placed.clone();
-                glib::timeout_add_local_once(
-                    Duration::from_millis(220),
-                    move || {
-                        btn_fade.remove_css_class("stage-rank-boost");
-                    },
-                );
-            }
             let (btn_ref, dragging_b, tx_b, id) = (
                 placed.clone(),
                 self.dragging.clone(),
@@ -575,6 +696,8 @@ impl StagePane {
                 move || {
                     btn_ref.remove_css_class("stage-temp");
                     btn_ref.remove_css_class("stage-rank-boost");
+                    btn_ref.remove_css_class("stage-rank-boost-stack");
+                    btn_ref.remove_css_class("stage-boost-pulsing");
                     btn_ref.remove_css_class(rank_class);
                     btn_ref.add_css_class("stage-pinned");
                     dragging_b.set(true);
@@ -589,8 +712,6 @@ impl StagePane {
             placed.add_css_class("stage-pinned");
             dnd::chip_source(&placed, payload.clone(), &full_text);
         }
-
-        let entry_id = entry.id;
         let show_as_item = match &entry.staged {
             Staged::Tags(tags) => tags_definition_query(tags),
             Staged::Types(types) => types_definition_query(types),
@@ -676,7 +797,8 @@ impl StagePane {
         clear(&self.chips);
         let mut views = Vec::new();
         for entry in shelf.explicit() {
-            let view = self.build_chip(entry, false, false);
+            let glow = boost_id == Some(entry.id);
+            let view = self.build_chip(entry, false, glow);
             self.chips.append(&view.button);
             views.push(view);
         }
@@ -717,7 +839,7 @@ impl StagePane {
         flow.set_column_spacing(6);
         flow.set_halign(gtk::Align::Fill);
         for (entry, is_temp) in entries {
-            let glow = *is_temp && boost_id == Some(entry.id);
+            let glow = boost_id == Some(entry.id);
             let view = self.build_chip(entry, *is_temp, glow);
             flow.insert(&view.button, -1);
             out.push(view);
@@ -793,7 +915,7 @@ impl StagePane {
             .filter(|boost| Some(*boost) != self.seen_boost.get())
             .map(|(id, _)| id);
         self.seen_boost.set(next_boost);
-        if boost_id.is_some() {
+        if boost_id.is_some() && shelf.last_boost_mutes_hover() {
             self.set_hover_muted(true);
         }
         self.ctx.panel.close_inside(&self.root);

@@ -202,6 +202,7 @@ pub struct StageShelf {
     active_types: Option<StageId>,
     keep_zero_rank: bool,
     last_boosted: Option<(StageId, u64)>,
+    last_boost_mutes_hover: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -301,6 +302,10 @@ impl StageShelf {
         self.last_boosted
     }
 
+    pub fn last_boost_mutes_hover(&self) -> bool {
+        self.last_boost_mutes_hover
+    }
+
     fn alloc_id(&mut self) -> StageId {
         let id = self.next_id;
         self.next_id += 1;
@@ -347,8 +352,9 @@ impl StageShelf {
         self.prune_zero_rank();
     }
 
-    fn record_boost(&mut self, id: StageId, seq: u64) {
+    fn record_boost(&mut self, id: StageId, seq: u64, mute_hover: bool) {
         self.last_boosted = Some((id, seq));
+        self.last_boost_mutes_hover = mute_hover;
     }
 
     fn boost_or_insert_temp(
@@ -379,6 +385,7 @@ impl StageShelf {
                     .min(STAGE_RANK_MAX);
                 entry.touched_seq = seq;
             }
+            self.record_boost(id, seq, false);
             self.decay_others(id);
             self.sort_temp();
             return id;
@@ -391,6 +398,7 @@ impl StageShelf {
             rank: STAGE_RANK_INITIAL,
             touched_seq: seq,
         });
+        self.record_boost(id, seq, false);
         self.decay_others(id);
         self.sort_temp();
         id
@@ -431,7 +439,12 @@ impl StageShelf {
             self.explicit.iter().find(|entry| entry.staged == staged)
         {
             let id = existing.id;
+            let seq = self.alloc_seq();
+            if let Some(entry) = self.explicit.iter_mut().find(|e| e.id == id) {
+                entry.touched_seq = seq;
+            }
             self.take_temp_matching(&staged);
+            self.record_boost(id, seq, false);
             return Some(id);
         }
         let id = match self.take_temp_matching(&staged) {
@@ -445,6 +458,7 @@ impl StageShelf {
             rank: STAGE_RANK_MAX,
             touched_seq,
         });
+        self.record_boost(id, touched_seq, false);
         Some(id)
     }
 
@@ -491,12 +505,23 @@ impl StageShelf {
                 .is_some_and(|e| shares_content(&e.staged, &staged));
             if can_update {
                 self.temp.retain(|e| e.id == id || e.staged != staged);
+                let changed =
+                    self.temp.iter().find(|e| e.id == id).is_some_and(
+                        |entry| {
+                            entry.staged != staged
+                                || entry.rank < STAGE_RANK_INITIAL
+                        },
+                    );
+                if !changed {
+                    return;
+                }
                 let seq = self.alloc_seq();
                 if let Some(entry) = self.temp.iter_mut().find(|e| e.id == id) {
                     entry.staged = staged;
                     entry.rank = entry.rank.max(STAGE_RANK_INITIAL);
                     entry.touched_seq = seq;
                 }
+                self.record_boost(id, seq, false);
                 self.sort_temp();
                 return;
             }
@@ -537,7 +562,7 @@ impl StageShelf {
         };
         self.temp[pos].rank = new_rank;
         self.temp[pos].touched_seq = seq;
-        self.record_boost(id, seq);
+        self.record_boost(id, seq, true);
         self.sort_temp();
         if was_openable {
             StageClickOutcome::BoostedAndOpen { new_rank }
@@ -551,10 +576,22 @@ impl StageShelf {
             return false;
         };
         self.clear_active_if(id);
+        let seq = self.alloc_seq();
         entry.rank = STAGE_RANK_MAX;
-        if !self.explicit.iter().any(|e| e.staged == entry.staged) {
-            self.explicit.push(entry);
-        }
+        entry.touched_seq = seq;
+        let boost_id =
+            match self.explicit.iter_mut().find(|e| e.staged == entry.staged) {
+                Some(existing) => {
+                    existing.touched_seq = seq;
+                    existing.id
+                }
+                None => {
+                    let id = entry.id;
+                    self.explicit.push(entry);
+                    id
+                }
+            };
+        self.record_boost(boost_id, seq, false);
         true
     }
 
@@ -571,9 +608,12 @@ impl StageShelf {
             return false;
         };
         self.take_temp_matching(&entry.staged);
+        let seq = self.alloc_seq();
         entry.rank = STAGE_RANK_MAX;
-        entry.touched_seq = self.alloc_seq();
+        entry.touched_seq = seq;
+        let boost_id = entry.id;
         self.temp.push(entry);
+        self.record_boost(boost_id, seq, false);
         self.sort_temp();
         true
     }
@@ -1460,5 +1500,80 @@ mod tests {
             Some((10.0, 20.0)),
             (f64::NAN, 20.0)
         ));
+    }
+
+    #[test]
+    fn stage_shelf_records_boost_for_adds_updates_ranks_pins_and_mute_flag() {
+        let mut shelf = StageShelf::default();
+        let s1 = Staged::single_item(ItemId::Stored(1), "one.rs".into());
+        let s2 = Staged::single_item(ItemId::Stored(2), "two.rs".into());
+
+        // New temp insertion records boost without muting hover.
+        shelf.record_temp(s1.clone());
+        let id1 = shelf.temp()[0].id;
+        let b1 = shelf.last_boosted().expect("boost on temp insert");
+        assert_eq!(b1.0, id1);
+        assert!(!shelf.last_boost_mutes_hover());
+
+        // Re-hitting existing temp boosts rank and updates boost seq.
+        shelf.record_temp(s1.clone());
+        let b2 = shelf.last_boosted().expect("boost on temp rank add");
+        assert_eq!(b2.0, id1);
+        assert!(b2.1 > b1.1);
+        assert!(!shelf.last_boost_mutes_hover());
+
+        // Active selection change records boost; identical resync does not.
+        shelf.sync_selected_items(vec![(ItemId::Stored(2), "two.rs".into())]);
+        let b3 = shelf.last_boosted().expect("boost on active insert");
+        let id2 = b3.0;
+        assert!(!shelf.last_boost_mutes_hover());
+        shelf.sync_selected_items(vec![(ItemId::Stored(2), "two.rs".into())]);
+        assert_eq!(shelf.last_boosted(), Some(b3));
+
+        shelf.sync_selected_items(vec![
+            (ItemId::Stored(2), "two.rs".into()),
+            (ItemId::Stored(3), "three.rs".into()),
+        ]);
+        let b4 = shelf.last_boosted().expect("boost on active stack update");
+        assert_eq!(b4.0, id2);
+        assert!(b4.1 > b3.1);
+        assert!(!shelf.last_boost_mutes_hover());
+
+        // Explicit pin insert, re-push, promote, and demote all record boost.
+        let pin_id = shelf.push_explicit(s2).expect("pin insert");
+        let b5 = shelf.last_boosted().expect("boost on pin insert");
+        assert_eq!(b5.0, pin_id);
+        assert!(!shelf.last_boost_mutes_hover());
+
+        assert_eq!(
+            shelf.push_explicit(Staged::single_item(
+                ItemId::Stored(2),
+                "two.rs".into()
+            )),
+            Some(pin_id)
+        );
+        let b6 = shelf.last_boosted().expect("boost on pin re-push");
+        assert_eq!(b6.0, pin_id);
+        assert!(b6.1 > b5.1);
+        assert!(!shelf.last_boost_mutes_hover());
+
+        assert!(shelf.promote_by_id(id1));
+        let b7 = shelf.last_boosted().expect("boost on promote");
+        assert_eq!(b7.0, id1);
+        assert!(b7.1 > b6.1);
+        assert!(!shelf.last_boost_mutes_hover());
+
+        assert!(shelf.demote_by_id(id1));
+        let b8 = shelf.last_boosted().expect("boost on demote");
+        assert_eq!(b8.0, id1);
+        assert!(b8.1 > b7.1);
+        assert!(!shelf.last_boost_mutes_hover());
+
+        // click_stage is the only path that sets hover-mute to true.
+        assert_eq!(
+            shelf.click_stage(id1),
+            StageClickOutcome::BoostedAndOpen { new_rank: 15 }
+        );
+        assert!(shelf.last_boost_mutes_hover());
     }
 }

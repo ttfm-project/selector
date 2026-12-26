@@ -1394,7 +1394,7 @@ fn run_stage_rank_and_menu() {
     side.show_stage(&shelf, false);
     let chips = stage_chip_buttons(&side.stage);
     assert!(chips[1].has_css_class("stage-rank-boost"));
-    let deadline = Instant::now() + Duration::from_millis(1000);
+    let deadline = Instant::now() + Duration::from_millis(2000);
     while chips[1].has_css_class("stage-rank-boost")
         && Instant::now() < deadline
     {
@@ -1433,4 +1433,64 @@ fn run_stage_rank_and_menu() {
         vec!["固定する", "削除", "アイテムとして表示"]
     );
     ctx.panel.close();
+}
+
+#[test]
+fn stage_flash_fires_for_pinned_and_temp_adds_without_hover_mute() {
+    crate::on_gtk_thread(run_stage_flash_for_adds_and_pins);
+}
+
+fn run_stage_flash_for_adds_and_pins() {
+    let db = Db::shared_samples();
+    let (tx, _rx) = relm4::channel::<Msg>();
+    let overlay = gtk::Overlay::new();
+    let ctx = Ctx {
+        tx,
+        db,
+        panel: Panel::new(&overlay),
+    };
+    let side = Side::new(&ctx);
+    let mut shelf = StageShelf::default();
+
+    shelf.sync_selected_items(vec![(ItemId::Stored(1), "a.png".into())]);
+    side.show_stage(&shelf, false);
+    assert!(!side.stage.has_css_class("stage-hover-muted"));
+    let chips = stage_chip_buttons(&side.stage);
+    assert!(chips[0].has_css_class("stage-rank-boost"));
+
+    shelf.push_explicit(Staged::Tags(vec![
+        parse_tag("project:selector").unwrap()
+    ]));
+    side.show_stage(&shelf, false);
+    assert!(!side.stage.has_css_class("stage-hover-muted"));
+    let chips = stage_chip_buttons(&side.stage);
+    assert!(chips[0].has_css_class("stage-pinned"));
+    assert!(chips[0].has_css_class("stage-rank-boost"));
+
+    // Multi-selection stack chip gets stronger 3-blink stack classes.
+    shelf.sync_selected_items(vec![
+        (ItemId::Stored(1), "a.png".into()),
+        (ItemId::Stored(2), "b.png".into()),
+    ]);
+    side.show_stage(&shelf, false);
+    let chips = stage_chip_buttons(&side.stage);
+    let stack_chip = chips
+        .iter()
+        .find(|b| b.has_css_class("stack-chip"))
+        .expect("stack chip");
+    assert!(stack_chip.has_css_class("stage-rank-boost"));
+    assert!(stack_chip.has_css_class("stage-rank-boost-stack"));
+    assert!(stack_chip.has_css_class("stage-boost-pulsing"));
+
+    // Verify single-chip flash remains active beyond 300ms (extended 4x).
+    shelf.sync_selected_items(vec![(ItemId::Stored(3), "c.png".into())]);
+    side.show_stage(&shelf, false);
+    let single_chip = stage_chip_buttons(&side.stage)
+        .into_iter()
+        .find(|b| {
+            b.has_css_class("stage-temp") && b.has_css_class("stage-rank-boost")
+        })
+        .expect("glowing single temp chip");
+    pump(Duration::from_millis(320));
+    assert!(single_chip.has_css_class("stage-rank-boost"));
 }

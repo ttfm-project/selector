@@ -1452,7 +1452,7 @@ fn item_card_id_tab_shows_all_sizes_copies_and_omits_prefix() {
             "{msgs:?}"
         );
         assert!(
-            !msgs.iter().any(|m| matches!(m, Msg::ClickItem(_))),
+            !msgs.iter().any(|m| matches!(m, Msg::ClickItem { .. })),
             "{msgs:?}"
         );
 

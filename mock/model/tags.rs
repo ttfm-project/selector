@@ -351,9 +351,8 @@ pub fn parse_tag_title(raw: &str) -> Option<TypedTag> {
 pub fn icon_name(item: &Item) -> &'static str {
     match item.item_kind {
         ItemKind::File if is_dir(item) => "folder-symbolic",
-        ItemKind::File | ItemKind::Item | ItemKind::Volatile => {
-            "text-x-generic-symbolic"
-        }
+        ItemKind::File | ItemKind::Volatile => "text-x-generic-symbolic",
+        ItemKind::Item => "ttfm-item-symbolic",
         ItemKind::Tag => "starred-symbolic",
         ItemKind::Type => "preferences-system-symbolic",
     }
@@ -1606,6 +1605,16 @@ mod tests {
         assert!(tip.contains("File(19)"), "{tip}");
         assert!(!tip.contains("File(20)"), "{tip}");
         assert!(tip.ends_with("\n... 他 5 件"), "{tip}");
+    }
+
+    #[test]
+    fn icon_name_uses_ttfm_item_symbolic_for_item_kind() {
+        let item = Item::new_empty(ItemId::Stored(1), ItemKind::Item);
+        let file = Item::new_empty(ItemId::Stored(2), ItemKind::File);
+        let vol = Item::new_empty(ItemId::Volatile(0), ItemKind::Volatile);
+        assert_eq!(super::icon_name(&item), "ttfm-item-symbolic");
+        assert_eq!(super::icon_name(&file), "text-x-generic-symbolic");
+        assert_eq!(super::icon_name(&vol), "text-x-generic-symbolic");
     }
 
     #[test]

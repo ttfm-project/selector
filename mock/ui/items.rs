@@ -38,10 +38,11 @@ use super::identicon::{
 use super::overlay::Panel;
 use super::preview::ActiveTextEditor;
 use super::{
-    ancestor, build_tag_menu, build_type_menu, button, clear, context_menu,
-    set_class, tag_menu, Ctx, Tx,
+    ancestor, build_tag_menu, build_type_menu, clear, context_menu, set_class,
+    tag_menu, Ctx, Tx,
 };
 use crate::app::Msg;
+use crate::model::dnd::{DefDragItem, DropItemTarget};
 use crate::model::favorites::{FavoriteIcon, FavoritesStore};
 use crate::model::open_apps::OpenAppPref;
 use crate::model::preview::{
@@ -49,7 +50,8 @@ use crate::model::preview::{
 };
 use crate::model::tags::{
     definition_key, format_item_id_copy_text, format_item_id_tooltip,
-    format_tag_display, item_path, item_title, parse_tag_title, tag_text,
+    format_tag_display, is_dir, item_path, item_title, parse_tag_title,
+    tag_text,
 };
 use crate::model::view_prefs::{
     card_display_tags, clamp_thumb_text_font_size, column_default_width,
@@ -434,6 +436,7 @@ pub(in crate::ui::items) struct Shared {
     rubberband_base: RefCell<Option<gtk::Bitset>>,
     rubberband_gen: Cell<u64>,
     merging_selection: Cell<bool>,
+    selection_anchor: Cell<Option<u32>>,
     grid_size: Cell<CardSize>,
     list_size: Cell<CardSize>,
     thumb_text_font_size: Cell<u16>,
@@ -493,6 +496,25 @@ impl Shared {
             .retain(|w| w.upgrade().is_some_and(|cur| cur != *list_item));
     }
 
+    pub(in crate::ui::items) fn set_selection_drop_hover(&self, active: bool) {
+        let selected = if active { self.selected() } else { Vec::new() };
+        for slot in [&self.bound_cards, &self.bound_name_rows] {
+            let mut list = slot.borrow_mut();
+            list.retain(|weak| {
+                let Some(li) = weak.upgrade() else {
+                    return false;
+                };
+                if let Some(cell) = li.child() {
+                    let hit = active
+                        && current(&li)
+                            .is_some_and(|item| selected.contains(&item.id));
+                    set_class(&cell, "item-drop-group-active", hit);
+                }
+                true
+            });
+        }
+    }
+
     fn clear_rubberband_base(&self) {
         self.rubberband_gen
             .set(self.rubberband_gen.get().wrapping_add(1));
@@ -536,13 +558,49 @@ impl Shared {
 
     fn drag(&self, item: &Item) -> (String, gdk::ContentProvider) {
         let ids = self.drag_targets(item.id);
+        let dragged: Vec<Item> =
+            self.items().filter(|i| ids.contains(&i.id)).collect();
+        let defs: Vec<DefDragItem> =
+            dragged.iter().filter_map(def_drag_item).collect();
+        if !defs.is_empty() && defs.len() == dragged.len() {
+            let label = match defs.len() {
+                1 => item_title(item),
+                count => format!("{count} 件の定義"),
+            };
+            return (label, dnd::provider(Payload::DefItems(defs), &[]));
+        }
         let label = match ids.len() {
             1 => item_title(item),
             count => format!("{count} 件のアイテム"),
         };
-        let dragged = self.items().filter(|item| ids.contains(&item.id));
-        let paths: Vec<_> = dragged.filter_map(|i| item_path(&i)).collect();
+        let paths: Vec<_> = dragged.iter().filter_map(item_path).collect();
         (label, dnd::provider(Payload::Items(ids), &paths))
+    }
+}
+
+fn def_drag_item(item: &Item) -> Option<DefDragItem> {
+    match item.item_kind {
+        ItemKind::Tag => {
+            let tag = parse_tag_title(&definition_key(item))?;
+            Some(DefDragItem::Tag { id: item.id, tag })
+        }
+        ItemKind::Type => Some(DefDragItem::Type {
+            id: item.id,
+            tag_type: TagType::from(definition_key(item)),
+        }),
+        _ => None,
+    }
+}
+
+fn item_drop_target(item: &Item) -> DropItemTarget {
+    match def_drag_item(item) {
+        Some(DefDragItem::Tag { id, tag }) => {
+            DropItemTarget::TagDef { id, tag }
+        }
+        Some(DefDragItem::Type { id, tag_type }) => {
+            DropItemTarget::TypeDef { id, tag_type }
+        }
+        None => DropItemTarget::Normal(item.id),
     }
 }
 
@@ -876,12 +934,41 @@ fn setup_cell(
         box_.append(&content);
         box_.upcast()
     };
+    cell.add_css_class("item-drop-cell");
     list_item.set_child(Some(&cell));
     let (of, tx) = (list_item.clone(), &shared.ctx.tx);
-    dnd::drop_target(&cell, tx, move || match current(&of) {
-        Some(item) => Zone::Item(item.id),
-        None => Zone::Center,
-    });
+    let (of_hover, shared_hover) = (list_item.clone(), shared.clone());
+    dnd::drop_target_with_hover(
+        &cell,
+        tx,
+        move || match current(&of) {
+            Some(item) => Zone::Item(item_drop_target(&item)),
+            None => Zone::Center,
+        },
+        move |entering, _| {
+            if !entering {
+                shared_hover.set_selection_drop_hover(false);
+                dnd::preview_active_badge(None);
+                return;
+            }
+            let Some(item) = current(&of_hover) else {
+                return;
+            };
+            let selected = shared_hover.selected();
+            if selected.len() > 1 && selected.contains(&item.id) {
+                shared_hover.set_selection_drop_hover(true);
+                return;
+            }
+            let is_item_drag = matches!(
+                dnd::active_drag().as_ref(),
+                Some(Payload::Items(_) | Payload::StagedItems(_, _))
+            );
+            if is_item_drag && is_dir(&item) {
+                let text = format!("{} へ移動 / コピー", item_title(&item));
+                dnd::preview_active_badge(Some(&text));
+            }
+        },
+    );
     let (of, targets, anchor_weak) =
         (list_item.clone(), shared.clone(), cell.downgrade());
     context_menu(&cell, &shared.ctx, move |panel, tx| {
@@ -1223,10 +1310,8 @@ pub struct Items {
     preview_icon: gtk::Box,
     preview_confirm: gtk::Button,
     preview_detail: gtk::Label,
-    selection_count_override: Cell<Option<usize>>,
     create: gtk::Button,
     missing: Rc<RefCell<Option<TypedTag>>>,
-    pill: gtk::Box,
     pub(in crate::ui::items) dimmer: gtk::Overlay,
     pub(in crate::ui::items) focus_shell: gtk::Overlay,
     pub(in crate::ui::items) card: gtk::Box,
@@ -1345,10 +1430,15 @@ fn route_presses(stack: &gtk::Stack, items: &Items) {
         let Some(handle) = handle_at(gesture, x, y).filter(|_| !moved) else {
             return;
         };
+        let state = gesture.current_event_state();
         let clicked = item_at_handle(&shared, handle);
         gesture.set_state(gtk::EventSequenceState::Claimed);
         shared.ctx.tx.emit(match clicked {
-            Some(item) => Msg::ClickItem(item.id),
+            Some(item) => Msg::ClickItem {
+                id: item.id,
+                ctrl: state.contains(gdk::ModifierType::CONTROL_MASK),
+                shift: state.contains(gdk::ModifierType::SHIFT_MASK),
+            },
             None => Msg::ClickBackground,
         });
     });
@@ -1632,6 +1722,7 @@ impl Items {
             rubberband_base: RefCell::new(None),
             rubberband_gen: Cell::new(0),
             merging_selection: Cell::new(false),
+            selection_anchor: Cell::new(None),
             grid_size: Cell::new(CardSize::default()),
             list_size: Cell::new(CardSize::default()),
             thumb_text_font_size: Cell::new(THUMB_TEXT_FONT_SIZE_DEFAULT),
@@ -1650,6 +1741,16 @@ impl Items {
             active_scroller: RefCell::new(None),
             pending_vis_sync: Rc::new(Cell::new(false)),
             syncing_sort: Cell::new(false),
+        });
+        let shared_drag = Rc::downgrade(&shared);
+        dnd::on_active_drag_changed(move |payload| {
+            let Some(sh) = shared_drag.upgrade() else {
+                return false;
+            };
+            if payload.is_none() {
+                sh.set_selection_drop_hover(false);
+            }
+            true
         });
         let changed = tx.clone();
         let shared_sel = Rc::downgrade(&shared);
@@ -1717,12 +1818,6 @@ impl Items {
         let overlay = gtk::Overlay::new();
         overlay.set_vexpand(true);
         overlay.set_child(Some(&stack));
-        let pill = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-        pill.add_css_class("floating-action-pill");
-        pill.set_halign(gtk::Align::Center);
-        pill.set_valign(gtk::Align::End);
-        pill.set_margin_bottom(16);
-        overlay.add_overlay(&pill);
         let focus_nav = Rc::new(Cell::default());
         let (
             dimmer,
@@ -1768,10 +1863,8 @@ impl Items {
             preview_icon,
             preview_confirm,
             preview_detail,
-            selection_count_override: Cell::new(None),
             create,
             missing,
-            pill,
             dimmer,
             focus_shell,
             card,
@@ -1956,6 +2049,14 @@ impl Items {
         refresh_bound_name_rows(&self.shared);
     }
 
+    pub fn item_main_icon_widget(
+        &self,
+        item: &Item,
+        pixel_size: i32,
+    ) -> gtk::Widget {
+        build_item_icon(&self.shared, &self.root, item, pixel_size)
+    }
+
     pub fn selected(&self) -> Vec<ItemId> {
         self.shared.selected()
     }
@@ -1967,11 +2068,53 @@ impl Items {
             selection.unselect_item(position);
         } else {
             selection.select_item(position, false);
+            self.shared.selection_anchor.set(Some(position));
         }
+    }
+
+    pub fn select_only(&self, position: u32) {
+        self.shared.clear_rubberband_base();
+        self.shared.selection.select_item(position, true);
+        self.shared.selection_anchor.set(Some(position));
+    }
+
+    pub fn select_range_to(&self, position: u32) {
+        self.shared.clear_rubberband_base();
+        let anchor = self
+            .shared
+            .selection_anchor
+            .get()
+            .or_else(|| {
+                let chosen = self.shared.selection.selection();
+                (!chosen.is_empty()).then(|| chosen.nth(0))
+            })
+            .unwrap_or(position);
+        let lo = anchor.min(position);
+        let hi = anchor.max(position);
+        self.shared.selection.select_range(lo, hi - lo + 1, false);
+    }
+
+    pub fn select_ids_add(&self, ids: &[ItemId]) -> usize {
+        self.shared.clear_rubberband_base();
+        let mut added = 0usize;
+        let mut first_pos = None;
+        for (pos, item) in self.shared.items().enumerate() {
+            if ids.contains(&item.id) {
+                let pos_u32 = pos as u32;
+                self.shared.selection.select_item(pos_u32, false);
+                first_pos.get_or_insert(pos_u32);
+                added += 1;
+            }
+        }
+        if self.shared.selection_anchor.get().is_none() {
+            self.shared.selection_anchor.set(first_pos);
+        }
+        added
     }
 
     pub fn clear_selection(&self) {
         self.shared.clear_rubberband_base();
+        self.shared.selection_anchor.set(None);
         self.shared.selection.unselect_all();
     }
 
@@ -2066,32 +2209,6 @@ impl Items {
         }
     }
 
-    pub fn set_selection_count_override(&self, count: Option<usize>) {
-        self.selection_count_override.set(count);
-    }
-
-    fn show_pill(&self, delete_mode: bool, focused: bool) {
-        let tx = &self.shared.ctx.tx;
-        let count = self
-            .selection_count_override
-            .get()
-            .unwrap_or_else(|| self.selected().len());
-        let visible = !focused && !delete_mode && count > 0;
-        clear(&self.pill);
-        self.pill.set_visible(visible);
-        if !visible {
-            return;
-        }
-        let label = gtk::Label::new(Some(&format!("選択中: {count} 件")));
-        self.pill.append(&label);
-        self.pill.append(&button(
-            "フォーカス表示 (Enter)",
-            tx,
-            Msg::FocusSelection,
-        ));
-        self.pill.append(&button("選択解除 (Esc)", tx, Msg::Escape));
-    }
-
     pub fn show_delete_preview(
         &self,
         banner: Option<(DeleteBannerIcon, &str, &str, bool)>,
@@ -2147,7 +2264,6 @@ impl Items {
         }
         self.sync_view_menu();
         self.sync_trash_checkboxes(trash_mode);
-        self.show_pill(trash_mode, !focused.is_empty());
         self.show_focus(focused, stage_pin);
         self.create.set_visible(missing.is_some());
         if let Some(tag) = &missing {

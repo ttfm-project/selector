@@ -37,12 +37,12 @@ fn wrap_row_items(
     rows
 }
 
-/// Compute wrapped `(x, y, w, h)` positions and total height for items.
-pub fn layout_wrap_items(
+fn layout_wrap_items_with_align(
     sizes: &[(i32, i32)],
     max_width: i32,
     col_spacing: i32,
     row_spacing: i32,
+    center_rows: bool,
 ) -> (Vec<(i32, i32, i32, i32)>, i32) {
     let rows = wrap_row_items(sizes, max_width, col_spacing);
     if rows.is_empty() {
@@ -54,10 +54,42 @@ pub fn layout_wrap_items(
         if idx > 0 {
             y += row_spacing;
         }
-        flush_row(&row, y, row_h, &mut placed);
+        flush_row(&row, y, row_h, max_width, center_rows, &mut placed);
         y += row_h;
     }
     (placed, y)
+}
+
+/// Compute wrapped `(x, y, w, h)` positions and total height for items.
+pub fn layout_wrap_items(
+    sizes: &[(i32, i32)],
+    max_width: i32,
+    col_spacing: i32,
+    row_spacing: i32,
+) -> (Vec<(i32, i32, i32, i32)>, i32) {
+    layout_wrap_items_with_align(
+        sizes,
+        max_width,
+        col_spacing,
+        row_spacing,
+        false,
+    )
+}
+
+/// Compute wrapped `(x, y, w, h)` positions with each row centered.
+pub fn layout_wrap_items_centered(
+    sizes: &[(i32, i32)],
+    max_width: i32,
+    col_spacing: i32,
+    row_spacing: i32,
+) -> (Vec<(i32, i32, i32, i32)>, i32) {
+    layout_wrap_items_with_align(
+        sizes,
+        max_width,
+        col_spacing,
+        row_spacing,
+        true,
+    )
 }
 
 /// Count how many wrapped items fit within `max_height` (at least 1 row).
@@ -90,11 +122,19 @@ fn flush_row(
     row: &[(i32, i32, i32)],
     row_y: i32,
     row_h: i32,
+    max_width: i32,
+    center_rows: bool,
     out: &mut Vec<(i32, i32, i32, i32)>,
 ) {
+    let row_w = row.last().map_or(0, |&(x, w, _)| x + w);
+    let offset_x = if center_rows && max_width > 0 {
+        ((max_width - row_w) / 2).max(0)
+    } else {
+        0
+    };
     for &(x, w, h) in row {
         let item_y = row_y + (row_h - h).max(0) / 2;
-        out.push((x, item_y, w, h));
+        out.push((offset_x + x, item_y, w, h));
     }
 }
 
@@ -138,6 +178,7 @@ mod imp {
     pub struct WrapLayout {
         pub col_spacing: Cell<i32>,
         pub row_spacing: Cell<i32>,
+        pub center_rows: Cell<bool>,
     }
 
     #[glib::object_subclass]
@@ -203,12 +244,21 @@ mod imp {
                 return;
             }
             let sizes = measure_wrapped_children(&children, width);
-            let (rects, _) = layout_wrap_items(
-                &sizes,
-                width,
-                self.col_spacing.get(),
-                self.row_spacing.get(),
-            );
+            let (rects, _) = if self.center_rows.get() {
+                layout_wrap_items_centered(
+                    &sizes,
+                    width,
+                    self.col_spacing.get(),
+                    self.row_spacing.get(),
+                )
+            } else {
+                layout_wrap_items(
+                    &sizes,
+                    width,
+                    self.col_spacing.get(),
+                    self.row_spacing.get(),
+                )
+            };
             for (child, (x, y, w, h)) in children.into_iter().zip(rects) {
                 child.size_allocate(&gtk::Allocation::new(x, y, w, h), -1);
             }
@@ -249,6 +299,12 @@ impl WrapLayout {
         obj.imp().row_spacing.set(row_spacing);
         obj
     }
+
+    pub fn new_centered(col_spacing: i32, row_spacing: i32) -> Self {
+        let obj = Self::new(col_spacing, row_spacing);
+        obj.imp().center_rows.set(true);
+        obj
+    }
 }
 
 glib::wrapper! {
@@ -262,6 +318,19 @@ impl WrapBox {
     pub fn new(col_spacing: i32, row_spacing: i32) -> Self {
         let obj: Self = glib::Object::new();
         obj.set_layout_manager(Some(WrapLayout::new(col_spacing, row_spacing)));
+        obj.add_css_class("chip-wrap");
+        obj.set_halign(gtk::Align::Fill);
+        obj.set_hexpand(true);
+        obj.set_valign(gtk::Align::Start);
+        obj
+    }
+
+    pub fn new_centered(col_spacing: i32, row_spacing: i32) -> Self {
+        let obj: Self = glib::Object::new();
+        obj.set_layout_manager(Some(WrapLayout::new_centered(
+            col_spacing,
+            row_spacing,
+        )));
         obj.add_css_class("chip-wrap");
         obj.set_halign(gtk::Align::Fill);
         obj.set_hexpand(true);
@@ -447,5 +516,24 @@ mod tests {
             let cap_when_hidden = wrap.count_within_height(200, row_h * 2 + 6);
             assert_eq!(cap_when_hidden, cap_when_visible);
         });
+    }
+
+    #[test]
+    fn layout_wrap_items_centered_offsets_each_row_horizontally() {
+        let sizes = [(60, 20), (40, 20), (120, 20)];
+        let (left, h_left) = layout_wrap_items(&sizes, 200, 10, 8);
+        assert_eq!(left[0], (0, 0, 60, 20));
+        assert_eq!(left[1], (70, 0, 40, 20));
+        assert_eq!(left[2], (0, 28, 120, 20));
+        assert_eq!(h_left, 48);
+
+        let (centered, h_center) =
+            super::layout_wrap_items_centered(&sizes, 200, 10, 8);
+        // Row 1 width = 60 + 10 + 40 = 110 -> offset = (200 - 110) / 2 = 45
+        assert_eq!(centered[0], (45, 0, 60, 20));
+        assert_eq!(centered[1], (115, 0, 40, 20));
+        // Row 2 width = 120 -> offset = (200 - 120) / 2 = 40
+        assert_eq!(centered[2], (40, 28, 120, 20));
+        assert_eq!(h_center, 48);
     }
 }

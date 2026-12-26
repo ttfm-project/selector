@@ -205,7 +205,7 @@ impl App {
         }
     }
 
-    fn found(&self, ids: &[ItemId]) -> Vec<Item> {
+    pub(crate) fn found(&self, ids: &[ItemId]) -> Vec<Item> {
         find_items(&self.db, &self.items, &self.focus_items, ids)
     }
 
@@ -225,8 +225,15 @@ impl App {
         counted
     }
 
-    pub(super) fn has_focus(&self) -> bool {
+    pub(crate) fn has_focus(&self) -> bool {
         !self.focus.is_empty() || !self.focus_items.is_empty()
+    }
+
+    pub(crate) fn clear_selection_if_unfocused(&mut self) {
+        if !self.has_focus() {
+            self.all_selection.clear();
+            self.list.clear_selection();
+        }
     }
 
     pub(crate) fn clear_focus(&mut self) {
@@ -250,15 +257,36 @@ impl App {
         Some(self.staged.is_staged_explicit(&staged))
     }
 
-    pub(super) fn click_item(&mut self, id: ItemId) {
-        let selecting = self.delete_preview.is_some()
-            || self.effective_selected_count() > 0;
-        let position = self.items.iter().position(|item| item.id == id);
-        match position {
-            Some(position) if selecting && !self.has_focus() => {
-                self.list.toggle_selected(position as u32);
-            }
-            _ => self.focus_on(vec![id]),
+    pub(super) fn click_item(&mut self, id: ItemId, ctrl: bool, shift: bool) {
+        let Some(position) = self.items.iter().position(|item| item.id == id)
+        else {
+            self.focus_on(vec![id]);
+            return;
+        };
+        if self.has_focus() {
+            self.focus_on(vec![id]);
+            return;
+        }
+        if self.delete_preview.is_some() {
+            self.list.toggle_selected(position as u32);
+            return;
+        }
+        let has_selection = self.effective_selected_count() > 0;
+        if ctrl {
+            self.all_selection.clear();
+            self.list.toggle_selected(position as u32);
+            return;
+        }
+        if shift && has_selection {
+            self.all_selection.clear();
+            self.list.select_range_to(position as u32);
+            return;
+        }
+        if has_selection {
+            self.all_selection.clear();
+            self.list.select_only(position as u32);
+        } else {
+            self.focus_on(vec![id]);
         }
     }
 

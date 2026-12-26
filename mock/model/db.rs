@@ -452,6 +452,31 @@ impl Db {
         Ok(res)
     }
 
+    pub fn decal_with_options(
+        &self,
+        from: &str,
+        type_query: &str,
+        to: &str,
+        options: WriteOptions,
+        prompt: &mut dyn ConfirmPrompt,
+    ) -> Result<EditResponse> {
+        self.invalidate_cache();
+        let res = ttfm::edit::edit_with_prompt(
+            &self.store,
+            &self.registry,
+            EditOp::Decal {
+                from,
+                type_query,
+                to,
+            },
+            options,
+            &mut Vec::new(),
+            prompt,
+        )?;
+        self.refresh_type_configs();
+        Ok(res)
+    }
+
     pub fn panel_candidates(&self, text: &str) -> Vec<String> {
         self.completions(text, TtqlRole::Search, PANEL_LIMIT)
     }

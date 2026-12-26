@@ -421,9 +421,12 @@ fn blocked_by_focus_guards_only_query_bar_edits_and_drops() {
 #[test]
 fn should_auto_clear_finder_classifies_outside_and_inside_msgs() {
     let outside = [
-        Msg::ClickItem(ItemId::Stored(1)),
+        Msg::ClickItem {
+            id: ItemId::Stored(1),
+            ctrl: false,
+            shift: false,
+        },
         Msg::ClickBackground,
-        Msg::FocusSelection,
         Msg::Enter,
         Msg::StagedClicked(1),
         Msg::ReplaceBlock(0, "a:1".into()),

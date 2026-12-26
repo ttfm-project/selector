@@ -100,12 +100,18 @@ mod tests {
         assert!(edit_active.contains("@accent_color"), "{edit_active}");
         let dirty_dot = rule_body(MOCK_CSS, ".focus-edit-dirty-dot");
         assert!(dirty_dot.contains("@accent_color"), "{dirty_dot}");
+        let hotkey = rule_body(MOCK_CSS, ".focus-action-hotkey");
+        assert!(hotkey.contains("opacity: 0.35"), "{hotkey}");
         let kbd = rule_body(MOCK_CSS, ".focus-kbd");
-        assert!(kbd.contains("border-radius: 4px"), "{kbd}");
+        assert!(kbd.contains("border: none"), "{kbd}");
+        assert!(!kbd.contains("border-radius: 4px"), "{kbd}");
+        assert!(!kbd.contains("1px solid"), "{kbd}");
         let kbd_ret = rule_body(MOCK_CSS, ".focus-kbd-return");
-        assert!(kbd_ret.contains("min-width:"), "{kbd_ret}");
+        assert!(!kbd_ret.contains("min-width: 30px"), "{kbd_ret}");
         let title_hover = rule_body(MOCK_CSS, ".focus-title-editable:hover");
         assert!(title_hover.contains("background-color:"), "{title_hover}");
+        let title_entry = rule_body(MOCK_CSS, "entry.focus-title-entry");
+        assert!(title_entry.contains("min-width: 0"), "{title_entry}");
         let more_item = rule_body(MOCK_CSS, "button.focus-more-menu-item");
         assert!(more_item.contains("border: none"), "{more_item}");
         let header = rule_body(MOCK_CSS, ".focus-open-apps-header");
@@ -244,7 +250,7 @@ mod tests {
         assert!(MOCK_CSS.contains(".rubberband-box"));
         assert!(MOCK_CSS.contains(".compact-pill-btn"));
         let temp_base = rule_body(MOCK_CSS, ".stage-temp");
-        assert!(temp_base.contains("transition:"), "{temp_base}");
+        assert!(temp_base.contains("background-color 1400ms"), "{temp_base}");
         assert!(!MOCK_CSS.contains(".stage-temp-rank-6"));
         for (rank, opacity) in [
             ("7", "0.10"),
@@ -268,6 +274,14 @@ mod tests {
         assert!(hover.contains("opacity: 1.0"), "{hover}");
         let boost = rule_body(MOCK_CSS, ".stage-rank-boost");
         assert!(boost.contains("opacity: 1.0"), "{boost}");
+        assert!(boost.contains("background-color:"), "{boost}");
+        let stack_boost = rule_body(MOCK_CSS, ".stage-rank-boost-stack");
+        assert!(stack_boost.contains("0 0 28px"), "{stack_boost}");
+        assert!(MOCK_CSS.contains(".stage-boost-pulsing"));
+        let boost_pos = MOCK_CSS.find(".stage-rank-boost").unwrap();
+        let pinned_pos = MOCK_CSS.find(".stage-pinned {").unwrap();
+        assert!(boost_pos > pinned_pos);
+        assert!(MOCK_CSS.contains(".stage-item-drop-target:drop(active)"));
         assert!(MOCK_CSS.contains(".stage-pin-icon"));
         let pinned = rule_body(MOCK_CSS, ".stage-pinned");
         assert!(pinned.contains("font-weight: bold"), "{pinned}");
@@ -279,6 +293,7 @@ mod tests {
             pinned.contains("alpha(@theme_selected_bg_color, 0.16)"),
             "{pinned}"
         );
+        assert!(pinned.contains("transition:"), "{pinned}");
         assert!(MOCK_CSS.contains(".stage-pinned:hover"));
         let muted_tag = rule_body(
             MOCK_CSS,
@@ -314,9 +329,7 @@ mod tests {
         assert!(MOCK_CSS.contains(".stage-resize-handle:hover"));
         assert!(MOCK_CSS.contains(".stage-resize-grip"));
         assert!(!MOCK_CSS.contains("item-highlight"));
-        let pill = rule_body(MOCK_CSS, ".floating-action-pill");
-        assert!(pill.contains("background-color: @surface_elevated"));
-        assert!(pill.contains("color: @fg_elevated"));
+        assert!(!MOCK_CSS.contains(".floating-action-pill"));
         let selected_frame = rule_body(MOCK_CSS, ".selected-tags-frame");
         assert!(selected_frame.contains("2px dashed"), "{selected_frame}");
         assert!(
@@ -779,6 +792,71 @@ mod tests {
         assert!(MOCK_CSS.contains(".item-icon-mode-panel"));
         assert!(MOCK_CSS.contains(".item-icon-mode-active"));
         assert!(MOCK_CSS.contains(".item-thumb-display-active"));
+        let drop_cell = rule_body(
+            MOCK_CSS,
+            ".item-drop-cell:drop(active) .item-card,\n\
+             .item-drop-cell:drop(active) .item-row,\n\
+             .item-drop-cell.item-drop-group-active .item-card,\n\
+             .item-drop-cell.item-drop-group-active .item-row",
+        );
+        assert!(drop_cell.contains("outline:"), "{drop_cell}");
+        assert!(drop_cell.contains("@accent_color"), "{drop_cell}");
+        let decal_btn = rule_body(MOCK_CSS, "button.toggle.decal-type-toggle");
+        assert!(decal_btn.contains("font-size: 14px"), "{decal_btn}");
+        assert!(decal_btn.contains("padding: 5px 11px"), "{decal_btn}");
+        assert!(decal_btn.contains("1px dashed"), "{decal_btn}");
+        let decal_on =
+            rule_body(MOCK_CSS, "button.toggle.decal-type-toggle:checked");
+        assert!(decal_on.contains("1px solid @accent_color"), "{decal_on}");
+        assert!(decal_on.contains("font-weight: bold"), "{decal_on}");
+        assert!(decal_on.contains("background-color:"), "{decal_on}");
+        let decal_partial = rule_body(
+            MOCK_CSS,
+            "button.toggle.decal-type-toggle.decal-type-toggle-partial",
+        );
+        assert!(decal_partial.contains("1px dashed"), "{decal_partial}");
+        let mode_on =
+            rule_body(MOCK_CSS, "button.toggle.decal-type-mode-btn:checked");
+        assert!(mode_on.contains("border-color: @accent_color"), "{mode_on}");
+        let stack_card = rule_body(MOCK_CSS, ".decal-mini-card-stack");
+        assert!(stack_card.contains("box-shadow:"), "{stack_card}");
+        let stack_badge = rule_body(MOCK_CSS, ".decal-stack-badge");
+        assert!(
+            stack_badge.contains("border-radius: 999px"),
+            "{stack_badge}"
+        );
+        let arrow_count = rule_body(MOCK_CSS, ".decal-arrow-count");
+        assert!(arrow_count.contains("tnum"), "{arrow_count}");
+        let confirm_btn = rule_body(MOCK_CSS, "button.modal-confirm-btn");
+        assert!(confirm_btn.contains("min-width: 116px"), "{confirm_btn}");
+        let err_lbl = rule_body(MOCK_CSS, ".decal-error-label");
+        assert!(err_lbl.contains("min-height: 20px"), "{err_lbl}");
+        assert!(err_lbl.contains("#ff8a80"), "{err_lbl}");
+        let special_sep = rule_body(MOCK_CSS, "separator.decal-special-sep");
+        assert!(special_sep.contains("background-color:"), "{special_sep}");
+        let modal_bd = rule_body(MOCK_CSS, ".modal-backdrop");
+        assert!(modal_bd.contains("0.74"), "{modal_bd}");
+        let focus_dim = rule_body(MOCK_CSS, ".focus-dimmer");
+        assert!(focus_dim.contains("0.65"), "{focus_dim}");
+        let subtle_card =
+            rule_body(MOCK_CSS, "box.modal-card.modal-card-subtle");
+        assert!(
+            subtle_card.contains("padding: 10px 14px 14px 14px"),
+            "{subtle_card}"
+        );
+        assert!(MOCK_CSS.contains("box.modal-card.modal-card-bare"));
+        let outer_title = rule_body(MOCK_CSS, ".dir-drop-outer-title");
+        assert!(outer_title.contains("color: #ffffff"), "{outer_title}");
+        assert!(outer_title.contains("text-shadow:"), "{outer_title}");
+        let standalone = rule_body(MOCK_CSS, "button.dir-drop-standalone-card");
+        assert!(standalone.contains("border-radius: 12px"), "{standalone}");
+        assert!(standalone.contains("box-shadow:"), "{standalone}");
+        assert!(MOCK_CSS.contains(".decal-mini-kind-tab"));
+        assert!(MOCK_CSS.contains(".dir-drop-hint-label"));
+        assert!(MOCK_CSS
+            .contains("button.toggle.decal-type-toggle.dir-drop-op-disabled"));
+        assert!(MOCK_CSS.contains("button.dir-drop-back-btn"));
+        assert!(MOCK_CSS.contains(".dir-drop-dest-path"));
         crate::on_gtk_thread(assert_css_parses);
     }
 }

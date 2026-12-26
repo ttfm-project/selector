@@ -165,11 +165,14 @@ pub enum Msg {
     SetListColumns(Vec<String>),
     Reload,
     NextPage,
-    ClickItem(ItemId),
+    ClickItem {
+        id: ItemId,
+        ctrl: bool,
+        shift: bool,
+    },
     ClickBackground,
     SelectionChanged,
     SelectAll,
-    FocusSelection,
     OpenFocused,
     DeleteFocused,
     ConfirmDeletePreview,
@@ -213,6 +216,7 @@ pub enum Msg {
     },
     ClearSideQuery,
     StagedClicked(StageId),
+    StageAddToSelection(StageId),
     FocusItems(Vec<ItemId>),
     FocusTag(TypedTag),
     FocusType(TagType),
@@ -419,8 +423,8 @@ impl App {
             Msg::SetListColumns(cols) => self.ui_prefs.set_list_columns(cols),
             Msg::Reload => self.handle_reload(),
             Msg::NextPage => self.next_page(),
-            Msg::ClickItem(id) => {
-                self.click_item(id);
+            Msg::ClickItem { id, ctrl, shift } => {
+                self.click_item(id, ctrl, shift);
                 Ok(())
             }
             Msg::ClickBackground => {
@@ -437,11 +441,6 @@ impl App {
                     .map(|id| (id, self.item_title_by_id(id)))
                     .collect();
                 self.staged.sync_selected_items(pairs);
-                Ok(())
-            }
-            Msg::FocusSelection => {
-                let ids = self.resolve_selected_item_ids()?;
-                self.focus_on(ids);
                 Ok(())
             }
             Msg::Enter if !self.has_focus() => {
@@ -537,6 +536,9 @@ impl App {
             }
             Msg::ClearSideQuery => self.clear_side_query(),
             Msg::StagedClicked(index) => self.staged_clicked(index),
+            Msg::StageAddToSelection(index) => {
+                self.stage_add_to_selection(index)
+            }
             Msg::FocusItems(ids) => {
                 self.focus_on(ids);
                 Ok(())
@@ -668,9 +670,6 @@ impl App {
         let in_preview = self.delete_preview.is_some();
         self.sync_mode_flags(has_focus, in_preview);
         let selected_count = self.effective_selected_count();
-        let override_count =
-            self.all_selection.active.then_some(selected_count);
-        self.list.set_selection_count_override(override_count);
         if let Some(preview) = &self.delete_preview {
             if let Some(query) = &preview.preview_query {
                 self.bar.show(&QueryBar::new(query));
@@ -791,7 +790,7 @@ impl SimpleComponent for App {
         let content = layout(&list, &side, &left_pane, &status);
         overlay.set_child(Some(&content));
         window.set_child(Some(&overlay));
-        let modal = Modal::new(&overlay, &bar.header);
+        let modal = Modal::new(&overlay, &bar.controls);
         let mode = AppMode::default();
         route_keys(&window, &ctx, &modal, &mode.focus);
         side.bind_modifier_keys(&window);
@@ -830,7 +829,9 @@ impl SimpleComponent for App {
         list.set_open_app_overrides(&ui_prefs.data.open_apps);
         list.set_favorites(&favorites);
         let flush_draft = list.draft_flusher();
+        let modal_close = modal.clone();
         window.connect_close_request(move |_| {
+            modal_close.cancel();
             flush_draft();
             gtk::glib::Propagation::Proceed
         });

@@ -764,13 +764,15 @@ fn neutral_actions_more_menu_and_inline_title_rename_work() {
         assert!(drain(&seen).iter().any(|m| matches!(m, Msg::DeleteFocused)));
         assert!(!has_named(&overlay, "focus-more-actions-menu"));
 
-        // Inline title click -> Entry appears; Enter emits RenameFocusedItem.
+        // Inline title click -> Entry appears in Stack; Enter emits RenameFocusedItem.
+        let title_slot = named(&card, "focus-title-slot")
+            .downcast::<gtk::Stack>()
+            .unwrap();
         let title_label = named(&card, "focus-title-label");
         let title_entry = named(&card, "focus-title-entry")
             .downcast::<gtk::Entry>()
             .unwrap();
-        assert!(title_label.is_visible());
-        assert!(!WidgetExt::is_visible(&title_entry));
+        assert_eq!(title_slot.visible_child_name().as_deref(), Some("label"));
         let click = title_label
             .observe_controllers()
             .into_iter()
@@ -781,16 +783,14 @@ fn neutral_actions_more_menu_and_inline_title_rename_work() {
             .expect("title label must have click controller");
         click.emit_by_name::<()>("released", &[&1i32, &5.0f64, &5.0f64]);
         pump(Duration::from_millis(20));
-        assert!(!title_label.is_visible());
-        assert!(WidgetExt::is_visible(&title_entry));
+        assert_eq!(title_slot.visible_child_name().as_deref(), Some("entry"));
         assert_eq!(title_entry.text().as_str(), "README.md");
 
         drain(&seen);
         title_entry.set_text("Project Guide");
         title_entry.emit_activate();
         pump(Duration::from_millis(20));
-        assert!(title_label.is_visible());
-        assert!(!WidgetExt::is_visible(&title_entry));
+        assert_eq!(title_slot.visible_child_name().as_deref(), Some("label"));
         assert!(drain(&seen).iter().any(|m| matches!(
             m,
             Msg::RenameFocusedItem(name) if name == "Project Guide"
@@ -820,5 +820,165 @@ fn neutral_actions_more_menu_and_inline_title_rename_work() {
         let restored =
             db.items(&id_query(&[readme.id])).unwrap().pop().unwrap();
         assert_eq!(crate::model::tags::item_title(&restored), "README.md");
+    });
+}
+
+fn widget_bounds_in(
+    widget: &gtk::Widget,
+    ancestor: &gtk::Widget,
+) -> (f32, f32, f32, f32) {
+    let rect = widget
+        .compute_bounds(ancestor)
+        .expect("widget must compute bounds inside ancestor");
+    (rect.x(), rect.y(), rect.width(), rect.height())
+}
+
+fn title_click_controller(label: &gtk::Widget) -> gtk::GestureClick {
+    label
+        .observe_controllers()
+        .into_iter()
+        .filter_map(|c| {
+            c.ok().and_then(|o| o.downcast::<gtk::GestureClick>().ok())
+        })
+        .next()
+        .expect("title label must have click controller")
+}
+
+fn title_escape_controller(entry: &gtk::Entry) -> gtk::EventControllerKey {
+    entry
+        .observe_controllers()
+        .into_iter()
+        .filter_map(|c| {
+            c.ok()
+                .and_then(|o| o.downcast::<gtk::EventControllerKey>().ok())
+        })
+        .next()
+        .expect("title entry must have key controller")
+}
+
+fn assert_title_edit_keeps_bounds(
+    items: &Items,
+    overlay: &gtk::Overlay,
+    card: &gtk::Widget,
+    dimmer: &gtk::Widget,
+    label_name: &str,
+) {
+    pump(Duration::from_millis(30));
+    let before = widget_bounds_in(card, dimmer);
+    let slot = named(card, "focus-title-slot")
+        .downcast::<gtk::Stack>()
+        .unwrap();
+    assert!(slot.is_hhomogeneous(), "{label_name}: hhomogeneous");
+    assert!(slot.is_vhomogeneous(), "{label_name}: vhomogeneous");
+    let title_label = named(card, "focus-title-label");
+    let title_entry = named(card, "focus-title-entry")
+        .downcast::<gtk::Entry>()
+        .unwrap();
+    title_click_controller(&title_label)
+        .emit_by_name::<()>("released", &[&1i32, &5.0f64, &5.0f64]);
+    pump(Duration::from_millis(30));
+    assert_eq!(slot.visible_child_name().as_deref(), Some("entry"));
+    let during = widget_bounds_in(card, dimmer);
+    assert_eq!(before, during, "{label_name}: card moved on edit start");
+
+    title_escape_controller(&title_entry).emit_by_name::<bool>(
+        "key-pressed",
+        &[&gdk::Key::Escape, &0u32, &gdk::ModifierType::empty()],
+    );
+    pump(Duration::from_millis(30));
+    assert_eq!(slot.visible_child_name().as_deref(), Some("label"));
+    let after = widget_bounds_in(card, dimmer);
+    assert_eq!(before, after, "{label_name}: card moved on edit cancel");
+    let _ = (items, overlay);
+}
+
+#[test]
+fn inline_title_edit_keeps_focus_card_bounds_unchanged_across_layouts() {
+    crate::on_gtk_thread(|| {
+        let db = Rc::new(Db::with_samples().unwrap());
+        let (items, overlay, _seen) = setup_items(db.clone());
+        let _win = crate::test_window(960, 700, &overlay);
+        let dimmer = descendants(items.root.upcast_ref())
+            .into_iter()
+            .find(|w| w.has_css_class("focus-dimmer"))
+            .unwrap();
+        let card = descendants(items.root.upcast_ref())
+            .into_iter()
+            .find(|w| w.has_css_class("focus-card"))
+            .unwrap();
+
+        // Compact (short title)
+        let mut short_item =
+            Item::new_empty(ItemId::Stored(101), ItemKind::Item);
+        short_item
+            .tags
+            .push(TypedTag::new(SType::Name, "a"), Origin::User);
+        items.show(false, false, &[short_item], Some(false), None);
+        assert_title_edit_keeps_bounds(
+            &items,
+            &overlay,
+            &card,
+            &dimmer,
+            "compact-short",
+        );
+
+        // Compact (long title > 400px)
+        let mut long_item =
+            Item::new_empty(ItemId::Stored(102), ItemKind::Item);
+        let long_name = "long_focus_item_title_".repeat(4);
+        long_item
+            .tags
+            .push(TypedTag::new(SType::Name, long_name), Origin::User);
+        items.show(false, false, &[long_item], Some(false), None);
+        assert_title_edit_keeps_bounds(
+            &items,
+            &overlay,
+            &card,
+            &dimmer,
+            "compact-long",
+        );
+
+        // FixedMedium text preview
+        let readme = db.items("name:README.md").unwrap()[0].clone();
+        items.show(false, false, &[readme.clone()], Some(false), None);
+        assert_title_edit_keeps_bounds(
+            &items,
+            &overlay,
+            &card,
+            &dimmer,
+            "medium-text",
+        );
+
+        // FixedMedium image preview
+        let cat = db.items("name:cat.png").unwrap()[0].clone();
+        items.show(false, false, &[cat], Some(false), None);
+        assert_title_edit_keeps_bounds(
+            &items,
+            &overlay,
+            &card,
+            &dimmer,
+            "medium-image",
+        );
+
+        // Large text preview: focus-viewer-bar height must not shift.
+        let mut modes = BTreeMap::new();
+        modes.insert(
+            PreviewKind::Text.key().to_string(),
+            FocusPreviewMode::Large,
+        );
+        items.set_focus_preview_modes(&modes);
+        items.show(false, false, &[readme], Some(false), None);
+        pump(Duration::from_millis(30));
+        let bar = named(&card, "focus-viewer-bar");
+        let bar_before = widget_bounds_in(&bar, &card);
+        assert_title_edit_keeps_bounds(
+            &items,
+            &overlay,
+            &card,
+            &dimmer,
+            "large-text",
+        );
+        let bar_after = widget_bounds_in(&bar, &card);
+        assert_eq!(bar_before.3, bar_after.3, "large-text viewer bar height");
     });
 }

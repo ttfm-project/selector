@@ -23,6 +23,8 @@ pub const DIR_ENTRY_LIMIT: usize = 200;
 pub const IMAGE_ZOOM_MIN: f64 = 0.10;
 pub const IMAGE_ZOOM_MAX: f64 = 64.0;
 pub const HUD_HIDE_DELAY_MS: u64 = 1200;
+pub const SIDE_NAV_HEIGHT_RATIO: f64 = 0.33;
+pub const SIDE_NAV_MIN_HEIGHT: i32 = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PreviewKind {
@@ -514,15 +516,35 @@ pub fn is_near_viewer_edge(x: f64, y: f64, w: f64, h: f64) -> bool {
     x <= EDGE_X || x >= w - EDGE_X || y <= EDGE_Y || y >= h - EDGE_Y
 }
 
+/// Return the vertical height of the side navigation button for `view_h`.
+pub fn side_nav_height(view_h: i32) -> i32 {
+    if view_h <= 0 {
+        return 0;
+    }
+    let scaled = (f64::from(view_h) * SIDE_NAV_HEIGHT_RATIO).round() as i32;
+    scaled.max(SIDE_NAV_MIN_HEIGHT).min(view_h)
+}
+
+/// Return centered `(top, bottom)` Y bounds for the side navigation zone.
+pub fn side_nav_vertical_bounds(h: f64) -> (f64, f64) {
+    if h <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let nav_h = (h * SIDE_NAV_HEIGHT_RATIO)
+        .max(f64::from(SIDE_NAV_MIN_HEIGHT))
+        .min(h);
+    let top = (h - nav_h) * 0.5;
+    (top, top + nav_h)
+}
+
 pub fn is_in_side_nav_zone(x: f64, y: f64, w: f64, h: f64) -> bool {
     const ZONE_X: f64 = 68.0;
-    const MARGIN_Y: f64 = 64.0;
     if w <= 0.0 || h <= 0.0 {
         return false;
     }
     let in_x = x <= ZONE_X || x >= w - ZONE_X;
-    let in_y = h <= MARGIN_Y * 2.0 || (y >= MARGIN_Y && y <= h - MARGIN_Y);
-    in_x && in_y
+    let (top, bottom) = side_nav_vertical_bounds(h);
+    in_x && y >= top && y <= bottom
 }
 
 pub fn focus_wheel_step(dy: f64) -> Option<isize> {
@@ -665,12 +687,14 @@ mod tests {
         has_long_line, highlight_source_text, is_image_path,
         is_in_side_nav_zone, is_near_viewer_edge, item_editability,
         line_number_digits, load_full_editable_text, load_preview,
-        read_directory_preview, read_text_preview, step_focus_id,
-        step_image_zoom, step_image_zoom_from, step_text_font_size,
-        zoom_around_point, DirEntryPreview, Editability, FocusNav,
-        FocusPreviewMode, ImageZoom, PreviewContent, PreviewKind,
-        HIGHLIGHT_MAX_LINE_BYTES, TEXT_FONT_SIZE_DEFAULT, TEXT_FONT_SIZE_MAX,
-        TEXT_FONT_SIZE_MIN, TEXT_INITIAL_BYTES, WRAP_AUTO_OFF_TOTAL_BYTES,
+        read_directory_preview, read_text_preview, side_nav_height,
+        side_nav_vertical_bounds, step_focus_id, step_image_zoom,
+        step_image_zoom_from, step_text_font_size, zoom_around_point,
+        DirEntryPreview, Editability, FocusNav, FocusPreviewMode, ImageZoom,
+        PreviewContent, PreviewKind, HIGHLIGHT_MAX_LINE_BYTES,
+        SIDE_NAV_HEIGHT_RATIO, SIDE_NAV_MIN_HEIGHT, TEXT_FONT_SIZE_DEFAULT,
+        TEXT_FONT_SIZE_MAX, TEXT_FONT_SIZE_MIN, TEXT_INITIAL_BYTES,
+        WRAP_AUTO_OFF_TOTAL_BYTES,
     };
     use crate::test_support::{write_gz, TempHome};
 
@@ -982,8 +1006,26 @@ mod tests {
         assert_eq!(focus_wheel_step(1.0), Some(1));
         assert_eq!(focus_wheel_step(-0.5), Some(-1));
 
+        assert_eq!(SIDE_NAV_HEIGHT_RATIO, 0.33);
+        assert_eq!(SIDE_NAV_MIN_HEIGHT, 64);
+        assert_eq!(side_nav_height(0), 0);
+        assert_eq!(side_nav_height(-10), 0);
+        assert_eq!(side_nav_height(40), 40);
+        assert_eq!(side_nav_height(100), 64);
+        assert_eq!(side_nav_height(400), 132);
+        assert_eq!(side_nav_height(600), 198);
+        assert_eq!(side_nav_height(800), 264);
+
+        assert_eq!(side_nav_vertical_bounds(0.0), (0.0, 0.0));
+        assert_eq!(side_nav_vertical_bounds(600.0), (201.0, 399.0));
+        assert_eq!(side_nav_vertical_bounds(100.0), (18.0, 82.0));
+
         assert!(is_in_side_nav_zone(20.0, 300.0, 800.0, 600.0));
         assert!(is_in_side_nav_zone(760.0, 300.0, 800.0, 600.0));
+        assert!(is_in_side_nav_zone(20.0, 201.0, 800.0, 600.0));
+        assert!(is_in_side_nav_zone(760.0, 399.0, 800.0, 600.0));
+        assert!(!is_in_side_nav_zone(20.0, 150.0, 800.0, 600.0));
+        assert!(!is_in_side_nav_zone(760.0, 450.0, 800.0, 600.0));
         assert!(!is_in_side_nav_zone(400.0, 300.0, 800.0, 600.0));
         assert!(!is_in_side_nav_zone(20.0, 20.0, 800.0, 600.0));
         assert!(!is_in_side_nav_zone(760.0, 580.0, 800.0, 600.0));

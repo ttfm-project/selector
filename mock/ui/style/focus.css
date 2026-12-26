@@ -1,5 +1,5 @@
 .focus-dimmer {
-    background-color: rgba(0, 0, 0, 0.45);
+    background-color: rgba(0, 0, 0, 0.65);
 }
 box.focus-card {
     background-image: none;
@@ -204,18 +204,16 @@ button.focus-open-radio-btn:focus {
     min-height: 0;
 }
 .focus-action-hotkey {
-    opacity: 0.55;
+    opacity: 0.35;
 }
 .focus-kbd {
-    border: 1px solid alpha(currentColor, 0.35);
-    border-radius: 4px;
-    padding: 0 4px;
+    border: none;
+    padding: 0 1px;
     font-size: 10px;
-    min-height: 15px;
+    min-height: 14px;
 }
 .focus-kbd-return {
-    min-width: 30px;
-    padding: 0 8px;
+    padding: 0 2px;
 }
 .focus-kbd-plus {
     font-size: 10px;
@@ -229,7 +227,9 @@ button.focus-open-radio-btn:focus {
     background-color: alpha(white, 0.08);
 }
 entry.focus-title-entry {
-    min-height: 28px;
+    min-width: 0;
+    min-height: 0;
+    padding: 1px 6px;
 }
 button.focus-more-menu-btn {
     min-width: 28px;

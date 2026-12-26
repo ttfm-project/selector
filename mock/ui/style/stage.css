@@ -1,7 +1,7 @@
 .stage-temp {
     border-style: dashed;
-    transition: border-color 350ms ease-out, box-shadow 350ms ease-out,
-        opacity 350ms ease-out;
+    transition: border-color 1400ms ease-out, box-shadow 1400ms ease-out,
+        background-color 1400ms ease-out, opacity 1400ms ease-out;
 }
 .stage-temp-rank-7 {
     opacity: 0.10;
@@ -33,11 +33,6 @@
 .stage-pane:not(.stage-hover-muted) .stage-temp:hover {
     opacity: 1.0;
 }
-.stage-rank-boost {
-    border-color: @accent_color;
-    box-shadow: 0 0 6px rgba(53, 132, 228, 0.75);
-    opacity: 1.0;
-}
 .stage-pin-icon {
     opacity: 0.85;
 }
@@ -46,9 +41,34 @@
     border: 2px solid @theme_selected_bg_color;
     background-color: alpha(@theme_selected_bg_color, 0.16);
     padding: 2px 8px;
+    transition: border-color 1400ms ease-out, box-shadow 1400ms ease-out,
+        background-color 1400ms ease-out, opacity 1400ms ease-out;
 }
 .stage-pinned:hover {
     background-color: alpha(@theme_selected_bg_color, 0.24);
+}
+.stage-boost-pulsing {
+    transition: border-color 140ms ease-out, box-shadow 140ms ease-out,
+        background-color 140ms ease-out, opacity 140ms ease-out;
+}
+.stage-rank-boost {
+    border-color: @accent_color;
+    background-color: alpha(@accent_color, 0.26);
+    box-shadow: 0 0 10px rgba(53, 132, 228, 0.85);
+    opacity: 1.0;
+}
+.stage-rank-boost-stack {
+    border-color: #62a0ea;
+    background-color: alpha(@accent_color, 0.42);
+    box-shadow:
+        0 0 16px rgba(53, 132, 228, 0.98),
+        0 0 28px rgba(53, 132, 228, 0.58);
+    opacity: 1.0;
+}
+.stage-item-drop-target:drop(active) {
+    outline: 2px dashed @accent_color;
+    outline-offset: -2px;
+    background-color: rgba(53, 132, 228, 0.16);
 }
 .stage-pane.stage-hover-muted .tag-chip:hover {
     background-color: alpha(@theme_selected_bg_color, 0.10);

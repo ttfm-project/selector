@@ -61,10 +61,9 @@ pub(super) fn layout(
 /// right pane that should auto-clear an unpinned finder filter.
 pub(crate) fn should_auto_clear_finder(msg: &Msg) -> bool {
     match msg {
-        Msg::ClickItem(_)
+        Msg::ClickItem { .. }
         | Msg::ClickBackground
         | Msg::SelectAll
-        | Msg::FocusSelection
         | Msg::Enter
         | Msg::OpenFocused
         | Msg::DeleteFocused
@@ -83,6 +82,7 @@ pub(crate) fn should_auto_clear_finder(msg: &Msg) -> bool {
         | Msg::FilesDropped(_)
         | Msg::StageTempItems(_)
         | Msg::StagedClicked(_)
+        | Msg::StageAddToSelection(_)
         | Msg::ToggleStagePin(_)
         | Msg::ToggleFocusedStagePin
         | Msg::StepFocus(_)
@@ -236,11 +236,10 @@ pub(crate) fn blocked_by_delete_preview(msg: &Msg, in_preview: bool) -> bool {
         | Msg::CancelDeletePreview
         | Msg::ToggleTrash
         | Msg::Escape
-        | Msg::ClickItem(_)
+        | Msg::ClickItem { .. }
         | Msg::ClickBackground
         | Msg::SelectionChanged
         | Msg::SelectAll
-        | Msg::FocusSelection
         | Msg::FocusItems(_)
         | Msg::FocusTag(_)
         | Msg::FocusType(_)
@@ -295,6 +294,7 @@ pub(crate) fn blocked_by_delete_preview(msg: &Msg, in_preview: bool) -> bool {
         | Msg::RemoveChipQuery { .. }
         | Msg::ClearSideQuery
         | Msg::StagedClicked(_)
+        | Msg::StageAddToSelection(_)
         | Msg::UndoQuery
         | Msg::RedoQuery
         | Msg::ToggleStagePin(_)
@@ -346,11 +346,10 @@ pub(crate) fn blocked_by_focus(msg: &Msg, has_focus: bool) -> bool {
         | Msg::SetListColumns(_)
         | Msg::Reload
         | Msg::NextPage
-        | Msg::ClickItem(_)
+        | Msg::ClickItem { .. }
         | Msg::ClickBackground
         | Msg::SelectionChanged
         | Msg::SelectAll
-        | Msg::FocusSelection
         | Msg::OpenFocused
         | Msg::DeleteFocused
         | Msg::ConfirmDeletePreview
@@ -377,6 +376,7 @@ pub(crate) fn blocked_by_focus(msg: &Msg, has_focus: bool) -> bool {
         | Msg::RemoveChipQuery { .. }
         | Msg::ClearSideQuery
         | Msg::StagedClicked(_)
+        | Msg::StageAddToSelection(_)
         | Msg::FocusItems(_)
         | Msg::FocusTag(_)
         | Msg::FocusType(_)

@@ -398,7 +398,8 @@ impl DefaultItemKind {
     pub fn builtin_icon_name(self) -> &'static str {
         match self {
             Self::Folder => "folder-symbolic",
-            Self::File | Self::Item => "text-x-generic-symbolic",
+            Self::File => "text-x-generic-symbolic",
+            Self::Item => "ttfm-item-symbolic",
             Self::Tag => "starred-symbolic",
             Self::Type => "preferences-system-symbolic",
         }
@@ -1212,6 +1213,14 @@ mod tests {
         );
         assert_eq!(DefaultItemKind::Item.key(), "item");
         assert_eq!(DefaultItemKind::Item.label(), "アイテム");
+        assert_eq!(
+            DefaultItemKind::Item.builtin_icon_name(),
+            "ttfm-item-symbolic"
+        );
+        assert_eq!(
+            DefaultItemKind::File.builtin_icon_name(),
+            "text-x-generic-symbolic"
+        );
         assert_eq!(
             DefaultItemKind::from_key("item"),
             Some(DefaultItemKind::Item)

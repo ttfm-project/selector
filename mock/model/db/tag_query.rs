@@ -861,7 +861,7 @@ impl Db {
             .map(|item| item.item_kind)
     }
 
-    pub(super) fn is_defined(&self, tag: &TypedTag) -> bool {
+    pub fn is_defined(&self, tag: &TypedTag) -> bool {
         matches!(self.lookup_tag_kind(tag), Some(ItemKind::Tag))
     }
 

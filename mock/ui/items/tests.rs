@@ -378,8 +378,8 @@ fn show_focus_applies_preview_modes_nav_and_fallback_classes() {
         assert!(items.nav_next.is_visible());
         assert_eq!(items.nav_prev.valign(), gtk::Align::Fill);
         assert_eq!(items.nav_next.valign(), gtk::Align::Fill);
-        assert_eq!(items.nav_prev.margin_top(), 64);
-        assert_eq!(items.nav_prev.margin_bottom(), 64);
+        assert_eq!(items.nav_prev.margin_top(), 0);
+        assert_eq!(items.nav_prev.margin_bottom(), 0);
         assert_eq!(items.nav_prev.margin_start(), 0);
         assert_eq!(items.nav_next.margin_end(), 0);
         let has_scroll = |w: &gtk::Widget| {
@@ -489,7 +489,9 @@ fn trash_checkbox_visible_and_checked_sync_in_grid_and_list() {
         items.show(false, true, &[], None, None);
         pump_once();
         assert!(items.stack.has_css_class("trash-mode"));
-        assert!(!items.pill.is_visible());
+        assert!(!crate::widget_descendants(items.root.upcast_ref())
+            .into_iter()
+            .any(|w| w.has_css_class("floating-action-pill")));
         let checked: Vec<bool> = collect_checkboxes(&grid_root)
             .into_iter()
             .map(|c| c.has_css_class("trash-checkbox-checked"))
@@ -693,7 +695,7 @@ fn trash_mode_rubberband_survives_gesture_click_stopped() {
 }
 
 #[test]
-fn pill_uses_selection_count_override_when_set() {
+fn selecting_items_does_not_create_floating_action_pill() {
     crate::on_gtk_thread(|| {
         use relm4::gtk;
         use relm4::gtk::prelude::*;
@@ -713,26 +715,15 @@ fn pill_uses_selection_count_override_when_set() {
             panel: Panel::new(&overlay),
         };
         let items = Items::new(&ctx);
-        items.set_items(&[sample_item(1)], false);
+        items.set_items(&[sample_item(1), sample_item(2)], false);
         items.toggle_selected(0);
-        items.set_selection_count_override(Some(120));
+        items.toggle_selected(1);
         items.show(false, false, &[], None, None);
 
-        let lbl = items
-            .pill
-            .first_child()
-            .and_downcast::<gtk::Label>()
-            .expect("pill label");
-        assert_eq!(lbl.label(), "選択中: 120 件");
-
-        items.set_selection_count_override(None);
-        items.show(false, false, &[], None, None);
-        let lbl = items
-            .pill
-            .first_child()
-            .and_downcast::<gtk::Label>()
-            .expect("pill label");
-        assert_eq!(lbl.label(), "選択中: 1 件");
+        let has_pill = crate::widget_descendants(items.root.upcast_ref())
+            .into_iter()
+            .any(|w| w.has_css_class("floating-action-pill"));
+        assert!(!has_pill);
     });
 }
 
@@ -1188,4 +1179,200 @@ fn select_overflow_indices_drops_lowest_priority_actions_first() {
     // Tighter width drops index 2 (prio 1), then index 1 (prio 2), then 3 (prio 3).
     assert_eq!(select_overflow_indices(340, 120, 10, &items), vec![2, 1]);
     assert_eq!(select_overflow_indices(250, 120, 10, &items), vec![2, 1, 3]);
+}
+
+#[test]
+fn focus_title_slot_is_homogeneous_stack_and_keeps_card_bounds() {
+    crate::on_gtk_thread(|| {
+        use relm4::gtk;
+        use relm4::gtk::prelude::*;
+
+        use super::Items;
+        use crate::app::Msg;
+        use crate::model::db::Db;
+        use crate::ui::overlay::Panel;
+        use crate::ui::Ctx;
+
+        let db = Db::shared_samples();
+        let (tx, _rx) = relm4::channel::<Msg>();
+        let overlay = gtk::Overlay::new();
+        let ctx = Ctx {
+            tx,
+            db,
+            panel: Panel::new(&overlay),
+        };
+        let items = Items::new(&ctx);
+        overlay.set_child(Some(&items.root));
+        let _win = crate::test_window(800, 600, &overlay);
+
+        let mut item = sample_item(77);
+        item.tags.push(
+            ttfm::TypedTag::new(ttfm::types::SType::Name, "hi"),
+            ttfm::Origin::User,
+        );
+        items.show(false, false, &[item], Some(false), None);
+        let main = glib::MainContext::default();
+        while main.iteration(false) {}
+
+        let slot = crate::widget_descendants(items.card.upcast_ref())
+            .into_iter()
+            .find(|w| w.widget_name() == "focus-title-slot")
+            .and_then(|w| w.downcast::<gtk::Stack>().ok())
+            .expect("focus-title-slot must be a gtk::Stack");
+        assert!(slot.is_hhomogeneous());
+        assert!(slot.is_vhomogeneous());
+        assert_eq!(slot.visible_child_name().as_deref(), Some("label"));
+
+        let before = items.card.compute_bounds(&items.dimmer).unwrap();
+        let label = slot.child_by_name("label").unwrap();
+        let click = label
+            .observe_controllers()
+            .into_iter()
+            .filter_map(|c| {
+                c.ok().and_then(|o| o.downcast::<gtk::GestureClick>().ok())
+            })
+            .next()
+            .expect("label click controller");
+        click.emit_by_name::<()>("released", &[&1i32, &4.0f64, &4.0f64]);
+        while main.iteration(false) {}
+        assert_eq!(slot.visible_child_name().as_deref(), Some("entry"));
+        let during = items.card.compute_bounds(&items.dimmer).unwrap();
+        assert_eq!(
+            (before.x(), before.y(), before.width(), before.height()),
+            (during.x(), during.y(), during.width(), during.height())
+        );
+
+        let entry = slot
+            .child_by_name("entry")
+            .and_then(|w| w.downcast::<gtk::Entry>().ok())
+            .unwrap();
+        let keys = entry
+            .observe_controllers()
+            .into_iter()
+            .filter_map(|c| {
+                c.ok()
+                    .and_then(|o| o.downcast::<gtk::EventControllerKey>().ok())
+            })
+            .next()
+            .expect("entry key controller");
+        keys.emit_by_name::<bool>(
+            "key-pressed",
+            &[
+                &relm4::gtk::gdk::Key::Escape,
+                &0u32,
+                &relm4::gtk::gdk::ModifierType::empty(),
+            ],
+        );
+        while main.iteration(false) {}
+        assert_eq!(slot.visible_child_name().as_deref(), Some("label"));
+        let after = items.card.compute_bounds(&items.dimmer).unwrap();
+        assert_eq!(
+            (before.x(), before.y(), before.width(), before.height()),
+            (after.x(), after.y(), after.width(), after.height())
+        );
+    });
+}
+
+#[test]
+fn set_selection_drop_hover_marks_only_selected_bound_cells() {
+    crate::on_gtk_thread(|| {
+        use relm4::gtk;
+        use relm4::gtk::prelude::*;
+
+        use super::Items;
+        use crate::app::Msg;
+        use crate::model::db::Db;
+        use crate::ui::overlay::Panel;
+        use crate::ui::Ctx;
+
+        let db = Db::shared_samples();
+        let (tx, _rx) = relm4::channel::<Msg>();
+        let overlay = gtk::Overlay::new();
+        let ctx = Ctx {
+            tx,
+            db,
+            panel: Panel::new(&overlay),
+        };
+        let items = Items::new(&ctx);
+        overlay.set_child(Some(&items.root));
+        let _win = crate::test_window(800, 600, &overlay);
+        items.set_items(
+            &[sample_item(1), sample_item(2), sample_item(3)],
+            false,
+        );
+        items.toggle_selected(0);
+        items.toggle_selected(1);
+        let main = relm4::gtk::glib::MainContext::default();
+        while main.iteration(false) {}
+
+        items.shared.set_selection_drop_hover(true);
+        let grid_active: Vec<_> =
+            crate::widget_descendants(items.grid.upcast_ref())
+                .into_iter()
+                .filter(|w| w.has_css_class("item-drop-group-active"))
+                .collect();
+        let col_active: Vec<_> =
+            crate::widget_descendants(items.column.upcast_ref())
+                .into_iter()
+                .filter(|w| w.has_css_class("item-drop-group-active"))
+                .collect();
+        assert_eq!(grid_active.len(), 2);
+        assert_eq!(col_active.len(), 2);
+
+        items.shared.set_selection_drop_hover(false);
+        let cleared: Vec<_> =
+            crate::widget_descendants(items.root.upcast_ref())
+                .into_iter()
+                .filter(|w| w.has_css_class("item-drop-group-active"))
+                .collect();
+        assert!(cleared.is_empty());
+    });
+}
+
+#[test]
+fn select_only_range_to_and_ids_add_follow_explorer_semantics() {
+    crate::on_gtk_thread(|| {
+        use relm4::gtk;
+
+        use super::Items;
+        use crate::app::Msg;
+        use crate::model::db::Db;
+        use crate::ui::overlay::Panel;
+        use crate::ui::Ctx;
+
+        let db = Db::shared_samples();
+        let (tx, _rx) = relm4::channel::<Msg>();
+        let overlay = gtk::Overlay::new();
+        let ctx = Ctx {
+            tx,
+            db,
+            panel: Panel::new(&overlay),
+        };
+        let items = Items::new(&ctx);
+        let list = [
+            sample_item(1),
+            sample_item(2),
+            sample_item(3),
+            sample_item(4),
+        ];
+        items.set_items(&list, false);
+
+        items.select_only(1);
+        assert_eq!(items.selected(), vec![list[1].id]);
+
+        items.select_range_to(3);
+        assert_eq!(items.selected(), vec![list[1].id, list[2].id, list[3].id]);
+
+        // Plain new selection replaces prior multi-selection.
+        items.select_only(0);
+        assert_eq!(items.selected(), vec![list[0].id]);
+
+        // Stage Shift+Click helper adds matching IDs without dropping existing.
+        let added = items.select_ids_add(&[list[2].id, list[3].id]);
+        assert_eq!(added, 2);
+        assert_eq!(items.selected(), vec![list[0].id, list[2].id, list[3].id]);
+
+        items.clear_selection();
+        assert!(items.selected().is_empty());
+    });
 }

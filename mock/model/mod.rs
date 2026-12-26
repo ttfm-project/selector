@@ -1,4 +1,6 @@
 pub mod db;
+pub mod decal;
+pub mod dir_drop;
 pub mod dnd;
 pub mod drafts;
 pub mod drop_plan;

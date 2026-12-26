@@ -25,6 +25,7 @@ use crate::model::query::{
 
 pub struct Bar {
     pub header: gtk::HeaderBar,
+    pub controls: gtk::Box,
     ctx: Ctx,
     frame: gtk::Box,
     blocks: gtk::Box,
@@ -358,6 +359,7 @@ impl Bar {
 
         Self {
             header,
+            controls: title,
             ctx: ctx.clone(),
             frame,
             blocks,

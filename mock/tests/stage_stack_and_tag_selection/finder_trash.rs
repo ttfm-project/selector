@@ -660,11 +660,10 @@ fn run_trash_checkboxes_and_unified_preview() {
 
     let stack = named_widget(&items.root, "items-view-stack");
     assert!(stack.has_css_class("trash-mode"));
-    let pill = descendants(items.root.upcast_ref())
+    let has_pill = descendants(items.root.upcast_ref())
         .into_iter()
-        .find(|w| w.has_css_class("floating-action-pill"))
-        .expect("pill must exist");
-    assert!(!pill.is_visible());
+        .any(|w| w.has_css_class("floating-action-pill"));
+    assert!(!has_pill);
 
     let bar = named_widget(&items.root, "delete-preview-bar");
     let icon_box = named_widget(&bar, "delete-preview-icon");

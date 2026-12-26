@@ -220,6 +220,7 @@ mod tests {
     mod focus_editor_and_open_integration;
     mod harness;
     mod helpers;
+    mod item_decal_dnd_integration;
     mod left_pane_integration;
     mod new_item_creation_integration;
     mod query_bar_mode_button;

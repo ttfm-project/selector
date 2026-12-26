@@ -1,6 +1,7 @@
 pub mod adder;
 pub mod bar;
 pub mod block;
+pub mod decal_dialog;
 pub mod dialogs;
 pub mod dnd;
 pub mod history_scale;
@@ -419,6 +420,26 @@ pub fn stack_icon_widget(size: i32) -> gtk::DrawingArea {
     area
 }
 
+/// Build a centered stack icon with a top-right item-count badge overlay.
+pub fn stack_icon_with_badge(size: i32, count: usize) -> gtk::Overlay {
+    let overlay = gtk::Overlay::new();
+    overlay.set_halign(gtk::Align::Center);
+    overlay.set_valign(gtk::Align::Center);
+
+    let icon = stack_icon_widget(size);
+    icon.set_margin_start(10);
+    icon.set_margin_end(10);
+    overlay.set_child(Some(&icon));
+
+    let badge = gtk::Label::new(Some(&count.to_string()));
+    badge.set_widget_name("stack-count-badge");
+    badge.add_css_class("decal-stack-badge");
+    badge.set_halign(gtk::Align::End);
+    badge.set_valign(gtk::Align::Start);
+    overlay.add_overlay(&badge);
+    overlay
+}
+
 #[cfg(test)]
 mod tests {
     use relm4::gtk;
@@ -540,6 +561,7 @@ mod tests {
             "legacy/text-editor-symbolic.svg",
             "mimetypes/application-x-addon-symbolic.svg",
             "mimetypes/text-x-generic-symbolic.svg",
+            "mimetypes/ttfm-item-symbolic.svg",
             "places/folder-documents-symbolic.svg",
             "places/folder-download-symbolic.svg",
             "places/folder-pictures-symbolic.svg",
@@ -579,6 +601,7 @@ mod tests {
                 "view-pin-symbolic",
                 "object-select-symbolic",
                 "text-x-generic-symbolic",
+                "ttfm-item-symbolic",
                 "avatar-default-symbolic",
                 "emblem-system-symbolic",
                 "application-x-addon-symbolic",
@@ -622,6 +645,19 @@ mod tests {
         assert_eq!(svg.matches("<path ").count(), 1, "{svg}");
         assert!(svg.contains("fill-rule=\"evenodd\""), "{svg}");
         for bad in ["stroke=", "fill=\"none\"", "<rect", "<circle"] {
+            assert!(!svg.contains(bad), "unexpected {bad} in {svg}");
+        }
+    }
+
+    #[test]
+    fn ttfm_item_symbolic_svg_has_single_baked_path() {
+        let svg_path = super::bundled_icon_theme_dir()
+            .join("Adwaita/symbolic/mimetypes/ttfm-item-symbolic.svg");
+        let svg = std::fs::read_to_string(&svg_path).unwrap();
+        assert_eq!(svg.matches("<path ").count(), 1, "{svg}");
+        for bad in
+            ["transform=", "stroke=", "fill=\"none\"", "<rect", "<circle"]
+        {
             assert!(!svg.contains(bad), "unexpected {bad} in {svg}");
         }
     }

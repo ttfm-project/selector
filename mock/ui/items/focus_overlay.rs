@@ -29,7 +29,8 @@ use crate::model::open_apps::{
 };
 use crate::model::preview::{
     clamp_text_font_size, focus_wheel_step, item_editability, load_preview,
-    Editability, FocusNav, FocusPreviewMode, PreviewContent, PreviewKind,
+    side_nav_height, Editability, FocusNav, FocusPreviewMode, PreviewContent,
+    PreviewKind,
 };
 use crate::model::tags::{
     definition_key, focus_actions_for, focus_type_for_definition,
@@ -128,8 +129,8 @@ fn side_nav_button(
     btn.set_tooltip_text(Some(tip));
     btn.set_halign(align);
     btn.set_valign(gtk::Align::Fill);
-    btn.set_margin_top(64);
-    btn.set_margin_bottom(64);
+    btn.set_margin_top(0);
+    btn.set_margin_bottom(0);
     btn.set_margin_start(0);
     btn.set_margin_end(0);
     btn.set_visible(false);
@@ -218,6 +219,29 @@ pub(super) fn focus_layer(
     );
     dimmer.add_overlay(&nav_prev);
     dimmer.add_overlay(&nav_next);
+    let prev_w: gtk::Widget = nav_prev.clone().upcast();
+    let next_w: gtk::Widget = nav_next.clone().upcast();
+    dimmer.connect_get_child_position(move |ov, widget| {
+        let is_next = if widget == &prev_w {
+            false
+        } else if widget == &next_w {
+            true
+        } else {
+            return None;
+        };
+        let (ov_w, ov_h) = (ov.width(), ov.height());
+        if ov_w <= 0 || ov_h <= 0 {
+            return None;
+        }
+        let (min_w, nat_w, _, _) =
+            widget.measure(gtk::Orientation::Horizontal, -1);
+        let w = nat_w.max(min_w).min(ov_w);
+        let (min_h, _, _, _) = widget.measure(gtk::Orientation::Vertical, w);
+        let h = side_nav_height(ov_h).max(min_h).min(ov_h);
+        let x = if is_next { (ov_w - w).max(0) } else { 0 };
+        let y = ((ov_h - h) / 2).max(0);
+        Some(gdk::Rectangle::new(x, y, w, h))
+    });
 
     let dimmer_scroll = gtk::EventControllerScroll::new(
         gtk::EventControllerScrollFlags::VERTICAL,
@@ -344,7 +368,7 @@ fn with_hotkey_slot(widget: gtk::Widget, keys: &[HotkeyCap]) -> gtk::Box {
     if keys.is_empty() {
         return slot;
     }
-    let hk = gtk::Box::new(gtk::Orientation::Horizontal, 3);
+    let hk = gtk::Box::new(gtk::Orientation::Horizontal, 2);
     hk.add_css_class("focus-action-hotkey");
     hk.set_halign(gtk::Align::Center);
     for (idx, cap) in keys.iter().enumerate() {
@@ -462,13 +486,14 @@ fn build_focus_title_widget(
     tx: &Tx,
 ) -> gtk::Widget {
     let editable = focused.len() == 1 && focused[0].id.is_stored() && !preview;
-    let slot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    let slot = gtk::Stack::new();
     slot.set_widget_name("focus-title-slot");
-    slot.set_hexpand(hexpand);
+    slot.set_transition_type(gtk::StackTransitionType::None);
+    slot.set_hhomogeneous(true);
+    slot.set_vhomogeneous(true);
+    slot.set_hexpand(true);
+    slot.set_halign(gtk::Align::Fill);
     slot.set_valign(gtk::Align::Center);
-    if !hexpand {
-        slot.set_halign(gtk::Align::Center);
-    }
 
     let label = gtk::Label::new(Some(&title));
     label.set_widget_name("focus-title-label");
@@ -485,7 +510,8 @@ fn build_focus_title_widget(
     dnd::drag_source(&label, move |_| {
         (!paths.is_empty()).then(|| (drag_title.clone(), dnd::files(&paths)))
     });
-    slot.append(&label);
+    slot.add_named(&label, Some("label"));
+    slot.set_visible_child_name("label");
 
     if !editable {
         return slot.upcast();
@@ -496,47 +522,48 @@ fn build_focus_title_widget(
     let entry = gtk::Entry::new();
     entry.set_widget_name("focus-title-entry");
     entry.add_css_class("focus-title-entry");
-    entry.set_hexpand(hexpand);
-    entry.set_visible(false);
-    slot.append(&entry);
+    entry.add_css_class(title_class);
+    entry.set_width_chars(1);
+    entry.set_hexpand(true);
+    entry.set_halign(gtk::Align::Fill);
+    if !hexpand {
+        gtk::prelude::EditableExt::set_alignment(&entry, 0.5);
+    }
+    slot.add_named(&entry, Some("entry"));
 
     let editing = Rc::new(Cell::new(false));
     let click = gtk::GestureClick::new();
     click.set_button(gdk::BUTTON_PRIMARY);
-    let (label_enter, entry_enter, editing_enter, title_enter) =
-        (label.clone(), entry.clone(), editing.clone(), title.clone());
+    let (slot_enter, entry_enter, editing_enter, title_enter) =
+        (slot.clone(), entry.clone(), editing.clone(), title.clone());
     click.connect_released(move |_, _, _, _| {
         if editing_enter.replace(true) {
             return;
         }
         entry_enter.set_text(&title_enter);
-        label_enter.set_visible(false);
-        entry_enter.set_visible(true);
+        slot_enter.set_visible_child_name("entry");
         entry_enter.grab_focus();
         entry_enter.select_region(0, -1);
     });
     label.add_controller(click);
 
-    let (label_ok, entry_ok, editing_ok, tx_ok) =
-        (label.clone(), entry.clone(), editing.clone(), tx.clone());
+    let (slot_ok, editing_ok, tx_ok) =
+        (slot.clone(), editing.clone(), tx.clone());
     entry.connect_activate(move |e| {
         if !editing_ok.replace(false) {
             return;
         }
         let next = e.text().to_string();
-        entry_ok.set_visible(false);
-        label_ok.set_visible(true);
+        slot_ok.set_visible_child_name("label");
         tx_ok.emit(Msg::RenameFocusedItem(next));
     });
 
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-    let (label_esc, entry_esc, editing_esc) =
-        (label.clone(), entry.clone(), editing.clone());
+    let (slot_esc, editing_esc) = (slot.clone(), editing.clone());
     keys.connect_key_pressed(move |_, key, _, _| {
         if key == gdk::Key::Escape && editing_esc.replace(false) {
-            entry_esc.set_visible(false);
-            label_esc.set_visible(true);
+            slot_esc.set_visible_child_name("label");
             return glib::Propagation::Stop;
         }
         glib::Propagation::Proceed
@@ -544,11 +571,11 @@ fn build_focus_title_widget(
     entry.add_controller(keys);
 
     let focus = gtk::EventControllerFocus::new();
-    let (label_blur, entry_blur, editing_blur, tx_blur, title_blur) =
-        (label, entry.clone(), editing, tx.clone(), title);
+    let (slot_blur, entry_blur, editing_blur, tx_blur, title_blur) =
+        (slot.clone(), entry.clone(), editing, tx.clone(), title);
     focus.connect_leave(move |_| {
-        let (label_idle, entry_idle, editing_idle, tx_idle, title_idle) = (
-            label_blur.clone(),
+        let (slot_idle, entry_idle, editing_idle, tx_idle, title_idle) = (
+            slot_blur.clone(),
             entry_blur.clone(),
             editing_blur.clone(),
             tx_blur.clone(),
@@ -559,8 +586,7 @@ fn build_focus_title_widget(
                 return;
             }
             let next = entry_idle.text().to_string();
-            entry_idle.set_visible(false);
-            label_idle.set_visible(true);
+            slot_idle.set_visible_child_name("label");
             if next.trim() != title_idle {
                 tx_idle.emit(Msg::RenameFocusedItem(next));
             }

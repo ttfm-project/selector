@@ -1540,3 +1540,44 @@ fn db_edit_rejects_untag_without_tag_query() {
         .edit("name:README.md", None, QueryType::Untag, &mut yes)
         .is_err());
 }
+
+#[test]
+fn decal_with_options_copies_tags_between_items() {
+    let dir = crate::test_support::TempHome::new("db-decal-unit");
+    let a = dir.join("a.txt");
+    let b = dir.join("b.txt");
+    std::fs::write(&a, "a").unwrap();
+    std::fs::write(&b, "b").unwrap();
+
+    let db = Db::with_samples().unwrap();
+    let ids = db.register(&[a, b]).unwrap();
+    let mut yes = Answer(true, 0);
+    let opts = ttfm::edit::WriteOptions::interactive()
+        .on_confirm(ttfm::config::ConfirmMode::Never);
+    db.edit_with_options(
+        &crate::model::tags::id_query(&[ids[0]]),
+        Some("project:copied"),
+        QueryType::Tag,
+        opts.clone(),
+        &mut yes,
+    )
+    .unwrap();
+    db.decal_with_options(
+        &crate::model::tags::id_query(&[ids[0]]),
+        "*: - path:",
+        &crate::model::tags::id_query(&[ids[1]]),
+        opts,
+        &mut yes,
+    )
+    .unwrap();
+    let dst = db
+        .items(&crate::model::tags::id_query(&[ids[1]]))
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert!(dst
+        .tags
+        .entries
+        .iter()
+        .any(|e| e.typed_tag == ttfm::TypedTag::new("project", "copied")));
+}

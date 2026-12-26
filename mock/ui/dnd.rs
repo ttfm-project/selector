@@ -274,9 +274,19 @@ pub fn drop_target(
     tx: &Tx,
     zone: impl Fn() -> Zone + 'static,
 ) {
+    drop_target_with_hover(widget, tx, zone, |_, _| {});
+}
+
+pub fn drop_target_with_hover(
+    widget: &impl IsA<gtk::Widget>,
+    tx: &Tx,
+    zone: impl Fn() -> Zone + 'static,
+    on_hover: impl Fn(bool, &Zone) + 'static,
+) {
     let target =
         gtk::DropTarget::new(Dragged::static_type(), gdk::DragAction::COPY);
     let zone = Rc::new(zone);
+    let on_hover = Rc::new(on_hover);
     let accept_zone = zone.clone();
     target.connect_accept(move |_, drop| {
         if is_drag_blocked()
@@ -289,7 +299,7 @@ pub fn drop_target(
         };
         can_accept_drop(&payload, &accept_zone(), is_focus_active())
     });
-    let enter_zone = zone.clone();
+    let (enter_zone, enter_hover) = (zone.clone(), on_hover.clone());
     target.connect_enter(move |_, _, _| {
         if is_drag_blocked() {
             return gdk::DragAction::empty();
@@ -298,27 +308,35 @@ pub fn drop_target(
         if current == Zone::SideTypeTab {
             preview_type_tab_hover(true);
         }
-        let Some(payload) = active_drag() else {
-            return gdk::DragAction::COPY;
+        let accepted = match active_drag() {
+            None => true,
+            Some(payload) => {
+                can_accept_drop(&payload, &current, is_focus_active())
+            }
         };
-        if can_accept_drop(&payload, &current, is_focus_active()) {
+        if accepted {
+            enter_hover(true, &current);
             gdk::DragAction::COPY
         } else {
             gdk::DragAction::empty()
         }
     });
-    let leave_zone = zone.clone();
+    let (leave_zone, leave_hover) = (zone.clone(), on_hover.clone());
     target.connect_leave(move |_| {
-        if leave_zone() == Zone::SideTypeTab {
+        let current = leave_zone();
+        if current == Zone::SideTypeTab {
             preview_type_tab_hover(false);
         }
+        leave_hover(false, &current);
     });
     let tx = tx.clone();
     target.connect_drop(move |_, value, _, _| {
         let dragged = value
             .get::<Dragged>()
             .expect("the drop target only accepts this type");
-        tx.emit(Msg::Dropped(dragged.0, zone()));
+        let current = zone();
+        on_hover(false, &current);
+        tx.emit(Msg::Dropped(dragged.0, current));
         true
     });
     widget.add_controller(target);
