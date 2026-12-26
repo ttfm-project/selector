@@ -5,19 +5,19 @@ mod tag_query;
 #[cfg(test)]
 use std::cell::Cell;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::rc::Rc;
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use ttfm::autocomplete::{resolve_ttql_candidates, TtqlRole};
 use ttfm::config::ConfirmMode;
 use ttfm::edit::confirm::ConfirmPrompt;
-use ttfm::edit::{EditResponse, QueryType, WriteOptions};
+use ttfm::edit::{DataInput, EditOp, EditResponse, QueryType, WriteOptions};
 use ttfm::indexing::Indexer;
 use ttfm::tag::TagRegistry;
-use ttfm::types::{ItemId, Order as SortOrder};
+use ttfm::types::{ItemId, Order as SortOrder, Seed};
 use ttfm::{
     Item, ItemKind, SearchOptions, SearchResponse, Store, TagType, TypedTag,
 };
@@ -31,13 +31,15 @@ pub use self::filter::{
     DeleteResult, DeleteSummary, TagCursor, TagFilter, TypeEntry, TypeMatch,
 };
 #[cfg(test)]
+pub(crate) use self::samples::sample_file_bytes;
+#[cfg(test)]
 use self::samples::{copy_dir_all, sample_template_root, SharedSampleSlot};
 use self::samples::{create_temp_root, write_samples, SAMPLE_TAGS};
 use self::tag_query::{CachedTagQuery, CrossDictCache};
-#[cfg(test)]
 pub(crate) use super::tags::escape_ttql_quoted;
 use super::tags::{
-    id_query, item_title, resolve_type_properties, tag_text, TypeProperties,
+    definition_key, id_query, parse_tag_title, resolve_type_properties,
+    tag_text, TypeProperties,
 };
 pub(in crate::model) use super::tags::{tag_exact_query, tag_glob_query};
 
@@ -50,13 +52,28 @@ const CROSS_PROBE_LIMIT: usize = 100;
 struct CachedSearch {
     query: String,
     order: Vec<SortOrder>,
+    seed: Seed,
+    used_seed: Option<u64>,
     short: bool,
     items: Vec<Item>,
 }
 
 impl CachedSearch {
-    fn matches(&self, query: &str, order: &[SortOrder], short: bool) -> bool {
-        self.query == query && self.order == order && self.short == short
+    fn matches(
+        &self,
+        query: &str,
+        order: &[SortOrder],
+        seed: Seed,
+        short: bool,
+    ) -> bool {
+        let random = order.iter().any(SortOrder::is_random);
+        if random && !matches!(seed, Seed::Value(_)) {
+            return false;
+        }
+        self.query == query
+            && self.order == order
+            && self.seed == seed
+            && self.short == short
     }
 }
 
@@ -67,10 +84,32 @@ pub struct Db {
     page_cache: RefCell<Option<CachedSearch>>,
     type_names: RefCell<Option<Vec<String>>>,
     tag_partitions: RefCell<Option<BTreeMap<String, usize>>>,
+    tag_ranks: RefCell<Option<HashMap<String, i64>>>,
     tag_cache: RefCell<Vec<CachedTagQuery>>,
     cross_dict_cache: RefCell<CrossDictCache>,
     #[cfg(test)]
     tag_query_count: Cell<usize>,
+}
+
+fn edit_op<'a>(
+    search: &'a str,
+    edit: Option<&'a str>,
+    query_type: QueryType,
+) -> Result<EditOp<'a>> {
+    match query_type {
+        QueryType::Tag => Ok(EditOp::Tag {
+            search_query: search,
+            edit_query: edit,
+        }),
+        QueryType::Untag => match edit {
+            Some(tag_query) => Ok(EditOp::Untag {
+                search_query: search,
+                tag_query,
+                tag_condition: None,
+            }),
+            None => bail!("untag requires a tag query"),
+        },
+    }
 }
 
 impl Db {
@@ -91,6 +130,7 @@ impl Db {
             page_cache: RefCell::new(None),
             type_names: RefCell::new(None),
             tag_partitions: RefCell::new(None),
+            tag_ranks: RefCell::new(None),
             tag_cache: RefCell::new(Vec::new()),
             cross_dict_cache: RefCell::new(CrossDictCache::default()),
             #[cfg(test)]
@@ -155,17 +195,18 @@ impl Db {
         self.page_cache.borrow_mut().take();
         self.type_names.borrow_mut().take();
         self.tag_partitions.borrow_mut().take();
+        self.tag_ranks.borrow_mut().take();
         self.tag_cache.borrow_mut().clear();
         self.cross_dict_cache.borrow_mut().clear();
     }
 
     #[cfg(test)]
-    pub(in crate::model) fn reset_tag_query_count(&self) {
+    pub(crate) fn reset_tag_query_count(&self) {
         self.tag_query_count.set(0);
     }
 
     #[cfg(test)]
-    pub(in crate::model) fn tag_query_count(&self) -> usize {
+    pub(crate) fn tag_query_count(&self) -> usize {
         self.tag_query_count.get()
     }
 
@@ -196,6 +237,27 @@ impl Db {
         self.tag_partitions().get(type_name).copied().unwrap_or(0)
     }
 
+    /// Return the stored tag definition's rank if known, using a lazy cache.
+    pub fn tag_rank(&self, tag: &TypedTag) -> Option<i64> {
+        if self.tag_ranks.borrow().is_none() {
+            let mut ranks = HashMap::new();
+            for item in self.short_hits("tag:*", None) {
+                let key = definition_key(&item);
+                if let Some(parsed) = parse_tag_title(&key) {
+                    ranks.insert(tag_text(&parsed), item.rank);
+                }
+                ranks.insert(key, item.rank);
+            }
+            self.tag_ranks.replace(Some(ranks));
+        }
+        let key = tag_text(tag);
+        self.tag_ranks.borrow().as_ref()?.get(&key).copied()
+    }
+
+    pub fn all_type_names(&self) -> Vec<String> {
+        self.type_names()
+    }
+
     fn type_names(&self) -> Vec<String> {
         if let Some(cached) = self.type_names.borrow().clone() {
             return cached;
@@ -207,20 +269,18 @@ impl Db {
         names
     }
 
-    fn edit_noconfirm(
+    pub(crate) fn edit_noconfirm(
         &self,
         search: &str,
         edit: Option<&str>,
         query_type: QueryType,
     ) -> Result<EditResponse> {
         self.invalidate_cache();
+        let op = edit_op(search, edit, query_type)?;
         let res = ttfm::edit::edit_with_io(
             &self.store,
             &self.registry,
-            search,
-            edit,
-            query_type,
-            None,
+            op,
             WriteOptions::noconfirm(),
             &mut Vec::new(),
             &mut std::io::empty(),
@@ -239,12 +299,17 @@ impl Db {
         query: &str,
         n: usize,
         offset: usize,
+        seed: Option<u64>,
     ) -> SearchResponse {
         let start = offset.min(items.len());
         let end = start.saturating_add(n).min(items.len());
         let has_more = end < items.len();
         let results = items[start..end].to_vec();
-        SearchResponse::from_results(results, None, has_more, n, offset, query)
+        let mut resp = SearchResponse::from_results(
+            results, None, has_more, n, offset, query,
+        );
+        resp.seed = seed;
+        resp
     }
 
     pub fn search(
@@ -264,18 +329,16 @@ impl Db {
                 options,
             );
         };
-        let hit =
-            self.page_cache.borrow().as_ref().is_some_and(|c| {
-                c.matches(query, &options.order, options.short)
-            });
+        let hit = self.page_cache.borrow().as_ref().is_some_and(|c| {
+            c.matches(query, &options.order, options.seed, options.short)
+        });
         if !hit {
             let full_options = SearchOptions {
                 n: None,
                 offset: None,
                 cid: None,
                 cache: false,
-                order: options.order.clone(),
-                short: options.short,
+                ..options.clone()
             };
             let full = ttfm::search::search_nowarn(
                 &self.store,
@@ -286,15 +349,22 @@ impl Db {
             self.page_cache.replace(Some(CachedSearch {
                 query: query.to_string(),
                 order: options.order.clone(),
+                seed: options.seed,
+                used_seed: full.seed,
                 short: options.short,
                 items: full.results,
             }));
         }
         let offset = options.offset.unwrap_or(0);
         let cache = self.page_cache.borrow();
-        let items =
-            &cache.as_ref().expect("page_cache was just populated").items;
-        Ok(Self::slice_page(items, query, n, offset))
+        let cached = cache.as_ref().expect("page_cache was just populated");
+        Ok(Self::slice_page(
+            &cached.items,
+            query,
+            n,
+            offset,
+            cached.used_seed,
+        ))
     }
 
     pub fn items(&self, query: &str) -> Result<Vec<Item>> {
@@ -308,14 +378,72 @@ impl Db {
         query_type: QueryType,
         prompt: &mut dyn ConfirmPrompt,
     ) -> Result<EditResponse> {
+        self.edit_with_options(
+            search,
+            edit,
+            query_type,
+            WriteOptions::interactive().on_confirm(ConfirmMode::Always),
+            prompt,
+        )
+    }
+
+    pub fn edit_with_options(
+        &self,
+        search: &str,
+        edit: Option<&str>,
+        query_type: QueryType,
+        options: WriteOptions,
+        prompt: &mut dyn ConfirmPrompt,
+    ) -> Result<EditResponse> {
+        self.invalidate_cache();
+        let op = edit_op(search, edit, query_type)?;
+        let res = ttfm::edit::edit_with_prompt(
+            &self.store,
+            &self.registry,
+            op,
+            options,
+            &mut Vec::new(),
+            prompt,
+        )?;
+        self.refresh_type_configs();
+        Ok(res)
+    }
+
+    pub fn edit_with_data_input(
+        &self,
+        search: &str,
+        edit: Option<&str>,
+        query_type: QueryType,
+        options: WriteOptions,
+        prompt: &mut dyn ConfirmPrompt,
+        input: &mut dyn DataInput,
+    ) -> Result<EditResponse> {
+        self.invalidate_cache();
+        let op = edit_op(search, edit, query_type)?;
+        let res = ttfm::edit::edit_with_input(
+            &self.store,
+            &self.registry,
+            op,
+            options,
+            &mut Vec::new(),
+            prompt,
+            input,
+        )?;
+        self.refresh_type_configs();
+        Ok(res)
+    }
+
+    pub fn replace(
+        &self,
+        old: &str,
+        new: &str,
+        prompt: &mut dyn ConfirmPrompt,
+    ) -> Result<EditResponse> {
         self.invalidate_cache();
         let res = ttfm::edit::edit_with_prompt(
             &self.store,
             &self.registry,
-            search,
-            edit,
-            query_type,
-            None,
+            EditOp::Replace { old, new },
             WriteOptions::interactive().on_confirm(ConfirmMode::Always),
             &mut Vec::new(),
             prompt,
@@ -382,20 +510,38 @@ impl Db {
     fn titles(&self, query: &str) -> Vec<String> {
         self.short_hits(query, None)
             .iter()
-            .map(item_title)
+            .map(definition_key)
             .collect()
     }
 
-    // The side pane only list these rows, so a failed listing shows no rows.
-    fn rows(&self, query: &str, offset: usize) -> (Vec<String>, bool) {
-        self.count_tag_query();
-        let options = SearchOptions {
+    fn short_page_options(
+        offset: usize,
+        random_seed: Option<u64>,
+    ) -> SearchOptions {
+        let (order, seed) = match random_seed {
+            Some(s) => (vec![SortOrder::random()], Seed::Value(s)),
+            None => (Vec::new(), Seed::Default),
+        };
+        SearchOptions {
             n: Some(TAG_PAGE),
             offset: Some(offset),
             cache: false,
+            order,
+            seed,
             short: true,
             ..SearchOptions::default()
-        };
+        }
+    }
+
+    // The side pane only list these rows, so a failed listing shows no rows.
+    fn rows_with_seed(
+        &self,
+        query: &str,
+        offset: usize,
+        random_seed: Option<u64>,
+    ) -> (Vec<String>, bool) {
+        self.count_tag_query();
+        let options = Self::short_page_options(offset, random_seed);
         let found = ttfm::search::search_nowarn(
             &self.store,
             &self.registry,
@@ -405,23 +551,18 @@ impl Db {
         let Ok(found) = found else {
             return (Vec::new(), false);
         };
-        let titles = found.results.iter().map(item_title).collect();
+        let titles = found.results.iter().map(definition_key).collect();
         (titles, found.has_more)
     }
 
-    fn projection_rows(
+    fn projection_rows_with_seed(
         &self,
         query: &str,
         offset: usize,
+        random_seed: Option<u64>,
     ) -> (Vec<Option<TypedTag>>, bool) {
         self.count_tag_query();
-        let options = SearchOptions {
-            n: Some(TAG_PAGE),
-            offset: Some(offset),
-            cache: false,
-            short: true,
-            ..SearchOptions::default()
-        };
+        let options = Self::short_page_options(offset, random_seed);
         let found = ttfm::search::search_nowarn(
             &self.store,
             &self.registry,
@@ -439,13 +580,28 @@ impl Db {
         (tags, found.has_more)
     }
 
+    fn projection_rows(
+        &self,
+        query: &str,
+        offset: usize,
+    ) -> (Vec<Option<TypedTag>>, bool) {
+        self.projection_rows_with_seed(query, offset, None)
+    }
+
     pub fn create_type(&self, tag_type: &TagType) -> Result<bool> {
         if self.knows_type(tag_type) {
             return Ok(false);
         }
         self.invalidate_cache();
         let name = tag_type.to_string();
-        ttfm::add_item(&self.store, &self.registry, "type", &name)?;
+        let id = ttfm::add_item(&self.store, &self.registry, "type", &name)?;
+        ttfm::rank::set_rank_by_id(
+            &self.store,
+            &self.registry,
+            id,
+            ItemKind::Type,
+            super::rank_adjust::CREATED_ITEM_RANK,
+        )?;
         self.refresh_type_configs();
         Ok(true)
     }
@@ -456,7 +612,14 @@ impl Db {
         }
         self.invalidate_cache();
         let content = tag.to_string();
-        ttfm::add_item(&self.store, &self.registry, "tag", &content)?;
+        let id = ttfm::add_item(&self.store, &self.registry, "tag", &content)?;
+        ttfm::rank::set_rank_by_id(
+            &self.store,
+            &self.registry,
+            id,
+            ItemKind::Tag,
+            super::rank_adjust::CREATED_ITEM_RANK,
+        )?;
         Ok(true)
     }
 
@@ -643,15 +806,8 @@ impl Db {
     pub fn ids_of(&self, paths: &[PathBuf]) -> Result<Vec<ItemId>> {
         let mut ids = Vec::new();
         for path in paths {
-            let (Some(parent), Some(name)) = (path.parent(), path.file_name())
-            else {
-                continue;
-            };
-            let query = format!(
-                "parentdir:\"{}\" & name:\"{}\"",
-                parent.display(),
-                name.to_string_lossy()
-            );
+            let escaped = escape_ttql_quoted(&path.to_string_lossy(), false);
+            let query = format!("path:\"{escaped}\"");
             ids.extend(self.items(&query)?.first().map(|item| item.id));
         }
         Ok(ids)
@@ -718,9 +874,11 @@ mod tests {
         let found = db.find_tag_item(&beta).unwrap();
         assert_eq!(found.item_kind, ItemKind::Tag);
         assert!(found.id.is_stored());
+        assert_eq!(db.tag_rank(&beta), Some(found.rank));
 
         let missing = parse_tag("project:does_not_exist").unwrap();
         assert!(db.find_tag_item(&missing).is_none());
+        assert!(db.tag_rank(&missing).is_none());
 
         let mood = TagType::from("mood");
         assert!(db.find_type_item(&mood).is_none());

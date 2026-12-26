@@ -1,12 +1,13 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::Result;
 use ttfm::edit::confirm::{
     ConfirmPrompt, ConfirmSummary, ConflictChoice, HardlinkChoice,
-    ReplaceChoice, TargetConflict,
+    IncludeDirChoice, NonEmptyDirChoice, ReplaceChoice, TargetConflict,
 };
 use ttfm::edit::{FsMove, QueryType};
+use ttfm::itemfile::PlannedVilla;
 use ttfm::types::{ItemId, Label, Order, SType};
 use ttfm::{SearchOptions, TagType};
 
@@ -52,6 +53,31 @@ impl ConfirmPrompt for Answer {
 
     fn ask_mkdir_confirmation(&mut self, _: &Path) -> Result<bool> {
         Ok(true)
+    }
+
+    fn ask_index_confirmation(&mut self, _: &Path) -> Result<bool> {
+        Ok(true)
+    }
+
+    fn ask_villa_confirmation(&mut self, _: &PlannedVilla) -> Result<bool> {
+        Ok(true)
+    }
+
+    fn ask_non_empty_dir_delete(
+        &mut self,
+        _: &ItemId,
+        _: &Path,
+        _: usize,
+    ) -> Result<NonEmptyDirChoice> {
+        Ok(NonEmptyDirChoice::DeleteAll)
+    }
+
+    fn ask_include_dir(&mut self, _: &[PathBuf]) -> Result<IncludeDirChoice> {
+        if self.0 {
+            Ok(IncludeDirChoice::Recursive)
+        } else {
+            Ok(IncludeDirChoice::Cancel)
+        }
     }
 }
 
@@ -1474,4 +1500,43 @@ fn untag_items_types_removes_type_tags_from_selected_items_and_keeps_defs() {
 
     let sys = TagType::from("rank");
     assert!(db.untag_items_types(&[files[0].id], &[sys]).is_err());
+}
+
+#[test]
+fn db_replace_updates_scoped_and_global_tags() {
+    let db = Db::with_samples().unwrap();
+    let files = db.items("project:selector").unwrap();
+    assert!(files.len() >= 2);
+    let first = &files[0];
+    let second = &files[1];
+
+    let mut no = Answer(false, 0);
+    let skipped = db
+        .replace("project:selector", "project:renamed", &mut no)
+        .unwrap();
+    assert_eq!(skipped.updated, 0);
+    assert_eq!(no.1, 1);
+
+    let scoped_old =
+        format!("item_id:{} & project:selector", first.id.as_i64());
+    let mut yes = Answer(true, 0);
+    let res = db
+        .replace(&scoped_old, "project:scoped_only", &mut yes)
+        .unwrap();
+    assert!(res.updated >= 1);
+    assert_eq!(db.items("project:scoped_only").unwrap().len(), 1);
+    assert!(db
+        .items("project:selector")
+        .unwrap()
+        .iter()
+        .any(|i| i.id == second.id));
+}
+
+#[test]
+fn db_edit_rejects_untag_without_tag_query() {
+    let db = Db::with_samples().unwrap();
+    let mut yes = Answer(true, 0);
+    assert!(db
+        .edit("name:README.md", None, QueryType::Untag, &mut yes)
+        .is_err());
 }

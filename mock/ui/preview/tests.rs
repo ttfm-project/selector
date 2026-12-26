@@ -48,14 +48,37 @@ fn preview_builders_support_two_slot_modes_close_and_viewer() {
             &tx,
         );
         let mut names = Vec::new();
+        let mut icons = Vec::new();
         let mut cur = modes.first_child();
         while let Some(child) = cur {
             if let Ok(b) = child.clone().downcast::<gtk::Button>() {
                 names.push(b.widget_name().to_string());
+                let icon = descendants(b.upcast_ref())
+                    .into_iter()
+                    .find_map(|w| w.downcast::<gtk::Image>().ok())
+                    .and_then(|img| img.icon_name().map(|s| s.to_string()));
+                icons.push(icon);
             }
             cur = child.next_sibling();
         }
         assert_eq!(names, vec!["focus-mode-large"]);
+        assert_eq!(icons, vec![Some("view-fullscreen-symbolic".to_string())]);
+
+        let modes_large = build_mode_switcher(
+            PreviewKind::Image,
+            FocusPreviewMode::Large,
+            &tx,
+        );
+        let restore_btn = modes_large
+            .first_child()
+            .and_downcast::<gtk::Button>()
+            .unwrap();
+        assert_eq!(restore_btn.widget_name(), "focus-mode-medium");
+        let restore_icon = descendants(restore_btn.upcast_ref())
+            .into_iter()
+            .find_map(|w| w.downcast::<gtk::Image>().ok())
+            .and_then(|img| img.icon_name().map(|s| s.to_string()));
+        assert_eq!(restore_icon.as_deref(), Some("view-restore-symbolic"));
 
         let pos = build_nav_pos_label(FocusNav {
             index: 0,

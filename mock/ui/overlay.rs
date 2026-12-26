@@ -36,6 +36,7 @@ pub struct Panel {
     anchor: Rc<RefCell<Option<gtk::Widget>>>,
     dismissed: Rc<RefCell<Option<gtk::Widget>>>,
     closed: Rc<RefCell<Vec<Rc<dyn Fn()>>>>,
+    inline_cancel: Rc<RefCell<Option<Rc<dyn Fn()>>>>,
     suspended: Rc<Cell<bool>>,
 }
 
@@ -55,6 +56,7 @@ impl Panel {
             anchor: Rc::default(),
             dismissed: Rc::default(),
             closed: Rc::default(),
+            inline_cancel: Rc::default(),
             suspended: Rc::default(),
         };
         let press = gtk::GestureClick::new();
@@ -183,6 +185,32 @@ impl Panel {
         })
     }
 
+    pub fn set_inline_cancel(&self, cancel: Option<Rc<dyn Fn()>>) {
+        self.inline_cancel.replace(cancel);
+    }
+
+    pub fn cancel_inline_or_close(&self) -> bool {
+        let cancel = self.inline_cancel.borrow_mut().take();
+        if let Some(cancel) = cancel {
+            cancel();
+            return true;
+        }
+        if self.is_open() {
+            self.close();
+            return true;
+        }
+        false
+    }
+
+    pub fn open_inline_candidates(
+        &self,
+        anchor: &impl IsA<gtk::Widget>,
+        content: &impl IsA<gtk::Widget>,
+    ) {
+        let y = f64::from(anchor.height().max(24));
+        self.place_card(anchor, 0.0, y, content.as_ref(), false, false, false);
+    }
+
     #[cfg(test)]
     pub fn open_above(
         &self,
@@ -221,10 +249,32 @@ impl Panel {
         focus_card: bool,
         above: bool,
     ) {
+        self.place_card(
+            anchor,
+            x,
+            y,
+            content.as_ref(),
+            focus_card,
+            above,
+            true,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn place_card(
+        &self,
+        anchor: &impl IsA<gtk::Widget>,
+        x: f64,
+        y: f64,
+        content: &gtk::Widget,
+        focus_card: bool,
+        above: bool,
+        with_backdrop: bool,
+    ) {
         self.close();
         self.anchor.replace(Some(anchor.as_ref().clone()));
         self.card.append(content);
-        self.backdrop.set_visible(true);
+        self.backdrop.set_visible(with_backdrop);
         self.card.set_visible(true);
         let at = gtk::graphene::Point::new(x as f32, y as f32);
         let point = anchor
@@ -408,5 +458,25 @@ mod tests {
     #[test]
     fn suspend_preserves_drag_source_and_toggle_above_opens_balloon() {
         crate::on_gtk_thread(run_suspend_and_open_above);
+    }
+
+    #[test]
+    fn cancel_inline_or_close_allows_callback_to_clear_inline_cancel() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        crate::on_gtk_thread(|| {
+            let overlay = gtk::Overlay::new();
+            let panel = Panel::new(&overlay);
+            let called = Rc::new(Cell::new(false));
+            let (p_cb, c_cb) = (panel.clone(), called.clone());
+            panel.set_inline_cancel(Some(Rc::new(move || {
+                c_cb.set(true);
+                p_cb.set_inline_cancel(None);
+            })));
+            assert!(panel.cancel_inline_or_close());
+            assert!(called.get());
+            assert!(!panel.cancel_inline_or_close());
+        });
     }
 }

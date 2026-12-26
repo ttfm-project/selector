@@ -34,9 +34,9 @@ fn run_stored_type_and_tag_focus() {
     pump(Duration::from_millis(20));
     let labels: Vec<String> = focus_card_buttons(&items_ui.root)
         .iter()
-        .filter_map(|b| b.label().map(|s| s.to_string()))
+        .filter_map(button_text)
         .collect();
-    assert!(labels.iter().any(|l| l == "↑ 検索"), "{labels:?}");
+    assert!(labels.iter().any(|l| l == "選択"), "{labels:?}");
     assert!(labels.iter().any(|l| l == "& 追加"), "{labels:?}");
 
     // Stored Tag item resolves from focus cache and opens focus card.
@@ -52,12 +52,13 @@ fn run_stored_type_and_tag_focus() {
     pump(Duration::from_millis(20));
     let labels: Vec<String> = focus_card_buttons(&items_ui.root)
         .iter()
-        .filter_map(|b| b.label().map(|s| s.to_string()))
+        .filter_map(button_text)
         .collect();
-    assert!(labels.iter().any(|l| l == "↑ 検索"), "{labels:?}");
+    assert!(labels.iter().any(|l| l == "選択"), "{labels:?}");
     assert!(labels.iter().any(|l| l == "& 追加"), "{labels:?}");
-    assert!(labels.iter().any(|l| l == "削除"), "{labels:?}");
-    assert!(labels.iter().any(|l| l == "仮置きへ固定"), "{labels:?}");
+    assert!(!labels.iter().any(|l| l == "削除"), "{labels:?}");
+    assert!(labels.iter().any(|l| l == "仮留"), "{labels:?}");
+    assert!(labels.iter().any(|l| l == "▾"), "{labels:?}");
 }
 
 #[test]
@@ -75,7 +76,7 @@ fn run_query_bar_compacts_when_overflowing() {
     let _win = crate::test_window(1100, 200, &overlay);
 
     let single_query = QueryBar::new(&format!("parentdir:{long_path}"));
-    bar_wide.show(&single_query, false);
+    bar_wide.show(&single_query);
     pump(Duration::from_millis(30));
     assert!(
         visible_label_identicons(bar_wide.header.upcast_ref()).is_empty(),
@@ -89,16 +90,49 @@ fn run_query_bar_compacts_when_overflowing() {
     );
     let id_query =
         QueryBar::new("item_id:2305843009213693952 & file_id:987654321");
-    bar_wide.show(&id_query, false);
+    bar_wide.show(&id_query);
     pump(Duration::from_millis(30));
     let id_icons = visible_label_identicons(bar_wide.header.upcast_ref());
-    assert_eq!(id_icons.len(), 2, "item_id and file_id always iconize");
+    assert_eq!(id_icons.len(), 1, "only file_id always identiconizes");
     assert!(id_icons
         .iter()
         .all(|i| i.content_width() == 20 && i.content_height() == 12));
+    let origin_icons: Vec<gtk::Image> =
+        descendants(bar_wide.header.upcast_ref())
+            .into_iter()
+            .filter(|w| w.has_css_class("origin-id-icon") && w.is_visible())
+            .filter_map(|w| w.downcast::<gtk::Image>().ok())
+            .collect();
+    assert_eq!(origin_icons.len(), 1, "{origin_icons:?}");
+    assert_eq!(
+        origin_icons[0].icon_name().as_deref(),
+        Some("text-x-generic-symbolic")
+    );
     let id_texts = visible_label_texts(bar_wide.header.upcast_ref());
     assert!(id_texts.iter().any(|t| t == "item_id:"), "{id_texts:?}");
+    assert!(id_texts.iter().any(|t| t == "0"), "{id_texts:?}");
     assert!(id_texts.iter().any(|t| t == "file_id:"), "{id_texts:?}");
+
+    let local_q = QueryBar::new("item_id:File(1) & filelink:File(2)");
+    bar_wide.show(&local_q);
+    pump(Duration::from_millis(30));
+    assert!(
+        visible_label_identicons(bar_wide.header.upcast_ref()).is_empty(),
+        "item_id and filelink use origin icons instead of identicons"
+    );
+    let local_icons: Vec<gtk::Image> =
+        descendants(bar_wide.header.upcast_ref())
+            .into_iter()
+            .filter(|w| w.has_css_class("origin-id-icon") && w.is_visible())
+            .filter_map(|w| w.downcast::<gtk::Image>().ok())
+            .collect();
+    assert_eq!(local_icons.len(), 2, "{local_icons:?}");
+    assert!(local_icons
+        .iter()
+        .all(|i| i.icon_name().as_deref() == Some("text-x-generic-symbolic")));
+    let local_texts = visible_label_texts(bar_wide.header.upcast_ref());
+    assert!(local_texts.iter().any(|t| t == "1"), "{local_texts:?}");
+    assert!(local_texts.iter().any(|t| t == "2"), "{local_texts:?}");
     drop(_win);
 
     let (ctx2, overlay2, _seen2) = setup();
@@ -112,7 +146,7 @@ fn run_query_bar_compacts_when_overflowing() {
         "status:a & (project:alpha_01 | project:bravo_01 | \
              project:delta_01 | project:gamma_01 | project:omega_01)",
     );
-    bar_narrow.show(&multi_query, false);
+    bar_narrow.show(&multi_query);
     pump(Duration::from_millis(30));
 
     let icons = visible_label_identicons(bar_narrow.header.upcast_ref());
@@ -269,7 +303,7 @@ fn run_right_pane_card_and_focus_tags() {
     );
     drop(_win);
 
-    // Center pane card compacts long tag; Focus Card shows full text.
+    // Center pane card shows tag icons with tooltips; Focus Card keeps chips off.
     let (ctx_i, overlay_i, _) = setup();
     let items_ui = Items::new(&ctx_i);
     let items_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -278,21 +312,20 @@ fn run_right_pane_card_and_focus_tags() {
     let _win = crate::test_window(900, 600, &overlay_i);
 
     items_ui.set_items(std::slice::from_ref(&item), false);
+    items_ui.set_grid_size(crate::model::view_prefs::CardSize::IconLarge);
     items_ui.show(false, false, &[], None, None);
     pump(Duration::from_millis(30));
     let card = item_card_widget(&items_ui.root, &item);
-    let card_short = descendants(&card)
+    let card_icons: Vec<gtk::Widget> = descendants(&card)
         .into_iter()
-        .find(|w| {
-            w.has_css_class("tag-chip") && has_chip_text(w, "status:todo")
-        })
-        .expect("short card tag must exist");
-    let card_long = descendants(&card)
-        .into_iter()
-        .find(|w| w.has_css_class("tag-chip") && has_chip_text(w, &long_text))
-        .expect("long card tag must exist");
-    assert!(visible_label_identicons(&card_short).is_empty());
-    assert_eq!(visible_label_identicons(&card_long).len(), 1);
+        .filter(|w| w.has_css_class("card-tag-icon"))
+        .collect();
+    assert_eq!(card_icons.len(), 4);
+    assert_eq!(card_icons[0].tooltip_text().as_deref(), Some("status:todo"));
+    assert_eq!(
+        card_icons[1].tooltip_text().as_deref(),
+        Some(long_text.as_str())
+    );
 
     items_ui.show(false, false, std::slice::from_ref(&item), Some(false), None);
     pump(Duration::from_millis(25));
@@ -338,14 +371,27 @@ fn id_tags_always_iconize_and_tag_copy_writes_clipboard() {
     crate::on_gtk_thread(run_id_tags_and_tag_copy);
 }
 
+fn visible_origin_id_icons(root: &gtk::Widget) -> Vec<gtk::Image> {
+    descendants(root)
+        .into_iter()
+        .filter(|w| w.has_css_class("origin-id-icon") && w.is_visible())
+        .filter_map(|w| w.downcast::<gtk::Image>().ok())
+        .collect()
+}
+
 fn run_id_tags_and_tag_copy() {
     let item_tag = parse_tag("item_id:2305843009213693952").unwrap();
+    let filelink_tag =
+        TypedTag::new(SType::Filelink, ttfm::Origin::File.block_lo() + 5);
     let file_tag = parse_tag("file_id:987654321").unwrap();
     let plain_tag = parse_tag("status:todo").unwrap();
     let item_text = item_tag.to_string();
+    let filelink_text = filelink_tag.to_string();
     let file_text = file_tag.to_string();
+    assert_eq!(item_text, "item_id:File(0)");
+    assert_eq!(filelink_text, "filelink:File(5)");
 
-    // Wide stage pane iconizes item_id/file_id by default.
+    // Wide stage pane uses origin icon for item_id and identicon for file_id.
     let (ctx, overlay, seen) = setup();
     let side = Side::new(&ctx);
     let items_ui = Items::new(&ctx);
@@ -365,9 +411,19 @@ fn run_id_tags_and_tag_copy() {
     side.show_stage(&shelf, false);
     pump(Duration::from_millis(30));
     let chips = stage_chip_buttons(&side.stage);
-    assert_eq!(visible_label_identicons(chips[0].upcast_ref()).len(), 1);
+    assert!(visible_label_identicons(chips[0].upcast_ref()).is_empty());
+    let stage_id_icons = visible_origin_id_icons(chips[0].upcast_ref());
+    assert_eq!(stage_id_icons.len(), 1);
+    assert_eq!(
+        stage_id_icons[0].icon_name().as_deref(),
+        Some("text-x-generic-symbolic")
+    );
+    assert!(visible_label_texts(chips[0].upcast_ref())
+        .iter()
+        .any(|t| t == "0"));
     assert_eq!(visible_label_identicons(chips[1].upcast_ref()).len(), 1);
     assert!(visible_label_identicons(chips[2].upcast_ref()).is_empty());
+    assert!(visible_origin_id_icons(chips[2].upcast_ref()).is_empty());
 
     // Bottom-pane Staged::Tags context menu has "コピー".
     right_click_widget(chips[0].upcast_ref());
@@ -384,11 +440,13 @@ fn run_id_tags_and_tag_copy() {
         "{msgs:?}"
     );
 
-    // Wide right pane Tag tab defaults item_id/file_id to identicons.
+    // Wide right pane uses origin icons for item_id/filelink and identicon for
+    // file_id.
     side.show_inspector(
         1,
         vec![
             (item_tag.clone(), 1),
+            (filelink_tag.clone(), 1),
             (file_tag.clone(), 1),
             (plain_tag.clone(), 1),
         ],
@@ -405,11 +463,28 @@ fn run_id_tags_and_tag_copy() {
             })
             .unwrap_or_else(|| panic!("chip {text} must exist"))
     };
-    assert_eq!(visible_label_identicons(&find_any(&item_text)).len(), 1);
+    let insp_item = find_any(&item_text);
+    assert!(visible_label_identicons(&insp_item).is_empty());
+    let insp_item_icons = visible_origin_id_icons(&insp_item);
+    assert_eq!(insp_item_icons.len(), 1);
+    assert_eq!(
+        insp_item_icons[0].icon_name().as_deref(),
+        Some("text-x-generic-symbolic")
+    );
+    let insp_link = find_any(&filelink_text);
+    assert!(visible_label_identicons(&insp_link).is_empty());
+    let insp_link_icons = visible_origin_id_icons(&insp_link);
+    assert_eq!(insp_link_icons.len(), 1);
+    assert_eq!(
+        insp_link_icons[0].icon_name().as_deref(),
+        Some("text-x-generic-symbolic")
+    );
     assert_eq!(visible_label_identicons(&find_any(&file_text)).len(), 1);
-    assert!(visible_label_identicons(&find_any("status:todo")).is_empty());
+    let insp_plain = find_any("status:todo");
+    assert!(visible_label_identicons(&insp_plain).is_empty());
+    assert!(visible_origin_id_icons(&insp_plain).is_empty());
 
-    // Center card iconizes item_id/file_id, Focus Card keeps full text.
+    // Center card shows tag icons for item_id/file_id; Focus Card omits chips.
     let mut item = Item::new_empty(ItemId::Stored(950), ttfm::ItemKind::File);
     item.tags.push(item_tag.clone(), ttfm::Origin::User);
     item.tags.push(file_tag.clone(), ttfm::Origin::User);
@@ -417,7 +492,19 @@ fn run_id_tags_and_tag_copy() {
     items_ui.show(false, false, &[], None, None);
     pump(Duration::from_millis(30));
     let card = item_card_widget(&items_ui.root, &item);
-    assert_eq!(visible_label_identicons(&card).len(), 2);
+    let card_icons: Vec<gtk::Widget> = descendants(&card)
+        .into_iter()
+        .filter(|w| w.has_css_class("card-tag-icon"))
+        .collect();
+    assert_eq!(card_icons.len(), 4);
+    assert_eq!(
+        card_icons[0].tooltip_text().as_deref(),
+        Some(item_text.as_str())
+    );
+    assert_eq!(
+        card_icons[1].tooltip_text().as_deref(),
+        Some(file_text.as_str())
+    );
 
     items_ui.show(false, false, std::slice::from_ref(&item), Some(false), None);
     pump(Duration::from_millis(40));
@@ -435,7 +522,7 @@ fn run_id_tags_and_tag_copy() {
     items_ui.show(false, false, &[], None, None);
 
     // Query-bar tag block right-click offers "コピー" -> Msg::CopyText.
-    bar.show(&QueryBar::new(&file_text), false);
+    bar.show(&QueryBar::new(&file_text));
     pump(Duration::from_millis(40));
     let qblock = descendants(bar.header.upcast_ref())
         .into_iter()
@@ -661,13 +748,27 @@ fn run_type_stack_and_tab_gestures() {
         .iter()
         .any(|t| t == "Type スタック (2 件)"));
     let buttons = focus_card_buttons(&items_ui.root);
-    button_with_label(&buttons, "↑ 検索").emit_clicked();
+    button_with_label(&buttons, "選択").emit_clicked();
     button_with_label(&buttons, "& 追加").emit_clicked();
-    button_with_label(&buttons, "アイテムとして表示").emit_clicked();
+    if buttons
+        .iter()
+        .any(|b| button_text(b).as_deref() == Some("アイテムとして表示"))
+    {
+        button_with_label(&buttons, "アイテムとして表示").emit_clicked();
+    } else {
+        button_with_label(&buttons, "▾").emit_clicked();
+        pump(Duration::from_millis(20));
+        let more = named_widget(&overlay, "focus-more-actions-menu");
+        let more_btns: Vec<gtk::Button> = descendants(&more)
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::Button>().ok())
+            .collect();
+        button_with_label(&more_btns, "アイテムとして表示").emit_clicked();
+    }
     let member = descendants(&focus)
         .into_iter()
         .filter_map(|w| w.downcast::<gtk::Button>().ok())
-        .find(|b| b.label().as_deref() == Some("[TYPE] project"))
+        .find(|b| b.label().as_deref() == Some("project"))
         .expect("member Type button must exist");
     member.emit_clicked();
     let msgs = drain(&seen);
@@ -1222,7 +1323,7 @@ fn run_focus_locks_query_bar() {
 
     let mut query = QueryBar::new("project:selector");
     query.raw_mode = true;
-    bar.show(&query, false);
+    bar.show(&query);
 
     let mut shelf = StageShelf::default();
     let stage_id = shelf
@@ -1237,10 +1338,10 @@ fn run_focus_locks_query_bar() {
     let mode = frame
         .prev_sibling()
         .expect("mode button must precede frame");
-    let view_btn = descendants(bar.header.upcast_ref())
+    let view_btn = descendants(items_ui.root.upcast_ref())
         .into_iter()
-        .find(|w| w.tooltip_text().as_deref() == Some("一覧表示切替"))
-        .expect("view button must exist");
+        .find(|w| w.widget_name() == "items-view-toggle")
+        .expect("view button must exist in center pane");
     let settings_btn = descendants(bar.header.upcast_ref())
         .into_iter()
         .find(|w| w.tooltip_text().as_deref() == Some("メニュー・設定"))
@@ -1266,7 +1367,7 @@ fn run_focus_locks_query_bar() {
     // Entering focus locks query bar & panel, keeps stage active.
     let item = ctx.db.items("item_kind:file").unwrap()[0].clone();
     bar.set_locked(true);
-    bar.show(&query, false);
+    bar.show(&query);
     items_ui.show(false, false, &[item], Some(false), None);
     pump(Duration::from_millis(20));
 
@@ -1318,7 +1419,7 @@ fn run_focus_locks_query_bar() {
 
     // Leaving focus unlocks query bar frame and mode toggle.
     bar.set_locked(false);
-    bar.show(&query, false);
+    bar.show(&query);
     assert!(frame.is_sensitive());
     assert!(mode.is_sensitive());
 }

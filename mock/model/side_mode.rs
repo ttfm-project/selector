@@ -1,3 +1,6 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use ttfm::{TagType, TypedTag};
 
 use super::db::{TagFilter, TypeEntry, TypeMatch};
@@ -36,6 +39,31 @@ pub struct SideModeState {
     pub func: QueryFunc,
     pub focus_active: bool,
     pub preview_readonly: bool,
+    pub random_seed: Option<u64>,
+}
+
+static SEED_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+pub fn next_random_seed(prev: Option<u64>) -> u64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    let seq = SEED_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut candidate = splitmix64(nanos ^ seq.wrapping_mul(0x9e37_79b9));
+    if candidate == 0 {
+        candidate = 1;
+    }
+    if Some(candidate) == prev {
+        candidate = splitmix64(candidate ^ 1).max(1);
+    }
+    candidate
 }
 
 impl SideModeState {
@@ -144,6 +172,21 @@ impl SideModeState {
         self.focus_active = focused;
         let func_reset = focused && self.consume_func_oneshot();
         Some(FocusModeEffect { func_reset })
+    }
+
+    pub fn toggle_random(&mut self) -> Option<u64> {
+        self.random_seed = match self.random_seed {
+            Some(_) => None,
+            None => Some(next_random_seed(None)),
+        };
+        self.random_seed
+    }
+
+    pub fn reroll_random(&mut self) -> Option<u64> {
+        let prev = self.random_seed?;
+        let next = next_random_seed(Some(prev));
+        self.random_seed = Some(next);
+        Some(next)
     }
 
     pub fn clear_button_state(
@@ -657,5 +700,29 @@ mod tests {
                 match_kind: TypeMatch::Exact,
             }]
         );
+    }
+
+    #[test]
+    fn random_mode_toggles_and_rerolls_distinct_seeds() {
+        let mut st = SideModeState::default();
+        assert_eq!(st.random_seed, None);
+        assert_eq!(st.reroll_random(), None);
+
+        let s1 = st.toggle_random().expect("first toggle enables random");
+        assert_ne!(s1, 0);
+        assert_eq!(st.random_seed, Some(s1));
+
+        let s2 = st.reroll_random().expect("reroll keeps random active");
+        assert_ne!(s2, 0);
+        assert_ne!(s2, s1);
+        assert_eq!(st.random_seed, Some(s2));
+
+        assert_eq!(st.toggle_random(), None);
+        assert_eq!(st.random_seed, None);
+        assert_eq!(st.reroll_random(), None);
+
+        let s3 = st.toggle_random().expect("second enable generates seed");
+        assert_ne!(s3, 0);
+        assert_ne!(s3, s2);
     }
 }

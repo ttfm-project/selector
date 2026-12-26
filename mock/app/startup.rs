@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use super::{App, Outcome, HISTORY_TAIL};
+use crate::model::drafts::DraftStore;
 use crate::model::favorites::FavoritesStore;
 use crate::model::history::HistoryStore;
 use crate::model::query::{validate, QueryBar, STAR_QUERY};
@@ -11,6 +12,7 @@ pub(super) struct Startup {
     pub(super) favorites: FavoritesStore,
     pub(super) query: QueryBar,
     pub(super) ui_prefs: UiPrefsStore,
+    pub(super) drafts: DraftStore,
     pub(super) problems: Vec<String>,
 }
 
@@ -18,6 +20,7 @@ struct Stores {
     favorites: FavoritesStore,
     history: HistoryStore,
     ui_prefs: UiPrefsStore,
+    drafts: DraftStore,
 }
 
 fn or_note<T>(
@@ -43,12 +46,14 @@ fn open_stores(home: PathBuf, problems: &mut Vec<String>) -> Stores {
     let favorites = or_note(favorites, FavoritesStore::detached, problems);
     let history = HistoryStore::open_tail(home.clone(), HISTORY_TAIL);
     let history = or_note(history, HistoryStore::default, problems);
+    let drafts = DraftStore::new(home.clone());
     let ui_prefs = UiPrefsStore::load(home);
     let ui_prefs = or_note(ui_prefs, UiPrefsStore::detached, problems);
     Stores {
         favorites,
         history,
         ui_prefs,
+        drafts,
     }
 }
 
@@ -58,6 +63,7 @@ fn detached_stores(error: String, problems: &mut Vec<String>) -> Stores {
         favorites: FavoritesStore::detached(),
         history: HistoryStore::default(),
         ui_prefs: UiPrefsStore::detached(),
+        drafts: DraftStore::detached(),
     }
 }
 
@@ -90,6 +96,7 @@ pub(super) fn startup_in(home: Result<PathBuf, String>) -> Startup {
         favorites,
         query,
         ui_prefs,
+        drafts: stores.drafts,
         problems,
     }
 }

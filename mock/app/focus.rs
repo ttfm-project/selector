@@ -9,11 +9,17 @@ use ttfm::{Item, TagType, TypedTag};
 
 use super::{App, Outcome, StageId};
 use crate::model::db::Db;
-use crate::model::preview::{load_preview, PreviewContent};
+use crate::model::open_apps::{
+    launch_external_app, resolve_open_app, ResolvedOpenApp,
+};
+use crate::model::preview::{
+    item_editability, load_preview, Editability, PreviewContent,
+};
 use crate::model::stage::staged_for_focus;
 use crate::model::tags::{
-    copy_text_for_selection, focus_query_operand, id_query, item_all_tags,
-    item_path, virtual_tag_item, virtual_type_item,
+    copy_text_for_selection, definition_key, focus_query_operand, id_query,
+    item_all_tags, item_path, parse_tag_title, virtual_tag_item,
+    virtual_type_item,
 };
 
 /// Configure the footer status label to ellipsize long notes safely.
@@ -86,8 +92,37 @@ fn find_items(
         .collect()
 }
 
+pub(crate) fn refresh_focus_items_from(
+    db: &Db,
+    focus_items: &[Item],
+) -> (Vec<ItemId>, Vec<Item>) {
+    let refreshed: Vec<Item> = focus_items
+        .iter()
+        .map(|item| match item.item_kind {
+            ttfm::ItemKind::Tag => parse_tag_title(&definition_key(item))
+                .and_then(|tag| db.find_tag_item(&tag))
+                .unwrap_or_else(|| item.clone()),
+            ttfm::ItemKind::Type => db
+                .find_type_item(&TagType::from(definition_key(item)))
+                .unwrap_or_else(|| item.clone()),
+            _ if item.id.is_stored() => db
+                .items(&id_query(&[item.id]))
+                .ok()
+                .and_then(|mut found| found.pop())
+                .unwrap_or_else(|| item.clone()),
+            _ => item.clone(),
+        })
+        .collect();
+    let stored_ids = refreshed
+        .iter()
+        .filter(|item| item.id.is_stored())
+        .map(|item| item.id)
+        .collect();
+    (stored_ids, refreshed)
+}
+
 /// Resolve currently focused items, returning cached Type/Tag items directly
-/// instead of re-querying `item_id:` (which only fetches File/Note items).
+/// instead of re-querying `item_id:` (which only fetches File/Item items).
 pub(crate) fn resolve_focused_items(
     db: &Db,
     items: &[Item],
@@ -195,6 +230,8 @@ impl App {
     }
 
     pub(crate) fn clear_focus(&mut self) {
+        self.flush_active_draft_note();
+        self.list.end_inline_edit();
         self.focus.clear();
         self.focus_items.clear();
     }
@@ -226,9 +263,12 @@ impl App {
     }
 
     pub(crate) fn focus_on(&mut self, ids: Vec<ItemId>) {
+        self.flush_active_draft_note();
+        self.list.end_inline_edit();
         if !ids.is_empty() {
             self.focus_items.clear();
             self.focus = ids;
+            self.maybe_restore_draft_for_focus();
         }
     }
 
@@ -336,15 +376,32 @@ impl App {
 
     pub(super) fn open_focused(&mut self) -> Outcome {
         let items = self.focused_items();
-        self.clear_focus();
         if let [item] = items.as_slice() {
             if let Some(query) = focus_query_operand(item) {
+                self.clear_focus();
                 if self.delete_preview.is_some() {
                     return Ok(());
                 }
                 return self.set_query(&query);
             }
+            let can_inline_edit =
+                item_editability(item) == Editability::Editable;
+            let resolved = resolve_open_app(
+                &self.ui_prefs.data.open_apps,
+                item,
+                can_inline_edit,
+            );
+            if resolved == ResolvedOpenApp::BuiltinEditor {
+                return self.start_inline_edit();
+            }
+            if let Some(path) = item_path(item) {
+                let note = launch_external_app(&path, &resolved)?;
+                self.clear_focus();
+                self.note(note);
+                return Ok(());
+            }
         }
+        self.clear_focus();
         let paths: Vec<String> = items
             .iter()
             .filter_map(item_path)

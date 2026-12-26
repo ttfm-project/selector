@@ -1,0 +1,274 @@
+.focus-dimmer {
+    background-color: rgba(0, 0, 0, 0.45);
+}
+box.focus-card {
+    background-image: none;
+    background-color: @surface_elevated;
+    color: @fg_elevated;
+    border-radius: 14px;
+    border: 2px solid @accent_color;
+    box-shadow: 0 16px 48px rgba(0, 0, 0, 0.7);
+    padding: 24px;
+}
+box.focus-card.focus-card-medium {
+    padding: 18px;
+}
+.focus-card-shell.focus-card-shell-large {
+    margin: 10px 64px;
+}
+.focus-id-tab {
+    margin: 2px 0 0 2px;
+    padding: 7px 12px 7px 12px;
+    min-height: 0;
+    font-size: 13px;
+    color: @fg_elevated;
+    background-color: @surface_elevated;
+    border: none;
+    border-radius: 12px 0 10px 0;
+}
+.focus-card-shell.focus-card-shell-large .focus-id-tab {
+    border-radius: 8px 0 10px 0;
+}
+.focus-id-tab:hover {
+    background-color: @surface_elevated_hover;
+}
+.focus-id-tab.focus-id-tab-volatile:hover {
+    background-color: @surface_elevated;
+}
+.focus-viewer-id {
+    padding: 3px 9px;
+    border-radius: 6px;
+    font-size: 13px;
+    color: @fg_elevated;
+    background-color: alpha(white, 0.08);
+    border: 1px solid alpha(white, 0.18);
+}
+.focus-viewer-id:hover {
+    background-color: alpha(white, 0.16);
+}
+.focus-viewer-id.focus-viewer-id-volatile:hover {
+    background-color: alpha(white, 0.08);
+}
+box.focus-card.focus-card-large {
+    margin: 0;
+    padding: 10px 14px;
+    border-radius: 10px;
+}
+box.focus-card.focus-card-viewer {
+    margin: 0;
+    padding: 0;
+    border-width: 0;
+    border-radius: 0;
+    background-color: @surface_viewer;
+    box-shadow: none;
+}
+.focus-viewer-bar {
+    min-height: 28px;
+}
+.focus-viewer-bar button,
+.focus-viewer-bar togglebutton {
+    min-height: 0;
+    min-width: 0;
+    padding: 3px 8px;
+    font-size: 12px;
+}
+.focus-preview-modes button,
+button.focus-close-btn {
+    min-height: 0;
+    min-width: 26px;
+    padding: 3px 6px;
+    font-size: 12px;
+}
+button.focus-nav-side {
+    min-width: 60px;
+    min-height: 64px;
+    padding: 4px;
+    border-radius: 10px;
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+    font-size: 18px;
+    color: alpha(@fg_elevated, 0.58);
+    text-shadow: 0 1px 3px rgba(0, 0, 0, 0.55);
+    transition: opacity 220ms ease, color 140ms ease, text-shadow 140ms ease;
+}
+button.focus-nav-side:hover {
+    background-color: transparent;
+    background-image: none;
+    box-shadow: none;
+    color: #ffffff;
+    font-size: 22px;
+    text-shadow:
+        0 0 10px alpha(white, 0.72),
+        0 1px 4px rgba(0, 0, 0, 0.85);
+}
+button.focus-nav-side:active {
+    background-color: transparent;
+    background-image: none;
+    box-shadow: none;
+    color: #ffffff;
+}
+button.focus-nav-side:disabled {
+    opacity: 0.25;
+}
+.focus-hud-bar {
+    background-color: rgba(24, 24, 28, 0.78);
+    border: 1px solid alpha(white, 0.16);
+    border-radius: 10px;
+    padding: 6px 10px;
+    margin: 10px;
+    transition: opacity 220ms ease;
+}
+.focus-hud-hidden {
+    opacity: 0;
+}
+.focus-preview-frame {
+    background-color: rgba(0, 0, 0, 0.24);
+    border: 1px solid alpha(white, 0.14);
+    border-radius: 8px;
+}
+.focus-preview-frame.focus-preview-frame-editing {
+    border: 1px solid @accent_color;
+}
+button.focus-edit-state-btn {
+    min-height: 0;
+    min-width: 24px;
+    padding: 3px 5px;
+}
+.focus-edit-icon-idle {
+    opacity: 0.45;
+}
+button.focus-edit-state-btn:hover .focus-edit-icon-idle,
+button.focus-edit-state-btn.focus-edit-icon-idle:hover {
+    opacity: 0.9;
+}
+.focus-edit-icon-active {
+    color: @accent_color;
+    opacity: 1.0;
+}
+.focus-edit-icon-locked {
+    opacity: 0.35;
+}
+.focus-edit-dirty-dot {
+    min-width: 7px;
+    min-height: 7px;
+    border-radius: 999px;
+    background-color: @accent_color;
+}
+.focus-open-split button.focus-open-menu-btn {
+    min-width: 26px;
+    padding-left: 6px;
+    padding-right: 6px;
+}
+.focus-open-apps-header {
+    font-size: 11px;
+    opacity: 0.65;
+    padding: 2px 4px;
+}
+.focus-open-apps-sep {
+    background-color: alpha(white, 0.14);
+}
+.focus-open-app-row {
+    border: 1px solid transparent;
+    border-radius: 6px;
+}
+.focus-open-app-row-default {
+    border: 1px solid alpha(white, 0.14);
+    border-radius: 6px;
+}
+button.focus-open-app-btn {
+    padding: 4px 8px;
+    border-radius: 6px;
+    border: none;
+    transition: none;
+}
+button.focus-open-app-btn:hover {
+    background-color: alpha(@accent_color, 0.28);
+    color: @fg_elevated;
+}
+button.focus-open-radio-btn {
+    min-width: 32px;
+    min-height: 28px;
+    padding: 4px;
+    border-radius: 6px;
+    transition: none;
+}
+button.focus-open-radio-btn:hover {
+    background-color: alpha(white, 0.08);
+}
+button.focus-open-radio-btn:focus {
+    outline-color: alpha(white, 0.25);
+}
+.focus-action-slot {
+    min-height: 0;
+}
+.focus-action-hotkey {
+    opacity: 0.55;
+}
+.focus-kbd {
+    border: 1px solid alpha(currentColor, 0.35);
+    border-radius: 4px;
+    padding: 0 4px;
+    font-size: 10px;
+    min-height: 15px;
+}
+.focus-kbd-return {
+    min-width: 30px;
+    padding: 0 8px;
+}
+.focus-kbd-plus {
+    font-size: 10px;
+}
+.focus-title-editable {
+    padding: 2px 6px;
+    border-radius: 6px;
+    transition: none;
+}
+.focus-title-editable:hover {
+    background-color: alpha(white, 0.08);
+}
+entry.focus-title-entry {
+    min-height: 28px;
+}
+button.focus-more-menu-btn {
+    min-width: 28px;
+    padding-left: 6px;
+    padding-right: 6px;
+}
+button.focus-more-menu-item {
+    padding: 4px 8px;
+    border-radius: 6px;
+    border: none;
+    transition: none;
+}
+button.focus-more-menu-item:hover {
+    background-color: alpha(white, 0.08);
+}
+.focus-radio-active {
+    color: @fg_elevated;
+    opacity: 0.9;
+}
+textview.focus-preview-text,
+textview.focus-preview-text text {
+    background-color: transparent;
+    color: @fg_elevated;
+    font-size: 13px;
+}
+.focus-text-gutter {
+    background-color: rgba(0, 0, 0, 0.20);
+    border-right: 1px solid alpha(white, 0.12);
+}
+.focus-preview-dir {
+    padding: 8px 10px;
+}
+.focus-props {
+    margin-top: 2px;
+}
+.focus-prop-badge {
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 12px;
+    background-color: alpha(currentColor, 0.08);
+    border: 1px solid alpha(currentColor, 0.22);
+}

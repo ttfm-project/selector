@@ -27,9 +27,6 @@ two-face = { version = "0.5", default-features = false, features = [
 ] }
 unicode-segmentation = "1.13"
 
-[patch."https://github.com/coponhub/TTFM"]
-ttfm = { path = "../ttfm" }
-
 # DuckDB (C++ bundled build) は -O0 や -DDEBUG だとクエリ実行が極端に遅く、
 # mock の検索応答を支配するため、ここだけ最適化 + NDEBUG でビルドする
 [profile.dev.package.libduckdb-sys]

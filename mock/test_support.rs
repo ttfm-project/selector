@@ -33,3 +33,12 @@ impl Drop for TempHome {
         }
     }
 }
+
+pub fn write_gz(path: &Path, text: &str) {
+    let write = ttfm::itemdata::DataWrite {
+        body: ttfm::itemdata::DataBody::Bytes(text.as_bytes().into()),
+        recode: ttfm::itemdata::Recode::Compress,
+        permissions_of: None,
+    };
+    write.create(path).expect("gzip fixture must be writable");
+}

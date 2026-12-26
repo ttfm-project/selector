@@ -22,7 +22,7 @@ use self::finder::{
 };
 use self::listing::{
     chip_wrap, sync_wrap_compaction, wire_wrap_compaction,
-    AttachedCollapseState, Listing,
+    AttachedCollapseState, Listing, ListingKey,
 };
 use self::modes::{ModeControllerInit, SideModeController};
 use self::rubberband::{attach_rubberband, SideRubberband};
@@ -32,8 +32,11 @@ use self::selection::{
 };
 use super::dnd::{self, Origin, Payload, Zone};
 use super::stage::StagePane;
+use super::tag_editor::TagInlineEditor;
 use super::wrap_box::WrapBox;
-use super::{on_click, scrolled, set_class, tag_menu, type_menu, Ctx, Tx};
+use super::{
+    clear, on_click, scrolled, set_class, tag_menu, type_menu, Ctx, Tx,
+};
 use crate::app::Msg;
 use crate::model::db::{TagFilter, TypeEntry, TAG_PAGE};
 use crate::model::query::{QueryChipStates, QueryFunc};
@@ -45,12 +48,27 @@ use crate::model::side_mode::{
 };
 use crate::model::stage::{StageShelf, TagSelection, TypeSelection};
 use crate::model::tags::{
-    can_untag, definable_tag, definable_type, format_tag_display,
-    format_tag_label, is_editable,
+    can_delete_library_tag, can_replace_tag, can_untag, definable_tag,
+    definable_type, format_tag_display, format_tag_label, is_meta_wildcard_tag,
 };
 #[cfg(test)]
 pub use crate::model::ui_prefs::ClickMode;
 use crate::model::ui_prefs::ClickModePrefs;
+
+pub(super) fn tag_chip_classes(
+    tag: &TypedTag,
+    removable: bool,
+) -> (&'static str, bool) {
+    if is_meta_wildcard_tag(tag) {
+        return ("tag-chip-forbidden", false);
+    }
+    let editable = can_replace_tag(&tag.tag_type());
+    if !editable && !removable {
+        ("tag-chip-forbidden", false)
+    } else {
+        ("tag-chip", !removable)
+    }
+}
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -233,6 +251,8 @@ pub struct Side {
     attached_type_chips: RefCell<Vec<TypeChipEntry>>,
     attached_type_keys: RefCell<Vec<TagType>>,
     finder: Finder,
+    floating_editor_slot: gtk::Box,
+    editing: Rc<RefCell<Option<TagInlineEditor>>>,
     create_tag: AddButton,
     create_type: AddButton,
     tags: Listing,
@@ -384,6 +404,7 @@ impl Side {
         header_row.append(modes.type_toggle());
         header_row.append(modes.click_button());
         header_row.append(modes.func_button());
+        header_row.append(modes.random_button());
         header_row.append(modes.clear_button());
         header_row.append(&filter_heading);
         header_row.append(&header_spacer);
@@ -391,8 +412,16 @@ impl Side {
 
         let filter_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
         filter_box.set_widget_name("side-filter-frame");
+        let floating_editor_slot =
+            gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        floating_editor_slot.set_widget_name("side-floating-tag-editor");
+        floating_editor_slot.add_css_class("tag-chip");
+        floating_editor_slot.add_css_class("tag-chip-editing");
+        floating_editor_slot.set_halign(gtk::Align::Start);
+        floating_editor_slot.set_visible(false);
         filter_box.append(&header_row);
         filter_box.append(&selected_tag_overlay);
+        filter_box.append(&floating_editor_slot);
         filter_box.append(&create_tag.button);
         filter_box.append(&create_type.button);
         filter_box.append(&tags.flow);
@@ -476,12 +505,31 @@ impl Side {
         inspector.append(&tags_page);
         dnd::drop_target(&inspector, tx, || Zone::Side);
 
+        let editing: Rc<RefCell<Option<TagInlineEditor>>> = Rc::default();
         let unfocus = gtk::GestureClick::new();
         unfocus.set_button(0);
         unfocus.set_propagation_phase(gtk::PropagationPhase::Capture);
-        let (f_input, f_root) =
-            (finder.input.entry.downgrade(), finder.root.downgrade());
+        let (f_input, f_root, ed_click, panel_click) = (
+            finder.input.entry.downgrade(),
+            finder.root.downgrade(),
+            editing.clone(),
+            ctx.panel.clone(),
+        );
         unfocus.connect_pressed(move |gesture, _, x, y| {
+            let picked = gesture
+                .widget()
+                .and_then(|w| w.pick(x, y, gtk::PickFlags::DEFAULT));
+            let active_ed = ed_click.borrow().clone();
+            if let Some(ed) = active_ed {
+                let inside_ed = picked.as_ref().is_some_and(|w| {
+                    *w == *ed.root.upcast_ref::<gtk::Widget>()
+                        || w.is_ancestor(&ed.root)
+                        || panel_click.is_inside_card(w)
+                });
+                if !inside_ed {
+                    ed.cancel();
+                }
+            }
             let (Some(f_input), Some(f_root)) =
                 (f_input.upgrade(), f_root.upgrade())
             else {
@@ -490,9 +538,6 @@ impl Side {
             if !finder_has_focus(&f_input) {
                 return;
             }
-            let picked = gesture
-                .widget()
-                .and_then(|w| w.pick(x, y, gtk::PickFlags::DEFAULT));
             if should_clear_finder_focus(picked.as_ref(), &f_input) {
                 clear_window_focus(&f_root);
             }
@@ -523,6 +568,8 @@ impl Side {
             attached_type_chips: RefCell::default(),
             attached_type_keys: RefCell::default(),
             finder,
+            floating_editor_slot,
+            editing,
             create_tag,
             create_type,
             tags,
@@ -568,6 +615,7 @@ impl Side {
         if self.modes.set_focus_active(focused).is_none() {
             return;
         }
+        self.cancel_inline_edit();
         self.tag_ctrl.clear_anchor();
         self.type_ctrl.clear_anchor();
         if focused {
@@ -716,7 +764,8 @@ impl Side {
 
     fn attached_chip(&self, tag: &TypedTag, count: usize, of: usize) {
         let tag_type = tag.tag_type();
-        let editable = is_editable(&tag_type) && can_untag(&tag_type);
+        let removable = can_untag(&tag_type);
+        let (base_class, unremovable) = tag_chip_classes(tag, removable);
         let prefix = format!("{tag_type}:");
         let label_text = format_tag_label(tag);
         let display = format_tag_display(tag);
@@ -724,10 +773,6 @@ impl Side {
         let text = match &suffix {
             Some(tail) => format!("{display}{tail}"),
             None => display,
-        };
-        let base_class = match editable {
-            true => "tag-chip",
-            false => "tag-chip-forbidden",
         };
         let shown_text = self.modes.effective_func().display_chip(&text);
         let attached = selectable_tag_chip(
@@ -745,9 +790,10 @@ impl Side {
             &self.attached_keys,
         );
         let root = &attached.root;
+        set_class(root, "tag-chip-unremovable", unremovable);
         let zone = Zone::Chip(tag.clone(), Origin::Inspector);
         dnd::drop_target(root, &self.ctx.tx, move || zone.clone());
-        tag_menu(root, &self.ctx, tag.clone(), Origin::Inspector, editable);
+        tag_menu(root, &self.ctx, tag.clone(), Origin::Inspector, removable);
         self.attached.append(root);
         self.attached_chips.borrow_mut().push(ChipEntry {
             tag: tag.clone(),
@@ -759,6 +805,8 @@ impl Side {
     }
 
     fn library_chip(&self, list: &Listing, tag: &TypedTag) {
+        let removable = can_delete_library_tag(tag);
+        let (base_class, unremovable) = tag_chip_classes(tag, removable);
         let prefix = format!("{}:", tag.tag_type());
         let label_text = format_tag_label(tag);
         let text = format_tag_display(tag);
@@ -770,7 +818,7 @@ impl Side {
                 suffix: None,
                 full_display: &shown_text,
                 tooltip: &shown_text,
-                base_class: "tag-chip",
+                base_class,
                 tag,
                 origin: Origin::Library,
             },
@@ -778,6 +826,7 @@ impl Side {
             &self.attached_keys,
         );
         let root = &known.root;
+        set_class(root, "tag-chip-unremovable", unremovable);
         let zone = Zone::Chip(tag.clone(), Origin::Library);
         dnd::drop_target(root, &self.ctx.tx, move || zone.clone());
         tag_menu(root, &self.ctx, tag.clone(), Origin::Library, false);
@@ -785,7 +834,7 @@ impl Side {
         list.chips.borrow_mut().push(ChipEntry {
             tag: tag.clone(),
             compact: known,
-            base_class: "tag-chip",
+            base_class,
             base_display: text.clone(),
             base_tooltip: text,
         });
@@ -879,6 +928,7 @@ impl Side {
 
     fn load_tags(&self, list: &Listing, system: bool) {
         let filter = self.finder.filter();
+        let seed = self.modes.random_seed();
         let excluded = self.attached_keys.borrow();
         let mut added = 0usize;
         while added < TAG_PAGE {
@@ -886,9 +936,9 @@ impl Side {
                 return;
             };
             let page = if system {
-                self.ctx.db.system_tag_page(&filter, from)
+                self.ctx.db.system_tag_page_with_seed(&filter, from, seed)
             } else {
-                self.ctx.db.user_tag_page(&filter, from)
+                self.ctx.db.user_tag_page_with_seed(&filter, from, seed)
             };
             for tag in page.entries.iter().filter(|t| !excluded.contains(t)) {
                 self.library_chip(list, tag);
@@ -903,13 +953,17 @@ impl Side {
 
     fn load_types(&self, list: &Listing, system: bool) {
         let filter = self.finder.filter();
+        let seed = self.modes.random_seed();
         let excluded = self.attached_type_keys.borrow();
         let mut added = 0usize;
         while added < TAG_PAGE {
             let Some(from) = list.cursor() else {
                 return;
             };
-            let page = self.ctx.db.type_entry_page(!system, &filter, from);
+            let page = self
+                .ctx
+                .db
+                .type_entry_page_with_seed(!system, &filter, from, seed);
             let page_len = page.entries.len();
             for entry in page
                 .entries
@@ -927,11 +981,12 @@ impl Side {
         }
     }
 
-    fn key(&self) -> (u64, bool, TagFilter) {
+    fn key(&self) -> ListingKey {
         (
             self.epoch.get(),
             self.modes.is_type_mode(),
             self.finder.filter(),
+            self.modes.random_seed(),
         )
     }
 
@@ -977,10 +1032,97 @@ impl Side {
         });
     }
 
+    fn find_chip_for_edit(
+        &self,
+        tag: &TypedTag,
+        origin: Origin,
+    ) -> Option<super::identicon::CompactTagChip> {
+        let find_in = |chips: &RefCell<Vec<ChipEntry>>| {
+            chips
+                .borrow()
+                .iter()
+                .find(|e| &e.tag == tag)
+                .map(|e| e.compact.clone())
+        };
+        match origin {
+            Origin::Inspector => find_in(&self.attached_chips),
+            _ => find_in(&self.tags.chips)
+                .or_else(|| find_in(&self.system.chips))
+                .or_else(|| find_in(&self.attached_chips)),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn is_editing_tag(&self) -> bool {
+        self.editing.borrow().is_some()
+    }
+
+    pub fn cancel_inline_edit(&self) {
+        let active = self.editing.borrow_mut().take();
+        if let Some(ed) = active {
+            ed.cancel();
+        }
+    }
+
+    pub fn start_inline_edit(&self, tag: &TypedTag, origin: Origin) -> bool {
+        if self.modes.is_preview_readonly()
+            || is_meta_wildcard_tag(tag)
+            || !can_replace_tag(&tag.tag_type())
+        {
+            return false;
+        }
+        self.cancel_inline_edit();
+        let chip = self.find_chip_for_edit(tag, origin);
+        let editing_ref = Rc::downgrade(&self.editing);
+        let slot = self.floating_editor_slot.clone();
+        let chip_finish = chip.clone();
+        let finish: Rc<dyn Fn()> = Rc::new(move || {
+            if let Some(ed_cell) = editing_ref.upgrade() {
+                ed_cell.borrow_mut().take();
+            }
+            if let Some(c) = &chip_finish {
+                c.set_inline_editor(None);
+            }
+            clear(&slot);
+            slot.set_visible(false);
+        });
+        let editor =
+            TagInlineEditor::new(&self.ctx, tag.clone(), origin, finish);
+        if let Some(c) = chip {
+            c.set_inline_editor(Some(editor.root.upcast_ref()));
+        } else {
+            clear(&self.floating_editor_slot);
+            self.floating_editor_slot.append(&editor.root);
+            self.floating_editor_slot.set_visible(true);
+        }
+        self.editing.replace(Some(editor.clone()));
+        editor.focus_initial();
+        true
+    }
+
+    pub fn start_edit_selected_tag(&self) -> bool {
+        if self.modes.is_type_mode() || self.modes.is_preview_readonly() {
+            return false;
+        }
+        let selected = self.tag_ctrl.selection.borrow().items().to_vec();
+        let [tag] = selected.as_slice() else {
+            return false;
+        };
+        let in_attached =
+            self.attached_chips.borrow().iter().any(|e| &e.tag == tag);
+        let origin = if in_attached {
+            Origin::Inspector
+        } else {
+            Origin::Library
+        };
+        self.start_inline_edit(tag, origin)
+    }
+
     fn show_lists(&self) {
         let type_mode = self.modes.is_type_mode();
         let mut rebuilt = false;
         if self.fresh(&self.tags) {
+            self.cancel_inline_edit();
             rebuilt = true;
             if type_mode {
                 self.load_types(&self.tags, false);
@@ -990,6 +1132,7 @@ impl Side {
         }
         let open = self.system_section.is_expanded();
         if open && self.fresh(&self.system) {
+            self.cancel_inline_edit();
             rebuilt = true;
             if type_mode {
                 self.load_types(&self.system, true);
@@ -1103,6 +1246,7 @@ impl Side {
                 return;
             }
             self.attached_collapse.expanded.set(false);
+            self.cancel_inline_edit();
             self.attached.remove_all();
             self.attached_chips.borrow_mut().clear();
             self.attached_type_chips.borrow_mut().clear();
@@ -1149,6 +1293,7 @@ impl Side {
             return;
         }
         self.attached_collapse.expanded.set(false);
+        self.cancel_inline_edit();
         self.attached.remove_all();
         self.attached_chips.borrow_mut().clear();
         self.attached_type_chips.borrow_mut().clear();
@@ -1311,6 +1456,31 @@ impl Side {
     #[cfg(test)]
     pub(crate) fn visible_tag_order_for_test(&self) -> Vec<TypedTag> {
         self.tag_ctrl.ordered_keys()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn random_seed_for_test(&self) -> Option<u64> {
+        self.modes.random_seed()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn visible_attached_tag_order_for_test(&self) -> Vec<TypedTag> {
+        self.attached_chips
+            .borrow()
+            .iter()
+            .map(|entry| entry.tag.clone())
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn visible_library_tag_order_for_test(&self) -> Vec<TypedTag> {
+        self.tags
+            .chips
+            .borrow()
+            .iter()
+            .chain(self.system.chips.borrow().iter())
+            .map(|entry| entry.tag.clone())
+            .collect()
     }
 
     #[cfg(test)]

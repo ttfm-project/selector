@@ -1,0 +1,112 @@
+.left-pane-toggle,
+.left-pane-icon-btn {
+    min-height: 0;
+    min-width: 0;
+    padding: 0;
+}
+.left-pane-row {
+    min-height: 0;
+    min-width: 0;
+    padding: 0 4px;
+    border-radius: 6px;
+}
+.left-pane-history-frame {
+    min-width: 0;
+    min-height: 0;
+    padding: 1px;
+    border: 2px solid transparent;
+    border-radius: 3px;
+}
+.left-pane-history-current {
+    border-color: @accent_color;
+}
+.left-pane-row-active {
+    background-color: alpha(currentColor, 0.14);
+    font-weight: bold;
+}
+.left-pane-row-flash {
+    background-color: rgba(53, 132, 228, 0.45);
+}
+.left-pane-drop-active {
+    outline: 2px dashed @accent_color;
+    outline-offset: -2px;
+    background-color: rgba(53, 132, 228, 0.10);
+}
+.left-pane-entry-error {
+    border: 2px solid @danger_color;
+    background-color: rgba(224, 27, 36, 0.08);
+}
+button.left-pane-header {
+    min-height: 0;
+    min-width: 0;
+    padding: 0;
+    border: none;
+    border-radius: 0;
+    background-color: transparent;
+    font-size: 11px;
+}
+.left-pane-header-band {
+    padding: 0 8px 0 5px;
+}
+button.left-pane-header image,
+button.left-pane-header label {
+    opacity: 0.72;
+}
+button.left-pane-header:hover image,
+button.left-pane-header:hover label {
+    opacity: 1;
+}
+button.left-pane-header-focused {
+    font-weight: bold;
+}
+button.left-pane-header-focused image,
+button.left-pane-header-focused label {
+    opacity: 1;
+}
+button.left-pane-header-empty image,
+button.left-pane-header-empty label {
+    opacity: 0.45;
+}
+button.left-pane-header-empty:hover image,
+button.left-pane-header-empty:hover label {
+    opacity: 0.45;
+}
+.left-pane-header-badge {
+    font-size: 10px;
+}
+button.left-pane-header-arrow {
+    min-height: 0;
+    min-width: 0;
+    padding: 0;
+    border: none;
+    border-radius: 0;
+    background-color: transparent;
+    font-size: 11px;
+    line-height: 1;
+    opacity: 0.72;
+}
+button.left-pane-header-arrow:hover {
+    color: #ffffff;
+    opacity: 1;
+    background-color: transparent;
+}
+.left-pane-header-symbol {
+    font-size: 13px;
+    line-height: 1;
+}
+.left-pane-header-rename {
+    padding: 0 6px 0 5px;
+}
+entry.left-pane-header-entry {
+    min-height: 0;
+    padding: 0 4px;
+    font-size: 11px;
+}
+button.left-pane-marker {
+    min-height: 0;
+    min-width: 0;
+    padding: 0 2px;
+    font-size: 8px;
+    line-height: 1;
+    opacity: 0.85;
+}

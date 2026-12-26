@@ -1,0 +1,80 @@
+.stage-temp {
+    border-style: dashed;
+    transition: border-color 350ms ease-out, box-shadow 350ms ease-out,
+        opacity 350ms ease-out;
+}
+.stage-temp-rank-7 {
+    opacity: 0.10;
+}
+.stage-temp-rank-8 {
+    opacity: 0.21;
+}
+.stage-temp-rank-9 {
+    opacity: 0.33;
+}
+.stage-temp-rank-10 {
+    opacity: 0.44;
+}
+.stage-temp-rank-11 {
+    opacity: 0.55;
+}
+.stage-temp-rank-12 {
+    opacity: 0.66;
+}
+.stage-temp-rank-13 {
+    opacity: 0.78;
+}
+.stage-temp-rank-14 {
+    opacity: 0.89;
+}
+.stage-temp-rank-15 {
+    opacity: 1.00;
+}
+.stage-pane:not(.stage-hover-muted) .stage-temp:hover {
+    opacity: 1.0;
+}
+.stage-rank-boost {
+    border-color: @accent_color;
+    box-shadow: 0 0 6px rgba(53, 132, 228, 0.75);
+    opacity: 1.0;
+}
+.stage-pin-icon {
+    opacity: 0.85;
+}
+.stage-pinned {
+    font-weight: bold;
+    border: 2px solid @theme_selected_bg_color;
+    background-color: alpha(@theme_selected_bg_color, 0.16);
+    padding: 2px 8px;
+}
+.stage-pinned:hover {
+    background-color: alpha(@theme_selected_bg_color, 0.24);
+}
+.stage-pane.stage-hover-muted .tag-chip:hover {
+    background-color: alpha(@theme_selected_bg_color, 0.10);
+}
+.stage-pane.stage-hover-muted .stack-chip:hover {
+    background-color: alpha(@theme_selected_bg_color, 0.12);
+}
+.stage-pane.stage-hover-muted .stage-pinned:hover {
+    background-color: alpha(@theme_selected_bg_color, 0.16);
+}
+.stage-search-box {
+    background-color: @surface_input;
+    border: 1px solid alpha(currentColor, 0.28);
+    border-radius: 6px;
+    padding: 0 6px;
+    min-height: 28px;
+}
+.stage-resize-handle {
+    background-color: transparent;
+}
+.stage-resize-grip {
+    min-width: 36px;
+    min-height: 2px;
+    border-radius: 999px;
+    background-color: alpha(currentColor, 0.30);
+}
+.stage-resize-handle:hover .stage-resize-grip {
+    background-color: @accent_color;
+}

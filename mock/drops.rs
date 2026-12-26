@@ -199,22 +199,23 @@ impl App {
                 operands,
                 consume_func,
             } => {
-                if operands.len() == 1 {
-                    self.append_query(operands[0].clone())?;
-                } else {
-                    let next = self.query.appended_all(&operands);
-                    self.set_query(&next)?;
-                }
+                let op = self.bar.drop_join_operator();
+                let next = self.query.appended_with(op, &operands);
+                self.set_query(&next)?;
+                self.bar.reset_join_operator();
                 if consume_func {
                     self.side.consume_func_oneshot();
                 }
                 Ok(())
             }
             DropAction::AppendQueryIds(ids) => {
+                let op = self.bar.drop_join_operator();
                 let operands: Vec<String> =
                     ids.iter().map(|id| id_query(&[*id])).collect();
-                let next = self.query.appended(&operands);
-                self.set_query(&next)
+                let next = self.query.appended_chain_with(op, &operands);
+                self.set_query(&next)?;
+                self.bar.reset_join_operator();
+                Ok(())
             }
             DropAction::ApplyFuncToBlock { index, func } => {
                 let tokens = self.query.blocks();

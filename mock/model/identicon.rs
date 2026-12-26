@@ -4,7 +4,7 @@ pub const GRID: usize = 5;
 pub const LABEL_ICON_ROWS: usize = 3;
 pub const LABEL_ICON_COLS: usize = 5;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Identicon {
     pub cells: [[bool; GRID]; GRID],
 }
@@ -77,15 +77,46 @@ pub fn unquote_label(raw: &str) -> &str {
         .unwrap_or(raw)
 }
 
-/// Return true for identifier tag types (`item_id`, `file_id`) always iconized.
+/// Return true for identifier tag types (`file_id`) always identiconized.
 pub fn is_always_icon_type(tag_type: &str) -> bool {
     let name = tag_type.trim_end_matches(':');
-    name.eq_ignore_ascii_case("item_id") || name.eq_ignore_ascii_case("file_id")
+    name.eq_ignore_ascii_case("file_id")
 }
 
 /// Return true when an identifier label should always render as an identicon.
 pub fn is_always_icon_label(tag_type: &str, label: &str) -> bool {
     is_always_icon_type(tag_type) && !label.is_empty() && label != "*"
+}
+
+/// Return true for origin-scoped ID tag types (`item_id`, `filelink`).
+pub fn is_origin_id_type(tag_type: &str) -> bool {
+    let name = tag_type.trim_end_matches(':');
+    name.eq_ignore_ascii_case("item_id")
+        || name.eq_ignore_ascii_case("filelink")
+}
+
+/// Parse an `item_id` or `filelink` label into `(origin, local_offset)`.
+pub fn parse_origin_id_label(
+    tag_type: &str,
+    label: &str,
+) -> Option<(ttfm::Origin, i64)> {
+    if !is_origin_id_type(tag_type) {
+        return None;
+    }
+    // Wildcards and non-ID tokens fall back to plain text rendering.
+    let raw = ttfm::db::identifier::parse(label).ok()?;
+    let origin = ttfm::Origin::within(raw);
+    Some((origin, raw - origin.block_lo()))
+}
+
+/// Return the bundled Adwaita symbolic icon name for an `Origin`.
+pub fn origin_icon_name(origin: ttfm::Origin) -> &'static str {
+    match origin {
+        ttfm::Origin::File => "text-x-generic-symbolic",
+        ttfm::Origin::User => "avatar-default-symbolic",
+        ttfm::Origin::Builtin => "emblem-system-symbolic",
+        ttfm::Origin::Plugin => "application-x-addon-symbolic",
+    }
 }
 
 /// Width and label-length metrics for a single label compaction candidate.

@@ -268,6 +268,18 @@ fn show_delete_preview_toggles_bar_and_focus_readonly_actions() {
                 if let Some(b) = w.downcast_ref::<gtk::Button>() {
                     if let Some(l) = b.label() {
                         names.push(l.to_string());
+                    } else if let Some(lbl) = b.child().and_then(|c| {
+                        let mut cur = c.first_child();
+                        while let Some(n) = cur {
+                            if let Ok(lbl) = n.clone().downcast::<gtk::Label>()
+                            {
+                                return Some(lbl);
+                            }
+                            cur = n.next_sibling();
+                        }
+                        None
+                    }) {
+                        names.push(lbl.text().to_string());
                     }
                 }
                 let mut child = w.first_child();
@@ -278,11 +290,17 @@ fn show_delete_preview_toggles_bar_and_focus_readonly_actions() {
             }
             names
         };
+        let has_widget_name = |name: &str| {
+            crate::widget_descendants(items.root.upcast_ref())
+                .into_iter()
+                .any(|w| w.widget_name() == name)
+        };
         let ro_btns = card_buttons();
-        assert!(ro_btns.iter().any(|l| l == "開く (Enter)"));
-        assert!(ro_btns.iter().any(|l| l == "閉じる (Esc)"));
+        assert!(ro_btns.iter().any(|l| l == "開く"));
+        assert!(ro_btns.iter().any(|l| l == "閉じる"));
         assert!(!ro_btns.iter().any(|l| l == "削除"));
-        assert!(!ro_btns.iter().any(|l| l == "仮置きへ固定"));
+        assert!(!ro_btns.iter().any(|l| l == "仮留"));
+        assert!(!has_widget_name("focus-more-actions-btn"));
 
         confirm.emit_clicked();
         cancel.emit_clicked();
@@ -300,8 +318,9 @@ fn show_delete_preview_toggles_bar_and_focus_readonly_actions() {
         items.show(false, false, &[sample_item(1)], Some(false), None);
         assert!(!bar.is_visible());
         let rw_btns = card_buttons();
-        assert!(rw_btns.iter().any(|l| l == "削除"));
-        assert!(rw_btns.iter().any(|l| l == "仮置きへ固定"));
+        assert!(!rw_btns.iter().any(|l| l == "削除"));
+        assert!(rw_btns.iter().any(|l| l == "仮留"));
+        assert!(has_widget_name("focus-more-actions-btn"));
     });
 }
 
@@ -341,6 +360,8 @@ fn show_focus_applies_preview_modes_nav_and_fallback_classes() {
             TypedTag::new(SType::Parentdir, dir.to_string_lossy().to_string()),
             Origin::Builtin,
         );
+        item.tags
+            .push(TypedTag::new(SType::Filename, "note.txt"), Origin::File);
         item.tags
             .push(TypedTag::new(SType::Name, "note.txt"), Origin::Builtin);
 
@@ -723,7 +744,13 @@ fn trash_checkbox_does_not_expand_list_row_horizontally() {
 
         use super::make_trash_checkbox;
 
-        let cb = make_trash_checkbox(true, false, gtk::Align::Center, false);
+        let cb = make_trash_checkbox(
+            true,
+            false,
+            gtk::Align::Start,
+            gtk::Align::Center,
+            false,
+        );
         assert!(!cb.compute_expand(gtk::Orientation::Horizontal));
         assert!(!cb.compute_expand(gtk::Orientation::Vertical));
     });
@@ -990,4 +1017,175 @@ fn select_all_except_selects_only_non_excluded_items() {
             vec![ItemId::Stored(1), ItemId::Stored(3)]
         );
     });
+}
+
+#[test]
+fn items_grid_and_list_sizes_preserve_selection_and_update_columns() {
+    crate::on_gtk_thread(|| {
+        use relm4::gtk;
+        use relm4::gtk::prelude::*;
+
+        use crate::app::Msg;
+        use crate::model::db::Db;
+        use crate::model::view_prefs::CardSize;
+        use crate::ui::items::Items;
+        use crate::ui::overlay::Panel;
+        use crate::ui::Ctx;
+
+        let db = Db::shared_samples();
+        let (tx, _rx) = relm4::channel::<Msg>();
+        let overlay = gtk::Overlay::new();
+        let ctx = Ctx {
+            tx,
+            db,
+            panel: Panel::new(&overlay),
+        };
+        let items = Items::new(&ctx);
+        items.set_items(&[sample_item(1), sample_item(2)], false);
+        items.toggle_selected(1);
+        assert_eq!(items.selected(), vec![ItemId::Stored(2)]);
+
+        items.set_grid_size(CardSize::Thumb2);
+        assert_eq!(items.grid.min_columns(), 2);
+        assert_eq!(items.grid.max_columns(), 2);
+        assert_eq!(items.selected(), vec![ItemId::Stored(2)]);
+
+        items.set_list_columns(&["status".into(), "size".into()]);
+        let ids: Vec<String> = (0..items.column.columns().n_items())
+            .filter_map(|i| items.column.columns().item(i))
+            .filter_map(|o| o.downcast::<gtk::ColumnViewColumn>().ok())
+            .filter_map(|c| c.id().map(|s| s.to_string()))
+            .collect();
+        assert_eq!(ids, vec!["name", "status", "size"]);
+        assert_eq!(items.selected(), vec![ItemId::Stored(2)]);
+    });
+}
+
+#[test]
+fn ctrl_wheel_helper_steps_grid_and_list_sizes_and_emits_msgs() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    crate::on_gtk_thread(|| {
+        use relm4::gtk;
+
+        use super::step_card_size_by_wheel;
+        use crate::app::Msg;
+        use crate::model::db::Db;
+        use crate::model::view_prefs::CardSize;
+        use crate::ui::items::Items;
+        use crate::ui::overlay::Panel;
+        use crate::ui::Ctx;
+
+        let db = Db::shared_samples();
+        let (tx, rx) = relm4::channel::<Msg>();
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let seen_c = seen.clone();
+        glib::MainContext::default().spawn_local(async move {
+            while let Some(msg) = rx.recv().await {
+                seen_c.borrow_mut().push(msg);
+            }
+        });
+        let overlay = gtk::Overlay::new();
+        let ctx = Ctx {
+            tx,
+            db,
+            panel: Panel::new(&overlay),
+        };
+        let items = Items::new(&ctx);
+        items.show(false, false, &[], None, None);
+
+        assert!(step_card_size_by_wheel(
+            &items.shared,
+            &items.stack,
+            &items.grid,
+            &items.grid_scroller,
+            &items.column_scroller,
+            &items.view_menu,
+            1
+        ));
+        assert_eq!(items.shared.grid_size.get(), CardSize::Thumb6);
+        let main = glib::MainContext::default();
+        while main.iteration(false) {}
+        assert!(matches!(
+            seen.take().as_slice(),
+            [Msg::SetGridCardSize(CardSize::Thumb6)]
+        ));
+
+        items.set_grid_size(CardSize::Thumb1);
+        assert!(!step_card_size_by_wheel(
+            &items.shared,
+            &items.stack,
+            &items.grid,
+            &items.grid_scroller,
+            &items.column_scroller,
+            &items.view_menu,
+            1
+        ));
+        assert_eq!(items.shared.grid_size.get(), CardSize::Thumb1);
+
+        items.show(true, false, &[], None, None);
+        items.set_list_size(CardSize::Thumb3);
+        assert!(!step_card_size_by_wheel(
+            &items.shared,
+            &items.stack,
+            &items.grid,
+            &items.grid_scroller,
+            &items.column_scroller,
+            &items.view_menu,
+            -1
+        ));
+        assert!(step_card_size_by_wheel(
+            &items.shared,
+            &items.stack,
+            &items.grid,
+            &items.grid_scroller,
+            &items.column_scroller,
+            &items.view_menu,
+            1
+        ));
+        assert_eq!(items.shared.list_size.get(), CardSize::Thumb4);
+        while main.iteration(false) {}
+        assert!(matches!(
+            seen.take().as_slice(),
+            [Msg::SetListCardSize(CardSize::Thumb4)]
+        ));
+    });
+}
+
+#[test]
+fn crisp_identicon_sizes_round_to_grid_multiples_and_scale() {
+    use super::crisp_identicon_sizes;
+
+    assert_eq!(crisp_identicon_sizes(16, 1), (15, 15));
+    assert_eq!(crisp_identicon_sizes(16, 2), (15, 30));
+    assert_eq!(crisp_identicon_sizes(24, 2), (20, 40));
+    assert_eq!(crisp_identicon_sizes(32, 1), (30, 30));
+    assert_eq!(crisp_identicon_sizes(40, 2), (40, 80));
+    assert_eq!(crisp_identicon_sizes(0, 0), (5, 5));
+    assert_eq!(crisp_identicon_sizes(15, -1), (15, 15));
+}
+
+#[test]
+fn focus_top_bar_left_margin_clears_inner_id_cutout() {
+    use super::focus_overlay::focus_top_bar_left_margin;
+
+    assert_eq!(focus_top_bar_left_margin(0, 18), 0);
+    assert_eq!(focus_top_bar_left_margin(60, 18), 46);
+    assert_eq!(focus_top_bar_left_margin(60, 14), 50);
+    assert_eq!(focus_top_bar_left_margin(10, 18), 0);
+}
+
+#[test]
+fn select_overflow_indices_drops_lowest_priority_actions_first() {
+    use super::focus_overlay::select_overflow_indices;
+
+    // (index, width, priority): 4=primary, 3=pin, 2=append, 1=show_as_item
+    let items = [(0, 100, 4), (1, 100, 2), (2, 120, 1), (3, 90, 3)];
+    assert!(select_overflow_indices(600, 120, 10, &items).is_empty());
+    // Dropping index 2 (120px) leaves 120 + 100+100+90 + 3*10 = 440 <= 450.
+    assert_eq!(select_overflow_indices(450, 120, 10, &items), vec![2]);
+    // Tighter width drops index 2 (prio 1), then index 1 (prio 2), then 3 (prio 3).
+    assert_eq!(select_overflow_indices(340, 120, 10, &items), vec![2, 1]);
+    assert_eq!(select_overflow_indices(250, 120, 10, &items), vec![2, 1, 3]);
 }

@@ -34,8 +34,8 @@ pub(super) use crate::model::query::{
     QueryBar, STAR_QUERY,
 };
 pub(super) use crate::model::tags::{
-    display_name, format_tag_display, item_all_tags, parse_tag,
-    virtual_tag_item, virtual_type_item,
+    format_tag_display, item_all_tags, item_title, parse_tag, virtual_tag_item,
+    virtual_type_item,
 };
 pub(super) use crate::model::ui_prefs::UiPrefsStore;
 pub(super) use crate::test_support::TempHome;
@@ -139,7 +139,8 @@ pub(super) fn find_tag_chip(inspector: &gtk::Box, text: &str) -> gtk::Widget {
         .find(|w| {
             has_chip_text(w, text)
                 && (w.has_css_class("tag-chip")
-                    || w.has_css_class("tag-chip-selected"))
+                    || w.has_css_class("tag-chip-selected")
+                    || w.has_css_class("tag-chip-forbidden"))
         })
         .unwrap_or_else(|| panic!("tag chip {text} must exist"))
 }
@@ -182,13 +183,23 @@ pub(super) fn focus_card_buttons(root: &gtk::Box) -> Vec<gtk::Button> {
         .collect()
 }
 
+pub(super) fn button_text(button: &gtk::Button) -> Option<String> {
+    if let Some(label) = button.label() {
+        return Some(label.to_string());
+    }
+    descendants(button.upcast_ref())
+        .into_iter()
+        .find_map(|w| w.downcast::<gtk::Label>().ok())
+        .map(|l| l.text().to_string())
+}
+
 pub(super) fn button_with_label<'a>(
     buttons: &'a [gtk::Button],
     label: &str,
 ) -> &'a gtk::Button {
     buttons
         .iter()
-        .find(|b| b.label().as_deref() == Some(label))
+        .find(|b| button_text(b).as_deref() == Some(label))
         .unwrap_or_else(|| panic!("button '{label}' must exist"))
 }
 

@@ -183,9 +183,18 @@ fn run_star_toggle() {
         active: false,
         empty: true,
     };
-    let expected =
+    let expected_collapsed =
         state(&[("現在のクエリを設定", true), ("ホームを空に戻す", false)]);
-    assert_eq!(menu_state(&home_menu(&ctx, &home)), expected);
+    assert_eq!(
+        menu_state(&home_menu(&ctx, &home, false)),
+        expected_collapsed
+    );
+    let expected_expanded = state(&[
+        ("ホームを編集", true),
+        ("現在のクエリを設定", true),
+        ("ホームを空に戻す", false),
+    ]);
+    assert_eq!(menu_state(&home_menu(&ctx, &home, true)), expected_expanded);
 
     assert_eq!(store.toggle_current(&committed).unwrap(), None);
     pane.show(&store, &query);
@@ -369,7 +378,7 @@ fn run_raw_entry_draft() {
     let pane = LeftPane::new(&ctx);
     let store = FavoritesStore::detached();
     let mut query = QueryBar::new(STAR_QUERY);
-    bar.show(&query, false);
+    bar.show(&query);
     pane.show(&store, &query);
     let raw = descendants(bar.header.upcast_ref())
         .into_iter()
@@ -380,7 +389,7 @@ fn run_raw_entry_draft() {
     apply(&mut query, drain(&seen));
     assert_eq!(query.draft, "project:sel");
     assert_eq!(query.committed, STAR_QUERY);
-    bar.show(&query, false);
+    bar.show(&query);
     pane.show(&store, &query);
     let current = named(&pane.root, "left-pane-current");
     assert_eq!(current.tooltip_text().as_deref(), Some("project:sel"));
@@ -437,7 +446,7 @@ fn run_left_pane_buttons_off_focus() {
     let store = FavoritesStore::detached();
     let mut query = QueryBar::new("a:1");
     assert!(query.submit("b:2").unwrap());
-    bar.show(&query, false);
+    bar.show(&query);
     pane.show(&store, &query);
 
     let window = gtk::Window::new();
@@ -482,7 +491,7 @@ fn run_left_pane_buttons_off_focus() {
         .any(|m| matches!(m, Msg::LeftPane(LeftPaneMsg::SelectHistory(1)))));
 
     assert!(query.select_history(1).unwrap());
-    bar.show(&query, false);
+    bar.show(&query);
     assert_eq!(raw.text(), "a:1");
     window.close();
 }
@@ -525,7 +534,8 @@ fn home_editor_preserves_cursor_opens_below_and_cancels_on_collapse() {
 }
 
 fn run_home_editor_lifecycle() {
-    let (ctx, overlay, _rx) = ctx_with_overlay();
+    let (ctx, overlay, rx) = ctx_with_overlay();
+    let seen = listen(rx);
     let pane = LeftPane::new(&ctx);
     let mut store = FavoritesStore::detached();
     store.set_home("status:todo").unwrap();
@@ -546,7 +556,19 @@ fn run_home_editor_lifecycle() {
     let entry = named(&pane.root, "left-pane-home-entry")
         .downcast::<gtk::Entry>()
         .unwrap();
+    // Clicking the expanded home label navigates to home instead of editing.
     emit_click_release(&label);
+    pump(Duration::from_millis(40));
+    assert!(!gtk::prelude::WidgetExt::is_visible(&entry));
+    assert!(label.is_visible());
+    let sent = drain(&seen);
+    assert!(
+        sent.iter()
+            .any(|m| matches!(m, Msg::SetQuery(q) if q == "status:todo")),
+        "{sent:?}"
+    );
+
+    pane.start_home_edit();
     pump(Duration::from_millis(60));
 
     assert!(gtk::prelude::WidgetExt::is_visible(&entry));
@@ -848,7 +870,7 @@ fn run_home_editor_panel_focus_settle() {
     let entry = named(&pane.root, "left-pane-home-entry")
         .downcast::<gtk::Entry>()
         .unwrap();
-    emit_click_release(&label);
+    pane.start_home_edit();
     pump(Duration::from_millis(60));
 
     entry.set_text("status:");
@@ -863,8 +885,11 @@ fn run_home_editor_panel_focus_settle() {
         .into_iter()
         .find_map(|w| w.downcast::<gtk::ScrolledWindow>().ok())
         .unwrap();
+    assert!(crate::pump_until(Duration::from_secs(2), || {
+        scroller.is_mapped()
+    }));
     scroller.set_can_focus(true);
-    scroller.grab_focus();
+    assert!(scroller.grab_focus());
     pump(Duration::from_millis(30));
     assert!(gtk::prelude::WidgetExt::is_visible(&entry));
 
@@ -953,7 +978,7 @@ fn run_home_editor_escape_sync() {
     let entry = named(&pane.root, "left-pane-home-entry")
         .downcast::<gtk::Entry>()
         .unwrap();
-    emit_click_release(label.upcast_ref());
+    pane.start_home_edit();
     pump(Duration::from_millis(40));
 
     store.set_home("extension:rs").unwrap();

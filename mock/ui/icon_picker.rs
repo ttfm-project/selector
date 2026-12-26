@@ -13,32 +13,38 @@ use super::{scrolled, Ctx, Tx};
 use crate::app::{LeftPaneMsg, Msg};
 use crate::model::favorites::DEFAULT_PIN_SET_ICON;
 use crate::model::identicon::Identicon;
+use crate::model::view_prefs::DefaultItemKind;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IconTarget {
     Query(String),
     PinSet(usize),
+    DefaultItem(DefaultItemKind),
 }
 
 impl IconTarget {
     pub fn set_theme_msg(&self, icon: Option<String>) -> Msg {
-        let lp = match self {
+        match self {
             Self::Query(query) => {
-                LeftPaneMsg::SetQueryIcon(query.clone(), icon)
+                Msg::LeftPane(LeftPaneMsg::SetQueryIcon(query.clone(), icon))
             }
-            Self::PinSet(index) => LeftPaneMsg::SetPinSetIcon(*index, icon),
-        };
-        Msg::LeftPane(lp)
+            Self::PinSet(index) => {
+                Msg::LeftPane(LeftPaneMsg::SetPinSetIcon(*index, icon))
+            }
+            Self::DefaultItem(kind) => Msg::SetDefaultItemIcon(*kind, icon),
+        }
     }
 
     pub fn set_symbol_msg(&self, raw: String) -> Msg {
-        let lp = match self {
+        match self {
             Self::Query(query) => {
-                LeftPaneMsg::SetQuerySymbol(query.clone(), raw)
+                Msg::LeftPane(LeftPaneMsg::SetQuerySymbol(query.clone(), raw))
             }
-            Self::PinSet(index) => LeftPaneMsg::SetPinSetSymbol(*index, raw),
-        };
-        Msg::LeftPane(lp)
+            Self::PinSet(index) => {
+                Msg::LeftPane(LeftPaneMsg::SetPinSetSymbol(*index, raw))
+            }
+            Self::DefaultItem(kind) => Msg::SetDefaultItemSymbol(*kind, raw),
+        }
     }
 }
 
@@ -509,6 +515,11 @@ fn default_icon_button(ctx: &Ctx, target: &IconTarget) -> gtk::Button {
             image.set_pixel_size(IDENTICON_SIZE);
             (image.upcast(), "既定", "既定のアイコンに戻す")
         }
+        IconTarget::DefaultItem(kind) => {
+            let image = gtk::Image::from_icon_name(kind.builtin_icon_name());
+            image.set_pixel_size(IDENTICON_SIZE);
+            (image.upcast(), "既定", "既定のアイコンに戻す")
+        }
     };
     button.set_tooltip_text(Some(tip));
     let label = gtk::Label::new(Some(text));
@@ -628,6 +639,31 @@ mod tests {
         assert!(matches!(
             pin_set.set_symbol_msg("🔥".into()),
             Msg::LeftPane(LeftPaneMsg::SetPinSetSymbol(2, s)) if s == "🔥"
+        ));
+
+        let default_item = IconTarget::DefaultItem(
+            crate::model::view_prefs::DefaultItemKind::Folder,
+        );
+        assert!(matches!(
+            default_item.set_theme_msg(Some("folder-open-symbolic".into())),
+            Msg::SetDefaultItemIcon(
+                crate::model::view_prefs::DefaultItemKind::Folder,
+                Some(i)
+            ) if i == "folder-open-symbolic"
+        ));
+        assert!(matches!(
+            default_item.set_theme_msg(None),
+            Msg::SetDefaultItemIcon(
+                crate::model::view_prefs::DefaultItemKind::Folder,
+                None
+            )
+        ));
+        assert!(matches!(
+            default_item.set_symbol_msg("📁".into()),
+            Msg::SetDefaultItemSymbol(
+                crate::model::view_prefs::DefaultItemKind::Folder,
+                s
+            ) if s == "📁"
         ));
     }
 

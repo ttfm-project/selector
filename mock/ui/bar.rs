@@ -14,13 +14,14 @@ use super::window::{
     keep_window_handle_off_bar, pack_window_buttons, WINDOW_DRAG_MARGIN,
 };
 use super::{
-    button, clear, focused_within, icon_button, on_click, scrolled, set_class,
-    Ctx, Tx,
+    button, clear, focused_within, icon_button, scrolled, set_class, Ctx, Tx,
 };
 use crate::app::Msg;
 use crate::model::db::Db;
 use crate::model::identicon::{plan_label_compaction, CompactSlot};
-use crate::model::query::{invalid_blocks, QueryBar, STAR_QUERY};
+use crate::model::query::{
+    invalid_blocks, normalize_pasted_query, QueryBar, STAR_QUERY,
+};
 
 pub struct Bar {
     pub header: gtk::HeaderBar,
@@ -33,7 +34,6 @@ pub struct Bar {
     mode: gtk::Button,
     wrap: gtk::Button,
     error: gtk::Button,
-    view: gtk::Button,
     tokens: RefCell<Vec<String>>,
     block_views: Rc<RefCell<Vec<BlockView>>>,
     last_blocks_budget: Rc<Cell<i32>>,
@@ -126,6 +126,40 @@ fn draft_raw(
     tx.emit(Msg::UpdateDraft(text));
 }
 
+fn insert_pasted_query(raw: &gtk::Entry, pasted: &str) {
+    let text = normalize_pasted_query(pasted);
+    if let Some((start, end)) = raw.selection_bounds() {
+        raw.delete_text(start, end);
+    }
+    let mut pos = raw.position();
+    raw.insert_text(&text, &mut pos);
+    raw.set_position(pos);
+}
+
+fn wire_raw_paste(raw: &gtk::Entry) {
+    let Some(delegate) = raw.delegate() else {
+        return;
+    };
+    let entry_weak = raw.downgrade();
+    delegate.connect_local("paste-clipboard", false, move |values| {
+        let Some(entry) = entry_weak.upgrade() else {
+            return None;
+        };
+        if let Ok(obj) = values[0].get::<glib::Object>() {
+            obj.stop_signal_emission_by_name("paste-clipboard");
+        }
+        let clipboard = WidgetExt::display(&entry).clipboard();
+        let entry_async = entry.clone();
+        clipboard.read_text_async(None::<&gtk::gio::Cancellable>, move |res| {
+            // Non-text or empty clipboard payloads are intentionally ignored.
+            if let Ok(Some(text)) = res {
+                insert_pasted_query(&entry_async, &text);
+            }
+        });
+        None
+    });
+}
+
 fn raw_entry(
     tx: &Tx,
     syncing: &Rc<Cell<bool>>,
@@ -135,6 +169,7 @@ fn raw_entry(
     raw.set_has_frame(false);
     raw.set_hexpand(true);
     raw.set_placeholder_text(Some(STAR_QUERY));
+    wire_raw_paste(&raw);
     let submit = tx.clone();
     raw.connect_activate(move |raw| submit_raw(&submit, raw));
     let (typed, quiet, queued) = (tx.clone(), syncing.clone(), pending.clone());
@@ -310,12 +345,8 @@ impl Bar {
         });
         frame.append(&error);
 
-        let view = gtk::Button::new();
-        view.set_tooltip_text(Some("一覧表示切替"));
-        on_click(&view, tx, Msg::ToggleView);
         let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         actions.set_valign(gtk::Align::Center);
-        actions.append(&view);
         actions.append(&settings_button(ctx));
 
         let title = gtk::Box::new(gtk::Orientation::Horizontal, 0);
@@ -336,7 +367,6 @@ impl Bar {
             mode,
             wrap,
             error,
-            view,
             tokens: RefCell::default(),
             block_views,
             last_blocks_budget,
@@ -408,6 +438,17 @@ impl Bar {
         }
     }
 
+    pub fn drop_join_operator(&self) -> &'static str {
+        if !self.blocks_page.is_visible() || self.blank.blank.get() {
+            return "&";
+        }
+        self.blank.adder.selected_join()
+    }
+
+    pub fn reset_join_operator(&self) {
+        self.blank.adder.reset_join();
+    }
+
     pub fn set_locked(&self, locked: bool) {
         if locked {
             if focused_within(&self.frame) {
@@ -423,7 +464,7 @@ impl Bar {
         self.mode.set_sensitive(!locked);
     }
 
-    pub fn show(&self, query: &QueryBar, list_view: bool) {
+    pub fn show(&self, query: &QueryBar) {
         self.show_blocks(query);
         let focused = focused_within(&self.raw);
         let raw = query.shows_raw() || focused;
@@ -449,11 +490,6 @@ impl Bar {
         self.error.set_visible(query.error.is_some());
         self.error.set_tooltip_text(query.error.as_deref());
         set_class(&self.frame, "ttql-bar-error", query.error.is_some());
-        self.view.set_icon_name(if list_view {
-            "view-grid-symbolic"
-        } else {
-            "view-list-symbolic"
-        });
     }
 }
 
@@ -466,7 +502,7 @@ mod tests {
     use relm4::gtk::glib;
     use relm4::gtk::prelude::*;
 
-    use super::{mode_icon, Bar};
+    use super::{insert_pasted_query, mode_icon, Bar};
     use crate::app::Msg;
     use crate::model::db::Db;
     use crate::model::query::{QueryBar, STAR_QUERY};
@@ -530,6 +566,8 @@ mod tests {
             "starred-symbolic",
             "go-previous-symbolic",
             "go-next-symbolic",
+            "view-grid-symbolic",
+            "view-list-symbolic",
         ];
         for icon in removed {
             assert!(!icons.contains(&icon.to_string()), "{icon}");
@@ -560,7 +598,7 @@ mod tests {
         let seen = Rc::new(RefCell::new(Vec::new()));
         glib::MainContext::default().spawn_local(collect(rx, seen.clone()));
         let bar = Bar::new(&ctx);
-        bar.show(&QueryBar::new("a:1"), false);
+        bar.show(&QueryBar::new("a:1"));
         assert_eq!(bar.raw.text(), "a:1");
         assert!(drain(&seen).is_empty());
 
@@ -585,7 +623,7 @@ mod tests {
         let bar = Bar::new(&ctx);
         let mut query = QueryBar::new(STAR_QUERY);
         query.set_draft("project:sel");
-        bar.show(&query, false);
+        bar.show(&query);
         assert_eq!(bar.raw.text(), "project:sel");
 
         bar.raw.set_visible(true);
@@ -594,11 +632,11 @@ mod tests {
         bar.raw.grab_focus();
         bar.raw.set_text("status:todo");
         query.set_draft("status:todo");
-        bar.show(&query, false);
+        bar.show(&query);
         assert_eq!(bar.raw.text(), "status:todo");
 
         assert!(query.submit("extension:rs").unwrap());
-        bar.show(&query, false);
+        bar.show(&query);
         assert_eq!(bar.raw.text(), "extension:rs");
     }
 
@@ -636,7 +674,7 @@ mod tests {
         let ctx = test_ctx();
         let bar = Bar::new(&ctx);
         let mut query = QueryBar::new(STAR_QUERY);
-        bar.show(&query, false);
+        bar.show(&query);
         assert!(bar.mode.label().is_none());
         assert_eq!(
             bar.mode.icon_name().as_deref(),
@@ -644,7 +682,7 @@ mod tests {
         );
 
         query.raw_mode = true;
-        bar.show(&query, false);
+        bar.show(&query);
         assert!(bar.mode.label().is_none());
         assert_eq!(
             bar.mode.icon_name().as_deref(),
@@ -663,7 +701,7 @@ mod tests {
         glib::MainContext::default().spawn_local(collect(rx, seen.clone()));
         let bar = Bar::new(&ctx);
         let mut query = QueryBar::new("abcd");
-        bar.show(&query, false);
+        bar.show(&query);
 
         bar.raw.set_visible(true);
         bar.raw.set_can_focus(true);
@@ -686,7 +724,7 @@ mod tests {
         for msg in drain(&seen) {
             if let Msg::UpdateDraft(text) = msg {
                 query.set_draft(&text);
-                bar.show(&query, false);
+                bar.show(&query);
             }
         }
         assert_eq!(bar.raw.text(), "aXd");
@@ -719,7 +757,7 @@ mod tests {
         ctx.panel
             .open(&outside, 0.0, 0.0, &gtk::Label::new(Some("Menu")));
         assert!(ctx.panel.is_open());
-        bar.show(&QueryBar::new(STAR_QUERY), false);
+        bar.show(&QueryBar::new(STAR_QUERY));
         assert!(ctx.panel.is_open());
     }
 
@@ -746,7 +784,7 @@ mod tests {
 
         let mut query = QueryBar::new(STAR_QUERY);
         query.raw_mode = true;
-        bar.show(&query, false);
+        bar.show(&query);
         bar.raw.grab_focus();
         crate::pump_until(std::time::Duration::from_millis(100), || {
             crate::ui::focused_within(&bar.frame)
@@ -760,7 +798,6 @@ mod tests {
         bar.set_locked(true);
         assert!(!bar.frame.is_sensitive());
         assert!(!bar.mode.is_sensitive());
-        assert!(bar.view.is_sensitive());
         assert!(!crate::ui::focused_within(&bar.frame));
         assert!(!ctx.panel.is_open());
 
@@ -777,5 +814,70 @@ mod tests {
     #[test]
     fn set_locked_disables_frame_and_mode_clears_focus_and_closes_bar_panel() {
         crate::on_gtk_thread(run_set_locked_clears_focus_and_closes_bar_panel);
+    }
+
+    #[test]
+    fn insert_pasted_query_replaces_selection_and_joins_multiline_tags() {
+        crate::on_gtk_thread(|| {
+            let entry = gtk::Entry::new();
+            entry.set_text("prefix_OLD_suffix");
+            entry.select_region(7, 10);
+            insert_pasted_query(&entry, "item_id:File(0)\nitem_id:File(1)");
+            assert_eq!(
+                entry.text(),
+                "prefix_item_id:File(0) | item_id:File(1)_suffix"
+            );
+        });
+    }
+
+    #[test]
+    fn drop_join_operator_tracks_adder_and_resets_to_and() {
+        crate::on_gtk_thread(|| {
+            let db = Db::shared_samples();
+            let (tx, _rx) = relm4::channel::<Msg>();
+            let overlay = gtk::Overlay::new();
+            let ctx = Ctx {
+                tx,
+                db,
+                panel: Panel::new(&overlay),
+            };
+            let bar = Bar::new(&ctx);
+            overlay.set_child(Some(&bar.header));
+            let _win = crate::test_window(700, 120, &overlay);
+
+            let mut query = QueryBar::new("a:1");
+            bar.show(&query);
+            assert_eq!(bar.drop_join_operator(), "&");
+
+            let join_btn = descendants(bar.header.upcast_ref())
+                .into_iter()
+                .find(|w| w.widget_name() == "query-adder-join")
+                .and_downcast::<gtk::Button>()
+                .expect("query-adder-join must exist");
+            join_btn.emit_clicked();
+            let choice = descendants(overlay.upcast_ref())
+                .into_iter()
+                .filter_map(|w| w.downcast::<gtk::Button>().ok())
+                .find(|b| b.label().as_deref() == Some("-"))
+                .expect("- join option must exist");
+            choice.emit_clicked();
+            assert_eq!(bar.drop_join_operator(), "-");
+
+            query.raw_mode = true;
+            bar.show(&query);
+            assert_eq!(bar.drop_join_operator(), "&");
+
+            query.raw_mode = false;
+            bar.show(&query);
+            assert_eq!(bar.drop_join_operator(), "-");
+
+            bar.show(&QueryBar::new(STAR_QUERY));
+            assert_eq!(bar.drop_join_operator(), "&");
+
+            bar.show(&query);
+            bar.reset_join_operator();
+            assert_eq!(bar.drop_join_operator(), "&");
+            assert_eq!(join_btn.label().as_deref(), Some("&"));
+        });
     }
 }

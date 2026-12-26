@@ -52,6 +52,7 @@ pub(super) fn build_image_medium(
     Some(BuiltPreview {
         body: frame.upcast(),
         toolbar: None,
+        editor: None,
     })
 }
 

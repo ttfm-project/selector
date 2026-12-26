@@ -6,7 +6,8 @@ use ttfm::types::ItemId;
 use ttfm::TagType;
 
 use super::focus::{
-    copy_image_to_clipboard, inspector_targets_for, resolve_focused_items,
+    copy_image_to_clipboard, inspector_targets_for, refresh_focus_items_from,
+    resolve_focused_items,
 };
 use super::query::commit_draft_into;
 use super::routing::{
@@ -190,6 +191,32 @@ fn focus_key_action_routes_arrows_when_focused_and_defers_text_copy() {
         focus_key_action(gdk::Key::c, ctrl, true, false, false, false),
         Some(KeyAction::Emit(Msg::CopySelection))
     ));
+    assert!(matches!(
+        focus_key_action(gdk::Key::p, none, true, false, false, false),
+        Some(KeyAction::Emit(Msg::ToggleFocusedStagePin))
+    ));
+    assert!(matches!(
+        focus_key_action(gdk::Key::P, none, true, false, false, false),
+        Some(KeyAction::Emit(Msg::ToggleFocusedStagePin))
+    ));
+    assert!(matches!(
+        focus_key_action(gdk::Key::Delete, none, true, false, false, false),
+        Some(KeyAction::Emit(Msg::DeleteFocused))
+    ));
+    for (k, st, focused, typing, overlaid) in [
+        (gdk::Key::p, none, false, false, false),
+        (gdk::Key::p, ctrl, true, false, false),
+        (gdk::Key::p, none, true, true, false),
+        (gdk::Key::p, none, true, false, true),
+        (gdk::Key::Delete, none, false, false, false),
+        (gdk::Key::Delete, ctrl, true, false, false),
+        (gdk::Key::Delete, none, true, true, false),
+        (gdk::Key::Delete, none, true, false, true),
+    ] {
+        assert!(
+            focus_key_action(k, st, focused, false, typing, overlaid).is_none()
+        );
+    }
 }
 
 #[test]
@@ -369,6 +396,20 @@ fn blocked_by_focus_guards_only_query_bar_edits_and_drops() {
         Msg::RemoveCutType(1),
         Msg::ClearUnpinnedFinder,
         Msg::ToggleView,
+        Msg::SetViewMenuCollapsed(true),
+        Msg::SetGridCardSize(crate::model::view_prefs::CardSize::Thumb4),
+        Msg::SetListCardSize(crate::model::view_prefs::CardSize::Thumb3),
+        Msg::SetThumbTextFontSize(14),
+        Msg::SetItemIconMode(crate::model::view_prefs::ItemIconMode::Top),
+        Msg::SetDefaultItemIcon(
+            crate::model::view_prefs::DefaultItemKind::Folder,
+            Some("folder-open-symbolic".into()),
+        ),
+        Msg::SetDefaultItemSymbol(
+            crate::model::view_prefs::DefaultItemKind::File,
+            "📄".into(),
+        ),
+        Msg::SetListColumns(vec!["name".into(), "status".into()]),
         Msg::Escape,
     ];
     for msg in &allowed {
@@ -390,6 +431,17 @@ fn should_auto_clear_finder_classifies_outside_and_inside_msgs() {
         Msg::LeftPane(LeftPaneMsg::SelectHistory(0)),
         Msg::LeftPane(LeftPaneMsg::TogglePaneFocus(PaneArea::Favorites)),
         Msg::LeftPane(LeftPaneMsg::SetLeftPaneSplit(PaneSplit::default())),
+        Msg::SetViewMenuCollapsed(true),
+        Msg::SetThumbTextFontSize(14),
+        Msg::SetItemIconMode(crate::model::view_prefs::ItemIconMode::Top),
+        Msg::SetDefaultItemIcon(
+            crate::model::view_prefs::DefaultItemKind::Folder,
+            None,
+        ),
+        Msg::SetDefaultItemSymbol(
+            crate::model::view_prefs::DefaultItemKind::File,
+            "📄".into(),
+        ),
     ];
     for msg in &outside {
         assert!(should_auto_clear_finder(msg), "must clear on {msg:?}");
@@ -683,6 +735,44 @@ fn delete_preview_helpers_format_queries_banners_blocks_and_area() {
     assert!(!blocked_by_delete_preview(&Msg::CancelDeletePreview, true));
     assert!(!blocked_by_delete_preview(&Msg::ToggleTrash, true));
     assert!(!blocked_by_delete_preview(&Msg::ToggleView, true));
+    assert!(!blocked_by_delete_preview(
+        &Msg::SetViewMenuCollapsed(true),
+        true
+    ));
+    assert!(!blocked_by_delete_preview(
+        &Msg::SetGridCardSize(crate::model::view_prefs::CardSize::Thumb2),
+        true
+    ));
+    assert!(!blocked_by_delete_preview(
+        &Msg::SetListCardSize(crate::model::view_prefs::CardSize::Thumb4),
+        true
+    ));
+    assert!(!blocked_by_delete_preview(
+        &Msg::SetThumbTextFontSize(14),
+        true
+    ));
+    assert!(!blocked_by_delete_preview(
+        &Msg::SetListColumns(vec!["name".into(), "status".into()]),
+        true
+    ));
+    assert!(!blocked_by_delete_preview(
+        &Msg::SetItemIconMode(crate::model::view_prefs::ItemIconMode::Top),
+        true
+    ));
+    assert!(!blocked_by_delete_preview(
+        &Msg::SetDefaultItemIcon(
+            crate::model::view_prefs::DefaultItemKind::Folder,
+            None,
+        ),
+        true
+    ));
+    assert!(!blocked_by_delete_preview(
+        &Msg::SetDefaultItemSymbol(
+            crate::model::view_prefs::DefaultItemKind::File,
+            "📄".into(),
+        ),
+        true
+    ));
     assert!(!blocked_by_delete_preview(&Msg::SelectAll, true));
     assert!(blocked_by_delete_preview(
         &Msg::SetQuery("a:1".into()),
@@ -780,4 +870,26 @@ fn all_selection_tracks_total_and_excluded_across_partial_unloads() {
     all.sync_loaded(&loaded, &[]);
     assert!(!all.active);
     assert_eq!(all.effective_count(0), 0);
+}
+
+#[test]
+fn refresh_focus_items_reloads_stored_definition_from_db() {
+    use crate::model::tags::item_title;
+
+    let db = Db::with_samples().unwrap();
+    let tag = parse_tag("project:focus_tag").unwrap();
+    db.create_tag(&tag).unwrap();
+    let stale = db.find_tag_item(&tag).expect("created tag item must exist");
+
+    db.edit_noconfirm(
+        "tag:\"project:focus_tag\"",
+        Some("name:FocusDisplay"),
+        ttfm::edit::QueryType::Tag,
+    )
+    .unwrap();
+
+    let (ids, refreshed) = refresh_focus_items_from(&db, &[stale.clone()]);
+    assert_eq!(ids, vec![stale.id]);
+    assert_eq!(refreshed.len(), 1);
+    assert_eq!(item_title(&refreshed[0]), "FocusDisplay");
 }

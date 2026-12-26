@@ -69,6 +69,10 @@ impl HomeSection {
     }
 }
 
+fn home_candidate_offset_y(allocated_height: i32, natural_height: i32) -> f64 {
+    f64::from(allocated_height.max(natural_height).max(ROW_HEIGHT))
+}
+
 fn settle_on_idle(weak: Weak<Inner>) {
     glib::idle_add_local_once(move || {
         if let Some(inner) = weak.upgrade().filter(|i| i.home.is_editing()) {
@@ -87,9 +91,10 @@ impl Inner {
         });
         let weak = Rc::downgrade(self);
         let click = gtk::GestureClick::new();
+        click.set_button(gdk::BUTTON_PRIMARY);
         click.connect_released(move |_, _, _, _| {
             if let Some(inner) = weak.upgrade() {
-                inner.begin_home_edit();
+                inner.ctx.tx.emit(Msg::SetQuery(inner.home.query()));
             }
         });
         self.home.label.add_controller(click);
@@ -99,7 +104,11 @@ impl Inner {
             let Some(inner) = weak.upgrade() else {
                 return menu_box();
             };
-            let menu = home_menu(&inner.ctx, &inner.home.row.borrow());
+            let menu = home_menu(
+                &inner.ctx,
+                &inner.home.row.borrow(),
+                inner.expanded.get(),
+            );
             menu
         });
         dnd::drop_target(&self.home.box_, &self.ctx.tx, || Zone::Home);
@@ -142,7 +151,7 @@ impl Inner {
             .on_close(move || settle_on_idle(weak.clone()));
     }
 
-    fn begin_home_edit(self: &Rc<Self>) {
+    pub(super) fn begin_home_edit(self: &Rc<Self>) {
         if self.home.is_editing() || !self.expanded.get() {
             return;
         }
@@ -186,7 +195,9 @@ impl Inner {
         scroller.set_max_content_height(200);
         scroller.set_size_request(240, -1);
         let x = f64::from(ICON_WIDTH + 10);
-        let y = f64::from(self.home.box_.height().max(ROW_HEIGHT));
+        let (_, nat_h, _, _) =
+            self.home.box_.measure(gtk::Orientation::Vertical, -1);
+        let y = home_candidate_offset_y(self.home.box_.height(), nat_h);
         self.ctx
             .panel
             .open_passive(&self.home.box_, x, y, &scroller);
@@ -248,5 +259,26 @@ impl Inner {
         self.home.label.set_text(&home.query);
         self.home.label.set_visible(expanded);
         self.home.entry.set_visible(false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn home_candidate_offset_y_prefers_natural_height_before_layout() {
+        assert_eq!(
+            home_candidate_offset_y(ROW_HEIGHT, ROW_HEIGHT + 2),
+            f64::from(ROW_HEIGHT + 2)
+        );
+        assert_eq!(
+            home_candidate_offset_y(ROW_HEIGHT + 8, ROW_HEIGHT + 2),
+            f64::from(ROW_HEIGHT + 8)
+        );
+        assert_eq!(
+            home_candidate_offset_y(0, ROW_HEIGHT - 10),
+            f64::from(ROW_HEIGHT)
+        );
     }
 }

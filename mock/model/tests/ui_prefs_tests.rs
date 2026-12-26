@@ -5,8 +5,12 @@ use std::os::unix::fs::PermissionsExt;
 use crate::model::pane_layout::PaneSplit;
 use crate::model::preview::{FocusPreviewMode, PreviewKind};
 use crate::model::ui_prefs::{
-    focus_preview_enabled_in, ClickMode, ClickModePrefs, UiPrefsStore,
-    UI_PREFS_FILE,
+    focus_preview_enabled_in, ClickMode, ClickModePrefs, OpenAppPref,
+    UiPrefsStore, UI_PREFS_FILE,
+};
+use crate::model::view_prefs::{
+    CardSize, DefaultItemIcon, DefaultItemKind, ItemIconMode, ThumbDisplayMode,
+    ThumbItemKind,
 };
 use crate::test_support::TempHome;
 
@@ -193,4 +197,251 @@ fn click_mode_prefs_normalize_roundtrip_and_preserve_legacy_toml() {
     assert_eq!(legacy.data.click_mode.cycle, vec![ClickMode::Replace]);
     assert_eq!(legacy.data.click_mode.ctrl, ClickMode::Or);
     assert_eq!(legacy.data.click_mode.alt, ClickMode::And);
+}
+
+#[test]
+fn view_mode_sizes_and_columns_normalize_and_roundtrip() {
+    let dir = TempHome::new("ui-prefs-view-sizes");
+    let mut store = UiPrefsStore::load(dir.to_path_buf()).unwrap();
+    assert!(!store.data.list_view);
+    assert!(!store.data.view_menu_collapsed);
+    assert_eq!(store.data.grid_card_size, CardSize::IconLarge);
+    assert_eq!(store.data.list_card_size, CardSize::IconLarge);
+    assert_eq!(store.data.item_icon_mode, ItemIconMode::Default);
+    assert_eq!(
+        store.data.list_columns,
+        vec!["name", "size", "mtime", "parentdir"]
+    );
+
+    store.set_list_view(true).unwrap();
+    store.set_view_menu_collapsed(true).unwrap();
+    store.set_grid_card_size(CardSize::Thumb1).unwrap();
+    store.set_list_card_size(CardSize::Thumb1).unwrap();
+    assert_eq!(store.data.list_card_size, CardSize::Thumb3);
+    store
+        .set_item_icon_mode(ItemIconMode::ByType(" Status ".into()))
+        .unwrap();
+    assert_eq!(
+        store.data.item_icon_mode,
+        ItemIconMode::ByType("status".into())
+    );
+    store
+        .set_list_columns(vec!["status".into(), "size".into()])
+        .unwrap();
+    assert_eq!(store.data.list_columns, vec!["name", "status", "size"]);
+
+    let reloaded = UiPrefsStore::load(dir.to_path_buf()).unwrap();
+    assert!(reloaded.data.list_view);
+    assert!(reloaded.data.view_menu_collapsed);
+    assert_eq!(reloaded.data.grid_card_size, CardSize::Thumb1);
+    assert_eq!(reloaded.data.list_card_size, CardSize::Thumb3);
+    assert_eq!(
+        reloaded.data.item_icon_mode,
+        ItemIconMode::ByType("status".into())
+    );
+    assert_eq!(reloaded.data.list_columns, vec!["name", "status", "size"]);
+
+    store.set_item_icon_mode(ItemIconMode::Top).unwrap();
+    let reloaded_top = UiPrefsStore::load(dir.to_path_buf()).unwrap();
+    assert_eq!(reloaded_top.data.item_icon_mode, ItemIconMode::Top);
+
+    fs::write(
+        dir.join(UI_PREFS_FILE),
+        "list_card_size = \"thumb1\"\nlist_columns = [\"project\"]\n",
+    )
+    .unwrap();
+    let clamped = UiPrefsStore::load(dir.to_path_buf()).unwrap();
+    assert!(!clamped.data.view_menu_collapsed);
+    assert_eq!(clamped.data.list_card_size, CardSize::Thumb3);
+    assert_eq!(clamped.data.item_icon_mode, ItemIconMode::Default);
+    assert_eq!(clamped.data.list_columns, vec!["name", "project"]);
+    assert!(clamped.data.default_item_icons.is_empty());
+}
+
+#[test]
+fn default_item_icons_roundtrip_normalize_and_clear() {
+    let dir = TempHome::new("ui-prefs-default-item-icons");
+    let mut store = UiPrefsStore::load(dir.to_path_buf()).unwrap();
+    assert!(store.data.default_item_icons.is_empty());
+
+    store
+        .set_default_item_theme_icon(
+            DefaultItemKind::Folder,
+            Some("folder-open-symbolic".into()),
+        )
+        .unwrap();
+    store
+        .set_default_item_symbol(DefaultItemKind::File, " 📄abc ")
+        .unwrap();
+    assert!(store
+        .set_default_item_symbol(DefaultItemKind::File, "   ")
+        .is_err());
+
+    let reloaded = UiPrefsStore::load(dir.to_path_buf()).unwrap();
+    assert_eq!(
+        reloaded.data.default_item_icons.get("folder"),
+        Some(&DefaultItemIcon::Theme("folder-open-symbolic".into()))
+    );
+    assert_eq!(
+        reloaded.data.default_item_icons.get("file"),
+        Some(&DefaultItemIcon::Symbol("📄".into()))
+    );
+
+    store
+        .set_default_item_theme_icon(DefaultItemKind::Folder, None)
+        .unwrap();
+    let cleared = UiPrefsStore::load(dir.to_path_buf()).unwrap();
+    assert!(!cleared.data.default_item_icons.contains_key("folder"));
+    assert_eq!(
+        cleared.data.default_item_icons.get("file"),
+        Some(&DefaultItemIcon::Symbol("📄".into()))
+    );
+}
+
+#[test]
+fn ui_prefs_persists_thumb_display_modes_per_kind() {
+    use crate::model::view_prefs::thumb_display_mode_in;
+
+    let dir = TempHome::new("ui-prefs-thumb-display-modes");
+    let mut store = UiPrefsStore::load(dir.to_path_buf()).unwrap();
+    assert!(store.data.thumb_display_modes.is_empty());
+
+    store
+        .set_thumb_display_mode(ThumbItemKind::Image, ThumbDisplayMode::Icon)
+        .unwrap();
+    store
+        .set_thumb_display_mode(ThumbItemKind::Folder, ThumbDisplayMode::Icon)
+        .unwrap();
+
+    let reloaded = UiPrefsStore::load(dir.to_path_buf()).unwrap();
+    assert_eq!(
+        thumb_display_mode_in(
+            &reloaded.data.thumb_display_modes,
+            ThumbItemKind::Image
+        ),
+        ThumbDisplayMode::Icon
+    );
+    assert_eq!(
+        thumb_display_mode_in(
+            &reloaded.data.thumb_display_modes,
+            ThumbItemKind::Folder
+        ),
+        ThumbDisplayMode::Icon
+    );
+    assert_eq!(
+        thumb_display_mode_in(
+            &reloaded.data.thumb_display_modes,
+            ThumbItemKind::Text
+        ),
+        ThumbDisplayMode::Thumbnail
+    );
+
+    store
+        .set_thumb_display_mode(
+            ThumbItemKind::Image,
+            ThumbDisplayMode::Thumbnail,
+        )
+        .unwrap();
+    let cleared = UiPrefsStore::load(dir.to_path_buf()).unwrap();
+    assert_eq!(
+        thumb_display_mode_in(
+            &cleared.data.thumb_display_modes,
+            ThumbItemKind::Image
+        ),
+        ThumbDisplayMode::Thumbnail
+    );
+    assert_eq!(
+        thumb_display_mode_in(
+            &cleared.data.thumb_display_modes,
+            ThumbItemKind::Folder
+        ),
+        ThumbDisplayMode::Icon
+    );
+}
+
+#[test]
+fn ui_prefs_persists_item_icon_and_drops_legacy_note_key() {
+    let dir = TempHome::new("ui-prefs-item-drops-legacy-note");
+    std::fs::write(
+        dir.join("ui.toml"),
+        "[default_item_icons]\nnote = \"symbol:📝\"\n",
+    )
+    .unwrap();
+    let mut store = UiPrefsStore::load(dir.to_path_buf()).unwrap();
+    assert!(!store.data.default_item_icons.contains_key("note"));
+
+    store
+        .set_default_item_symbol(DefaultItemKind::Item, "📄")
+        .unwrap();
+    let reloaded = UiPrefsStore::load(dir.to_path_buf()).unwrap();
+    assert_eq!(
+        reloaded.data.default_item_icons.get("item"),
+        Some(&DefaultItemIcon::Symbol("📄".into()))
+    );
+}
+
+#[test]
+fn ui_prefs_persists_and_clamps_thumb_text_font_size() {
+    let dir = TempHome::new("ui-prefs-thumb-text-font");
+    let mut store = UiPrefsStore::load(dir.to_path_buf()).unwrap();
+    assert_eq!(store.data.thumb_text_font_size, 12);
+
+    store.set_thumb_text_font_size(2).unwrap();
+    assert_eq!(store.data.thumb_text_font_size, 6);
+    store.set_thumb_text_font_size(99).unwrap();
+    assert_eq!(store.data.thumb_text_font_size, 24);
+    store.set_thumb_text_font_size(16).unwrap();
+    let reloaded = UiPrefsStore::load(dir.to_path_buf()).unwrap();
+    assert_eq!(reloaded.data.thumb_text_font_size, 16);
+
+    fs::write(dir.join(UI_PREFS_FILE), "thumb_text_font_size = 999\n").unwrap();
+    let clamped = UiPrefsStore::load(dir.to_path_buf()).unwrap();
+    assert_eq!(clamped.data.thumb_text_font_size, 24);
+
+    fs::write(dir.join(UI_PREFS_FILE), "thumb_text_font_size = 1\n").unwrap();
+    let clamped_min = UiPrefsStore::load(dir.to_path_buf()).unwrap();
+    assert_eq!(clamped_min.data.thumb_text_font_size, 6);
+}
+
+#[test]
+fn ui_prefs_roundtrips_open_app_overrides_and_keeps_legacy_default() {
+    let dir = TempHome::new("ui-prefs-open-apps");
+    fs::write(dir.join(UI_PREFS_FILE), "show_headers = true\n").unwrap();
+    let mut store = UiPrefsStore::load(dir.to_path_buf()).unwrap();
+    assert!(store.data.open_apps.is_empty());
+
+    store
+        .set_open_app_override("MD".into(), Some(OpenAppPref::BuiltinEditor))
+        .unwrap();
+    store
+        .set_open_app_override(
+            "png".into(),
+            Some(OpenAppPref::DesktopApp("org.example.Viewer.desktop".into())),
+        )
+        .unwrap();
+    store
+        .set_open_app_override(
+            "txt".into(),
+            Some(OpenAppPref::Command("code".into())),
+        )
+        .unwrap();
+    let reloaded = UiPrefsStore::load(dir.to_path_buf()).unwrap();
+    assert_eq!(
+        reloaded.data.open_apps.get("md"),
+        Some(&OpenAppPref::BuiltinEditor)
+    );
+    assert_eq!(
+        reloaded.data.open_apps.get("png"),
+        Some(&OpenAppPref::DesktopApp(
+            "org.example.Viewer.desktop".into()
+        ))
+    );
+    assert_eq!(
+        reloaded.data.open_apps.get("txt"),
+        Some(&OpenAppPref::Command("code".into()))
+    );
+
+    store.set_open_app_override("md".into(), None).unwrap();
+    let cleared = UiPrefsStore::load(dir.to_path_buf()).unwrap();
+    assert!(!cleared.data.open_apps.contains_key("md"));
 }

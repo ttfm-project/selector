@@ -188,6 +188,9 @@ impl TagFilter {
 
 pub(super) fn is_custom(tag_type: &TagType) -> bool {
     matches!(tag_type, TagType::Custom(_))
+        && !crate::model::rank_adjust::is_selector_system_tag_name(
+            tag_type.as_str(),
+        )
 }
 
 pub(super) fn is_custom_name(name: &str) -> bool {
@@ -251,8 +254,8 @@ fn partition_type_name(path: &Path) -> Option<String> {
         return None;
     }
     let name = path.file_name()?.to_str()?;
-    let tag_type = name.strip_prefix("type=")?;
-    has_parquet(path).then(|| tag_type.to_string())
+    let tag_type = ttfm::db::tags::partition_tag_type(name)?;
+    has_parquet(path).then_some(tag_type)
 }
 
 fn collect_origin_types(dir: &Path, counts: &mut BTreeMap<String, usize>) {
@@ -417,4 +420,31 @@ pub(in crate::model) fn parse_tag_row(row: &str) -> Option<TypedTag> {
     }
     let escaped = escape_ttql_quoted(label, false);
     parse_tag(&format!("{kind}:\"{escaped}\""))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::partition_type_name;
+    use crate::test_support::TempHome;
+
+    #[test]
+    fn partition_type_name_decodes_plain_and_hive_escaped_names() {
+        let dir = TempHome::new("partition-type-name");
+        let plain = dir.join("type=project");
+        let escaped = dir.join("type=%E6%97%A5%E6%9C%AC");
+        let empty = dir.join("type=empty");
+        let other = dir.join("other");
+
+        for p in [&plain, &escaped, &empty, &other] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        std::fs::write(plain.join("a.parquet"), b"").unwrap();
+        std::fs::write(escaped.join("a.parquet"), b"").unwrap();
+        std::fs::write(other.join("a.parquet"), b"").unwrap();
+
+        assert_eq!(partition_type_name(&plain), Some("project".to_string()));
+        assert_eq!(partition_type_name(&escaped), Some("日本".to_string()));
+        assert_eq!(partition_type_name(&empty), None);
+        assert_eq!(partition_type_name(&other), None);
+    }
 }

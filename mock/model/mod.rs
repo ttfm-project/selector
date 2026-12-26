@@ -1,15 +1,22 @@
 pub mod db;
 pub mod dnd;
+pub mod drafts;
 pub mod drop_plan;
 pub mod favorites;
 pub mod history;
 pub mod identicon;
+pub mod new_item;
+pub mod open_apps;
 pub mod pane_layout;
 pub mod preview;
 pub mod query;
+pub mod rank_adjust;
 pub mod side_mode;
 pub mod stage;
 pub mod tags;
+pub mod templates;
 #[cfg(test)]
 mod tests;
+pub mod thumbnail;
 pub mod ui_prefs;
+pub mod view_prefs;

@@ -48,6 +48,8 @@ fn file_item(id: i64, dir: &str, name: &str, is_dir: bool) -> Item {
     item.tags
         .push(TypedTag::new(SType::Parentdir, dir), Origin::Builtin);
     item.tags
+        .push(TypedTag::new(SType::Filename, name), Origin::File);
+    item.tags
         .push(TypedTag::new(SType::Name, name), Origin::Builtin);
     if is_dir {
         item.tags
@@ -213,13 +215,21 @@ fn focus_card_text_note_directory_and_fallback_end_to_end() {
             .to_string();
         assert!(text.contains("TTFM Selector"));
 
-        let mut note = Item::new_empty(ItemId::Stored(9001), ItemKind::Note);
+        let note_dir = TempHome::new("preview-gztext-itemfile");
+        let note_path = note_dir.join("memo.txt.gz");
+        crate::test_support::write_gz(&note_path, "ライン1\nライン2");
+        let mut note = Item::new_empty(ItemId::Stored(9001), ItemKind::File);
         note.tags
             .push(TypedTag::new(SType::Name, "memo"), Origin::Builtin);
         note.tags.push(
-            TypedTag::new(SType::Content, "ライン1\nライン2"),
-            Origin::User,
+            TypedTag::new(
+                SType::Itemfile,
+                note_path.to_string_lossy().as_ref(),
+            ),
+            Origin::File,
         );
+        note.tags
+            .push(TypedTag::new(SType::ItemfileType, "gztext"), Origin::User);
         items.show(false, false, &[note], Some(false), None);
         let note_tv = named(&card, "focus-preview-text")
             .downcast::<gtk::TextView>()
@@ -549,5 +559,332 @@ fn focus_card_large_sample_images_and_text_highlight_font_prefs() {
         prefs.set_focus_text_font_size(15).unwrap();
         let loaded = UiPrefsStore::load(dir.to_path_buf()).unwrap();
         assert_eq!(loaded.data.focus_text_font_size, 15);
+    });
+}
+
+fn emit_primary_click_release(widget: &gtk::Widget, x: f64, y: f64) {
+    let ctrls = widget.observe_controllers();
+    let click = (0..ctrls.n_items())
+        .filter_map(|i| ctrls.item(i))
+        .find_map(|obj| {
+            let g = obj.downcast::<gtk::GestureClick>().ok()?;
+            (g.button() == gdk::BUTTON_PRIMARY).then_some(g)
+        })
+        .expect("primary GestureClick must exist");
+    click.emit_by_name::<()>("pressed", &[&1i32, &x, &y]);
+    click.emit_by_name::<()>("released", &[&1i32, &x, &y]);
+}
+
+fn origin_stored(origin: Origin, offset: i64) -> ItemId {
+    ItemId::Stored(origin.block_lo() + offset)
+}
+
+#[test]
+fn focus_card_id_tab_hud_badge_stack_tooltip_and_copy() {
+    crate::on_gtk_thread(|| {
+        let _css = super::helpers::ScopedCss::load();
+        let (items, overlay, seen, db) = setup_items();
+        let _win = crate::test_window(960, 700, &overlay);
+
+        let mut file =
+            Item::new_empty(origin_stored(Origin::File, 7), ItemKind::File);
+        file.tags
+            .push(TypedTag::new(SType::Name, "note.txt"), Origin::File);
+        let mut user =
+            Item::new_empty(origin_stored(Origin::User, 3), ItemKind::Item);
+        user.tags
+            .push(TypedTag::new(SType::Name, "memo"), Origin::User);
+        let mut plugin =
+            Item::new_empty(origin_stored(Origin::Plugin, 5), ItemKind::Item);
+        plugin
+            .tags
+            .push(TypedTag::new(SType::Name, "ext"), Origin::Plugin);
+        let mut sys =
+            Item::new_empty(origin_stored(Origin::Builtin, 9), ItemKind::Item);
+        sys.tags
+            .push(TypedTag::new(SType::Name, "sys"), Origin::Builtin);
+
+        for (item, expected_cls, expected_tip) in [
+            (&file, None, "File(7)"),
+            (&user, Some("origin-id-num-user"), "User(3)"),
+            (&plugin, Some("origin-id-num-plugin"), "Plg(5)"),
+            (&sys, Some("origin-id-num-builtin"), "Sys(9)"),
+        ] {
+            items.show(
+                false,
+                false,
+                std::slice::from_ref(item),
+                Some(false),
+                None,
+            );
+            let tab = named(&items.root, "focus-id-tab");
+            assert!(tab.is_visible());
+            assert_eq!(tab.tooltip_text().as_deref(), Some(expected_tip));
+            let card = descendants(items.root.upcast_ref())
+                .into_iter()
+                .find(|w| w.has_css_class("focus-card"))
+                .unwrap();
+            assert!(!card.has_css_class("focus-card-has-tab"));
+            let labels: Vec<String> = descendants(&card)
+                .into_iter()
+                .filter_map(|w| w.downcast::<gtk::Label>().ok())
+                .map(|l| l.text().to_string())
+                .collect();
+            assert!(
+                !labels.iter().any(|t| t.starts_with("[FILE]")
+                    || t.starts_with("[ITEM]")
+                    || t.starts_with("[TAG]")
+                    || t.starts_with("[TYPE]")),
+                "{labels:?}"
+            );
+            let num = descendants(&tab)
+                .into_iter()
+                .find(|w| w.has_css_class("origin-id-num"))
+                .expect("origin-id-num must exist");
+            if let Some(cls) = expected_cls {
+                assert!(num.has_css_class(cls), "{expected_tip} missing {cls}");
+            } else {
+                assert!(!num.has_css_class("origin-id-num-user"));
+                assert!(!num.has_css_class("origin-id-num-plugin"));
+                assert!(!num.has_css_class("origin-id-num-builtin"));
+            }
+            drain(&seen);
+            emit_primary_click_release(&tab, 4.0, 4.0);
+            let msgs = drain(&seen);
+            let want = format!("item_id:{expected_tip}");
+            assert!(
+                msgs.iter()
+                    .any(|m| matches!(m, Msg::CopyText(t) if t == &want)),
+                "{msgs:?}"
+            );
+            assert!(
+                !msgs.iter().any(|m| matches!(m, Msg::ClickBackground)),
+                "{msgs:?}"
+            );
+        }
+
+        // Category icon overrides for dir, tag, and type items.
+        let mut dir_item =
+            Item::new_empty(origin_stored(Origin::File, 10), ItemKind::File);
+        dir_item
+            .tags
+            .push(TypedTag::new(SType::IsDir, "true"), Origin::Builtin);
+        items.show(false, false, &[dir_item], None, None);
+        let dir_tab = named(&items.root, "focus-id-tab");
+        let dir_img = descendants(&dir_tab)
+            .into_iter()
+            .find_map(|w| w.downcast::<gtk::Image>().ok())
+            .unwrap();
+        assert_eq!(dir_img.icon_name().as_deref(), Some("folder-symbolic"));
+        assert_eq!(dir_img.pixel_size(), 15);
+
+        let tag_item =
+            Item::new_empty(origin_stored(Origin::User, 11), ItemKind::Tag);
+        items.show(false, false, &[tag_item], None, None);
+        let tag_tab = named(&items.root, "focus-id-tab");
+        let tag_img = descendants(&tag_tab)
+            .into_iter()
+            .find_map(|w| w.downcast::<gtk::Image>().ok())
+            .unwrap();
+        assert!(tag_img.gicon().is_some());
+        assert!(tag_img.icon_name().is_none());
+
+        let type_item =
+            Item::new_empty(origin_stored(Origin::User, 12), ItemKind::Type);
+        items.show(false, false, &[type_item], None, None);
+        let type_tab = named(&items.root, "focus-id-tab");
+        let type_img = descendants(&type_tab)
+            .into_iter()
+            .find_map(|w| w.downcast::<gtk::Image>().ok())
+            .unwrap();
+        assert!(type_img.gicon().is_some());
+        assert!(type_img.icon_name().is_none());
+
+        // Volatile items show dimmed `~` badge with disabled copy.
+        let vol = Item::new_empty(ItemId::Volatile(0), ItemKind::Tag);
+        items.show(false, false, &[vol], None, None);
+        let vol_tab = named(&items.root, "focus-id-tab");
+        assert!(vol_tab.is_visible());
+        assert!(vol_tab.has_css_class("focus-id-tab-volatile"));
+        assert!(descendants(&vol_tab)
+            .into_iter()
+            .any(|w| w.has_css_class("origin-id-volatile")));
+        let vol_img = descendants(&vol_tab)
+            .into_iter()
+            .find_map(|w| w.downcast::<gtk::Image>().ok())
+            .unwrap();
+        assert!(vol_img.gicon().is_some());
+        assert_eq!(vol_img.pixel_size(), 15);
+        let vol_num = descendants(&vol_tab)
+            .into_iter()
+            .find(|w| w.has_css_class("origin-id-num"))
+            .and_downcast::<gtk::Label>()
+            .unwrap();
+        assert_eq!(vol_num.text(), "~");
+        assert_eq!(
+            vol_tab.tooltip_text().as_deref(),
+            Some("未登録（ID なし）")
+        );
+        assert!(vol_tab.cursor().is_none());
+        drain(&seen);
+        emit_primary_click_release(&vol_tab, 4.0, 4.0);
+        let vol_msgs = drain(&seen);
+        assert!(
+            !vol_msgs.iter().any(|m| matches!(m, Msg::CopyText(_))),
+            "{vol_msgs:?}"
+        );
+
+        let mut vol_search =
+            Item::new_empty(ItemId::Volatile(1), ItemKind::Volatile);
+        vol_search
+            .tags
+            .push(TypedTag::new(SType::Type, "tag"), Origin::Builtin);
+        items.show(false, false, &[vol_search], None, None);
+        let vol_search_tab = named(&items.root, "focus-id-tab");
+        assert!(vol_search_tab.is_visible());
+        let vol_search_img = descendants(&vol_search_tab)
+            .into_iter()
+            .find_map(|w| w.downcast::<gtk::Image>().ok())
+            .unwrap();
+        assert!(vol_search_img.gicon().is_some());
+        let vol_search_num = descendants(&vol_search_tab)
+            .into_iter()
+            .find(|w| w.has_css_class("origin-id-num"))
+            .and_downcast::<gtk::Label>()
+            .unwrap();
+        assert_eq!(vol_search_num.text(), "~");
+
+        let vol_stack = [
+            Item::new_empty(ItemId::Volatile(2), ItemKind::Tag),
+            Item::new_empty(ItemId::Volatile(3), ItemKind::Volatile),
+        ];
+        items.show(false, false, &vol_stack, None, None);
+        let vol_stack_tab = named(&items.root, "focus-id-tab");
+        assert!(vol_stack_tab.is_visible());
+        let vol_stack_num = descendants(&vol_stack_tab)
+            .into_iter()
+            .find(|w| w.has_css_class("origin-id-num"))
+            .and_downcast::<gtk::Label>()
+            .unwrap();
+        assert_eq!(vol_stack_num.text(), "~");
+        assert!(descendants(&vol_stack_tab)
+            .into_iter()
+            .any(|w| w.has_css_class("origin-id-ellipsis")));
+        assert_eq!(
+            vol_stack_tab.tooltip_text().as_deref(),
+            Some("2 件（未登録・ID なし）")
+        );
+        drain(&seen);
+        emit_primary_click_release(&vol_stack_tab, 4.0, 4.0);
+        let vol_stack_msgs = drain(&seen);
+        assert!(
+            !vol_stack_msgs.iter().any(|m| matches!(m, Msg::CopyText(_))),
+            "{vol_stack_msgs:?}"
+        );
+
+        // 25-item stack shows ellipsis, caps tooltip at 20 + remainder,
+        // and copies all stored item_id tags newline-separated.
+        let stack: Vec<Item> = (0..25)
+            .map(|i| {
+                Item::new_empty(origin_stored(Origin::File, i), ItemKind::File)
+            })
+            .collect();
+        items.show(false, false, &stack, None, None);
+        let stack_tab = named(&items.root, "focus-id-tab");
+        assert!(stack_tab.is_visible());
+        assert!(descendants(&stack_tab)
+            .into_iter()
+            .any(|w| w.has_css_class("origin-id-ellipsis")));
+        let tip = stack_tab.tooltip_text().unwrap().to_string();
+        assert!(tip.contains("25 件"), "{tip}");
+        assert!(tip.contains("File(0)"), "{tip}");
+        assert!(tip.contains("File(19)"), "{tip}");
+        assert!(!tip.contains("File(20)"), "{tip}");
+        assert!(tip.contains("他 5 件"), "{tip}");
+        drain(&seen);
+        emit_primary_click_release(&stack_tab, 4.0, 4.0);
+        let want_copy: String = (0..25)
+            .map(|i| format!("item_id:File({i})"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let msgs = drain(&seen);
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m, Msg::CopyText(t) if t == &want_copy)),
+            "{msgs:?}"
+        );
+
+        // Text Large preview places borderless ID cutout inside top-left
+        // and offsets viewer bar past it so the title never overlaps.
+        let mut text_modes = BTreeMap::new();
+        text_modes.insert(
+            PreviewKind::Text.key().to_string(),
+            FocusPreviewMode::Large,
+        );
+        items.set_focus_preview_modes(&text_modes);
+        let readme = db.items("name:README.md").unwrap()[0].clone();
+        items.show(false, false, std::slice::from_ref(&readme), None, None);
+        let shell = named(&items.root, "focus-card-shell");
+        let text_tab = named(&shell, "focus-id-tab");
+        let text_card = descendants(&shell)
+            .into_iter()
+            .find(|w| w.has_css_class("focus-card"))
+            .unwrap();
+        let top_bar = named(&text_card, "focus-viewer-bar");
+        assert!(text_card.has_css_class("focus-card-large"));
+        assert!(!text_card.has_css_class("focus-card-has-tab"));
+        assert!(text_tab.is_visible());
+        assert!(descendants(&text_tab)
+            .into_iter()
+            .any(|w| w.has_css_class("origin-id-num")));
+        assert!(crate::pump_until(std::time::Duration::from_secs(2), || {
+            text_tab
+                .compute_bounds(&shell)
+                .is_some_and(|r| r.height() > 0.0)
+                && text_card
+                    .compute_bounds(&shell)
+                    .is_some_and(|r| r.height() > 0.0)
+                && top_bar
+                    .compute_bounds(&shell)
+                    .is_some_and(|r| r.width() > 0.0)
+        }));
+        let tab_rect = text_tab.compute_bounds(&shell).unwrap();
+        let card_rect = text_card.compute_bounds(&shell).unwrap();
+        let bar_rect = top_bar.compute_bounds(&shell).unwrap();
+        assert!(
+            (tab_rect.x() - (card_rect.x() + 2.0)).abs() <= 1.0,
+            "tab={tab_rect:?} card={card_rect:?}"
+        );
+        assert!(
+            (tab_rect.y() - (card_rect.y() + 2.0)).abs() <= 1.0,
+            "tab={tab_rect:?} card={card_rect:?}"
+        );
+        assert!(
+            bar_rect.x() >= tab_rect.x() + tab_rect.width() - 1.0,
+            "bar={bar_rect:?} tab={tab_rect:?}"
+        );
+
+        // Image Large Viewer moves ID badge into HUD top bar.
+        let mut modes = BTreeMap::new();
+        modes.insert(
+            PreviewKind::Image.key().to_string(),
+            FocusPreviewMode::Large,
+        );
+        items.set_focus_preview_modes(&modes);
+        let cat = db.items("name:cat.png").unwrap()[0].clone();
+        items.show(false, false, std::slice::from_ref(&cat), None, None);
+        assert!(!named(&items.root, "focus-id-tab").is_visible());
+        let viewer_bar = named(&items.root, "focus-viewer-bar");
+        let hud_id = named(&viewer_bar, "focus-viewer-id");
+        assert!(hud_id.is_visible());
+        drain(&seen);
+        emit_primary_click_release(&hud_id, 4.0, 4.0);
+        let want_cat = format!("item_id:{}", cat.id);
+        let msgs = drain(&seen);
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m, Msg::CopyText(t) if t == &want_cat)),
+            "{msgs:?}"
+        );
     });
 }

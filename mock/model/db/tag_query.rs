@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 use ttfm::{Item, ItemKind, SearchOptions, TagType, TypedTag};
 
@@ -10,7 +10,7 @@ use super::filter::{
 };
 use super::{Db, CROSS_PROBE_LIMIT, TAG_CACHE_LIMIT, TAG_PAGE};
 use crate::model::tags::{
-    escape_ttql_quoted, item_title, meta_wildcard_tags, tag_exact_query,
+    definition_key, escape_ttql_quoted, meta_wildcard_tags, tag_exact_query,
     tag_glob_query, tag_text,
 };
 
@@ -27,13 +27,120 @@ impl CrossDictCache {
     }
 }
 
+pub(super) struct SourceStream {
+    source: TagSource,
+    offset: usize,
+    exhausted: bool,
+    buffered: VecDeque<TypedTag>,
+}
+
+impl SourceStream {
+    fn from_source(source: TagSource, seed: Option<u64>) -> Self {
+        match source {
+            TagSource::Static(mut tags) => {
+                if let Some(s) = seed {
+                    seeded_shuffle(&mut tags, s);
+                }
+                Self {
+                    source: TagSource::Static(Vec::new()),
+                    offset: tags.len(),
+                    exhausted: true,
+                    buffered: tags.into(),
+                }
+            }
+            other => Self {
+                source: other,
+                offset: 0,
+                exhausted: false,
+                buffered: VecDeque::new(),
+            },
+        }
+    }
+}
+
+pub(super) fn seeded_shuffle<T>(items: &mut [T], mut seed: u64) {
+    if items.len() <= 1 {
+        return;
+    }
+    for i in (1..items.len()).rev() {
+        seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = (seed ^ (seed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        let j = (z as usize) % (i + 1);
+        items.swap(i, j);
+    }
+}
+
+const RANDOM_MIX_WINDOW: usize = 4;
+
+fn active_window_len(streams_len: usize, random: bool) -> usize {
+    if random {
+        streams_len.min(RANDOM_MIX_WINDOW)
+    } else {
+        streams_len.min(1)
+    }
+}
+
+fn advance_stream_after_pop(
+    streams: &mut Vec<SourceStream>,
+    idx: usize,
+    rr_idx: &mut usize,
+    random: bool,
+) {
+    if !random || streams.is_empty() {
+        return;
+    }
+    if streams[idx].buffered.is_empty() {
+        if streams[idx].exhausted {
+            streams.remove(idx);
+            if !streams.is_empty() {
+                *rr_idx = idx % active_window_len(streams.len(), true);
+            }
+            return;
+        }
+        if streams.len() > RANDOM_MIX_WINDOW {
+            let drained = streams.remove(idx);
+            streams.push(drained);
+            *rr_idx = idx % RANDOM_MIX_WINDOW;
+            return;
+        }
+    }
+    *rr_idx = (idx + 1) % active_window_len(streams.len(), true);
+}
+
+fn partition_broad_match_tags(
+    loaded: &[TypedTag],
+    filter: &TagFilter,
+    random_seed: Option<u64>,
+) -> Vec<TypedTag> {
+    let mut exact = Vec::new();
+    let mut rest = Vec::new();
+    for tag in loaded.iter().filter(|t| filter.admits(t)) {
+        if filter.is_exact_tag(tag) {
+            exact.push(tag.clone());
+        } else {
+            rest.push(tag.clone());
+        }
+    }
+    if let Some(seed) = random_seed {
+        seeded_shuffle(&mut exact, seed ^ 0x1111);
+        seeded_shuffle(&mut rest, seed ^ 0x2222);
+    }
+    exact.extend(rest);
+    exact
+}
+
 pub(super) struct CachedTagQuery {
     custom: bool,
     filter: TagFilter,
-    sources: Vec<TagSource>,
+    random_seed: Option<u64>,
+    priority: Vec<SourceStream>,
+    general: Vec<SourceStream>,
+    rr_idx: usize,
     loaded: Vec<TypedTag>,
     seen: HashSet<String>,
-    cursor: Option<TagCursor>,
+    done: bool,
 }
 
 impl CachedTagQuery {
@@ -41,6 +148,10 @@ impl CachedTagQuery {
         if self.seen.insert(tag.to_string()) {
             self.loaded.push(tag);
         }
+    }
+
+    fn is_done(&self) -> bool {
+        self.done || (self.priority.is_empty() && self.general.is_empty())
     }
 }
 
@@ -119,7 +230,7 @@ impl Db {
         let tags: Vec<TypedTag> = self
             .short_hits(&query, None)
             .iter()
-            .filter_map(|item| parse_tag_row(&item_title(item)))
+            .filter_map(|item| parse_tag_row(&definition_key(item)))
             .collect();
         self.cross_dict_cache.borrow_mut().exact =
             Some((term.to_string(), tags.clone()));
@@ -161,7 +272,7 @@ impl Db {
         let tags: Vec<TypedTag> = found
             .results
             .iter()
-            .filter_map(|item| parse_tag_row(&item_title(item)))
+            .filter_map(|item| parse_tag_row(&definition_key(item)))
             .collect();
         self.cross_dict_cache.borrow_mut().partial =
             Some((term.to_string(), tags.clone(), true));
@@ -502,37 +613,109 @@ impl Db {
             .collect()
     }
 
-    fn step_source_cursor(
-        sources_len: usize,
-        mut at: TagCursor,
-        remaining_in_source: bool,
-    ) -> Option<TagCursor> {
-        if remaining_in_source {
-            return Some(at);
+    fn is_priority_source(src: &TagSource, filter: &TagFilter) -> bool {
+        if filter.is_empty() {
+            return false;
         }
-        at.source += 1;
-        at.offset = 0;
-        (at.source < sources_len).then_some(at)
+        match src {
+            TagSource::Static(tags) => {
+                !tags.is_empty() && tags.iter().all(|t| filter.is_exact_tag(t))
+            }
+            TagSource::Dictionary {
+                mode: SourceMatch::ExactOnly,
+                ..
+            }
+            | TagSource::Projection {
+                mode: SourceMatch::ExactOnly,
+                ..
+            } => true,
+            TagSource::Dictionary {
+                query,
+                mode: SourceMatch::All,
+            } => {
+                !filter.any.is_empty()
+                    && *query == tag_glob_query(&filter.any, "")
+            }
+            _ => false,
+        }
     }
 
-    fn push_batch_tag(
-        entry: &mut CachedTagQuery,
-        tag: Option<TypedTag>,
-        at: &mut TagCursor,
-        rem_after: bool,
-        sources_len: usize,
-        target_len: usize,
-    ) -> bool {
-        at.offset += 1;
-        if let Some(tag) = tag {
-            entry.push_unique(tag);
-            if entry.loaded.len() >= target_len {
-                entry.cursor =
-                    Self::step_source_cursor(sources_len, *at, rem_after);
-                return true;
+    fn refill_stream(
+        &self,
+        stream: &mut SourceStream,
+        custom: bool,
+        filter: &TagFilter,
+        random_seed: Option<u64>,
+    ) {
+        match &stream.source {
+            TagSource::Static(_) => {
+                stream.exhausted = true;
+            }
+            TagSource::Dictionary { query, mode } => {
+                let (rows, has_more) =
+                    self.rows_with_seed(query, stream.offset, random_seed);
+                stream.offset += rows.len();
+                stream.exhausted = rows.is_empty() || !has_more;
+                for row in &rows {
+                    let matched = admit_tag_row(row, custom, filter)
+                        .filter(|t| matches_source_mode(*mode, filter, t));
+                    if let Some(tag) = matched {
+                        stream.buffered.push_back(tag);
+                    }
+                }
+            }
+            TagSource::Projection { query, mode } => {
+                let (rows, has_more) = self.projection_rows_with_seed(
+                    query,
+                    stream.offset,
+                    random_seed,
+                );
+                stream.offset += rows.len();
+                stream.exhausted = rows.is_empty() || !has_more;
+                for maybe_tag in rows {
+                    let matched = maybe_tag
+                        .filter(|t| admit_projection_tag(t, filter))
+                        .filter(|t| matches_source_mode(*mode, filter, t));
+                    if let Some(tag) = matched {
+                        stream.buffered.push_back(tag);
+                    }
+                }
             }
         }
-        false
+    }
+
+    fn pop_next_tag(
+        &self,
+        streams: &mut Vec<SourceStream>,
+        rr_idx: &mut usize,
+        custom: bool,
+        filter: &TagFilter,
+        random_seed: Option<u64>,
+    ) -> Option<TypedTag> {
+        let random = random_seed.is_some();
+        while !streams.is_empty() {
+            let window = active_window_len(streams.len(), random);
+            let idx = if random { *rr_idx % window } else { 0 };
+            if streams[idx].buffered.is_empty() && !streams[idx].exhausted {
+                self.refill_stream(
+                    &mut streams[idx],
+                    custom,
+                    filter,
+                    random_seed,
+                );
+            }
+            if let Some(tag) = streams[idx].buffered.pop_front() {
+                advance_stream_after_pop(streams, idx, rr_idx, random);
+                return Some(tag);
+            }
+            if streams[idx].exhausted {
+                streams.remove(idx);
+                if !streams.is_empty() && random {
+                    *rr_idx %= active_window_len(streams.len(), true);
+                }
+            }
+        }
+        None
     }
 
     fn advance_tag_query(
@@ -542,104 +725,24 @@ impl Db {
         filter: &TagFilter,
         target_len: usize,
     ) {
-        while entry.loaded.len() < target_len {
-            let Some(mut at) = entry.cursor else {
-                return;
-            };
-            let sources = std::mem::take(&mut entry.sources);
-            let sources_len = sources.len();
-            let Some(source) = sources.get(at.source) else {
-                entry.sources = sources;
-                entry.cursor = None;
-                return;
-            };
-            let done = match source {
-                TagSource::Static(static_tags) => {
-                    let slice = static_tags.get(at.offset..).unwrap_or(&[]);
-                    let end = static_tags.len();
-                    let mut filled = false;
-                    for tag in slice {
-                        let matched = filter.admits(tag).then(|| tag.clone());
-                        let rem = at.offset + 1 < end;
-                        if Self::push_batch_tag(
-                            entry,
-                            matched,
-                            &mut at,
-                            rem,
-                            sources_len,
-                            target_len,
-                        ) {
-                            filled = true;
-                            break;
-                        }
-                    }
-                    if !filled {
-                        entry.cursor =
-                            Self::step_source_cursor(sources_len, at, false);
-                    }
-                    filled
+        while entry.loaded.len() < target_len && !entry.is_done() {
+            let mut popped = None;
+            let layers = [&mut entry.priority, &mut entry.general];
+            for layer in layers {
+                popped = self.pop_next_tag(
+                    layer,
+                    &mut entry.rr_idx,
+                    custom,
+                    filter,
+                    entry.random_seed,
+                );
+                if popped.is_some() {
+                    break;
                 }
-                TagSource::Dictionary { query, mode } => {
-                    let (rows, has_more) = self.rows(query, at.offset);
-                    let last = rows.len().saturating_sub(1);
-                    let mut filled = false;
-                    for (idx, row) in rows.iter().enumerate() {
-                        let matched = admit_tag_row(row, custom, filter)
-                            .filter(|t| matches_source_mode(*mode, filter, t));
-                        let rem = has_more || idx < last;
-                        if Self::push_batch_tag(
-                            entry,
-                            matched,
-                            &mut at,
-                            rem,
-                            sources_len,
-                            target_len,
-                        ) {
-                            filled = true;
-                            break;
-                        }
-                    }
-                    if !filled {
-                        let rem = !rows.is_empty() && has_more;
-                        entry.cursor =
-                            Self::step_source_cursor(sources_len, at, rem);
-                    }
-                    filled
-                }
-                TagSource::Projection { query, mode } => {
-                    let (rows, has_more) =
-                        self.projection_rows(query, at.offset);
-                    let empty_rows = rows.is_empty();
-                    let last = rows.len().saturating_sub(1);
-                    let mut filled = false;
-                    for (idx, maybe_tag) in rows.into_iter().enumerate() {
-                        let matched = maybe_tag
-                            .filter(|t| admit_projection_tag(t, filter))
-                            .filter(|t| matches_source_mode(*mode, filter, t));
-                        let rem = has_more || idx < last;
-                        if Self::push_batch_tag(
-                            entry,
-                            matched,
-                            &mut at,
-                            rem,
-                            sources_len,
-                            target_len,
-                        ) {
-                            filled = true;
-                            break;
-                        }
-                    }
-                    if !filled {
-                        let rem = !empty_rows && has_more;
-                        entry.cursor =
-                            Self::step_source_cursor(sources_len, at, rem);
-                    }
-                    filled
-                }
-            };
-            entry.sources = sources;
-            if done {
-                return;
+            }
+            match popped {
+                Some(tag) => entry.push_unique(tag),
+                None => entry.done = true,
             }
         }
     }
@@ -648,53 +751,80 @@ impl Db {
         &self,
         custom: bool,
         filter: &TagFilter,
+        random_seed: Option<u64>,
     ) -> CachedTagQuery {
         {
             let mut cache = self.tag_cache.borrow_mut();
-            if let Some(pos) = cache
-                .iter()
-                .position(|c| c.custom == custom && &c.filter == filter)
-            {
+            if let Some(pos) = cache.iter().position(|c| {
+                c.custom == custom
+                    && &c.filter == filter
+                    && c.random_seed == random_seed
+            }) {
                 return cache.remove(pos);
             }
-            if let Some(broad) = cache.iter().rev().find(|c| {
+            let broad_match = cache.iter().rev().find(|c| {
                 c.custom == custom
-                    && c.cursor.is_none()
+                    && c.is_done()
+                    && (random_seed.is_some() || c.random_seed.is_none())
                     && filter.is_narrowing_of(&c.filter)
-            }) {
-                let mut loaded: Vec<TypedTag> = broad
-                    .loaded
-                    .iter()
-                    .filter(|t| filter.admits(t))
-                    .cloned()
-                    .collect();
-                loaded.sort_by_key(|t| !filter.is_exact_tag(t));
+            });
+            if let Some(broad) = broad_match {
+                let mut loaded = partition_broad_match_tags(
+                    &broad.loaded,
+                    filter,
+                    random_seed,
+                );
                 let mut seen = HashSet::with_capacity(loaded.len());
                 loaded.retain(|t| seen.insert(t.to_string()));
                 return CachedTagQuery {
                     custom,
                     filter: filter.clone(),
-                    sources: Vec::new(),
+                    random_seed,
+                    priority: Vec::new(),
+                    general: Vec::new(),
+                    rr_idx: 0,
                     loaded,
                     seen,
-                    cursor: None,
+                    done: true,
                 };
             }
         }
         let sources = self.tag_sources(custom, filter);
+        let mut priority = Vec::new();
+        let mut general = Vec::new();
+        for (idx, src) in sources.into_iter().enumerate() {
+            let stream_seed =
+                random_seed.map(|s| s ^ (idx as u64).wrapping_mul(0x517c_c1b7));
+            if Self::is_priority_source(&src, filter) {
+                priority.push(SourceStream::from_source(src, stream_seed));
+            } else {
+                general.push(SourceStream::from_source(src, stream_seed));
+            }
+        }
+        if let Some(seed) = random_seed {
+            seeded_shuffle(&mut priority, seed ^ 0x3333);
+            seeded_shuffle(&mut general, seed ^ 0x4444);
+        }
         CachedTagQuery {
             custom,
             filter: filter.clone(),
-            sources,
+            random_seed,
+            priority,
+            general,
+            rr_idx: 0,
             loaded: Vec::new(),
             seen: HashSet::new(),
-            cursor: Some(TagCursor::default()),
+            done: false,
         }
     }
 
     fn save_tag_cache(&self, entry: CachedTagQuery) {
         let mut cache = self.tag_cache.borrow_mut();
-        cache.retain(|c| c.custom != entry.custom || c.filter != entry.filter);
+        cache.retain(|c| {
+            c.custom != entry.custom
+                || c.filter != entry.filter
+                || c.random_seed != entry.random_seed
+        });
         while cache.len() >= TAG_CACHE_LIMIT {
             cache.remove(0);
         }
@@ -727,7 +857,7 @@ impl Db {
         let query = tag_glob_query(&type_name, &label);
         self.short_hits(&query, None)
             .into_iter()
-            .find(|item| item_title(item) == exact_text)
+            .find(|item| definition_key(item) == exact_text)
             .map(|item| item.item_kind)
     }
 
@@ -755,7 +885,8 @@ impl Db {
         // Exact lookup is optional preview data; search errors yield None.
         let found = self.items(&query).ok()?;
         found.into_iter().find(|item| {
-            item.item_kind == ItemKind::Tag && item_title(item) == exact_text
+            item.item_kind == ItemKind::Tag
+                && definition_key(item) == exact_text
         })
     }
 
@@ -764,23 +895,35 @@ impl Db {
         // Type lookup is best-effort; search errors treat the item as absent.
         let found = self.items("type:*").ok()?;
         found.into_iter().find(|item| {
-            item.item_kind == ItemKind::Type && item_title(item) == name
+            item.item_kind == ItemKind::Type && definition_key(item) == name
         })
     }
 
+    #[cfg(test)]
     pub(in crate::model) fn tag_page(
         &self,
         custom: bool,
         filter: &TagFilter,
         from: TagCursor,
     ) -> Page<TypedTag> {
-        let mut entry = self.take_or_init_tag_cache(custom, filter);
+        self.tag_page_with_seed(custom, filter, from, None)
+    }
+
+    pub(in crate::model) fn tag_page_with_seed(
+        &self,
+        custom: bool,
+        filter: &TagFilter,
+        from: TagCursor,
+        random_seed: Option<u64>,
+    ) -> Page<TypedTag> {
+        let mut entry =
+            self.take_or_init_tag_cache(custom, filter, random_seed);
         let target_len = from.offset.saturating_add(TAG_PAGE);
         self.advance_tag_query(&mut entry, custom, filter, target_len);
         let start = from.offset.min(entry.loaded.len());
         let end = target_len.min(entry.loaded.len());
         let entries = entry.loaded[start..end].to_vec();
-        let has_more = end < entry.loaded.len() || entry.cursor.is_some();
+        let has_more = end < entry.loaded.len() || !entry.is_done();
         self.save_tag_cache(entry);
         Page {
             entries,
@@ -796,21 +939,41 @@ impl Db {
         filter: &TagFilter,
         from: TagCursor,
     ) -> Page<TypedTag> {
-        self.tag_page(true, filter, from)
+        self.tag_page_with_seed(true, filter, from, None)
     }
 
+    #[cfg(test)]
     pub fn system_tag_page(
         &self,
         filter: &TagFilter,
         from: TagCursor,
     ) -> Page<TypedTag> {
-        self.tag_page(false, filter, from)
+        self.tag_page_with_seed(false, filter, from, None)
+    }
+
+    pub fn user_tag_page_with_seed(
+        &self,
+        filter: &TagFilter,
+        from: TagCursor,
+        random_seed: Option<u64>,
+    ) -> Page<TypedTag> {
+        self.tag_page_with_seed(true, filter, from, random_seed)
+    }
+
+    pub fn system_tag_page_with_seed(
+        &self,
+        filter: &TagFilter,
+        from: TagCursor,
+        random_seed: Option<u64>,
+    ) -> Page<TypedTag> {
+        self.tag_page_with_seed(false, filter, from, random_seed)
     }
 
     fn direct_type_entries(
         &self,
         custom: bool,
         filter: &TagFilter,
+        random_seed: Option<u64>,
     ) -> Vec<TypeEntry> {
         let mut seen = BTreeSet::new();
         for name in self.type_names() {
@@ -845,6 +1008,21 @@ impl Db {
                 }
             })
             .collect();
+        if let Some(seed) = random_seed {
+            let mut exact: Vec<TypeEntry> = Vec::new();
+            let mut direct: Vec<TypeEntry> = Vec::new();
+            for e in entries {
+                if e.match_kind == TypeMatch::Exact {
+                    exact.push(e);
+                } else {
+                    direct.push(e);
+                }
+            }
+            seeded_shuffle(&mut exact, seed ^ 0x5555);
+            seeded_shuffle(&mut direct, seed ^ 0x6666);
+            exact.extend(direct);
+            return exact;
+        }
         entries.sort_by(|a, b| {
             a.match_kind.cmp(&b.match_kind).then_with(|| {
                 a.tag_type.to_string().cmp(&b.tag_type.to_string())
@@ -874,13 +1052,25 @@ impl Db {
         indirect
     }
 
+    #[cfg(test)]
     pub fn type_entry_page(
         &self,
         custom: bool,
         filter: &TagFilter,
         from: TagCursor,
     ) -> Page<TypeEntry> {
-        let exact_direct = self.direct_type_entries(custom, filter);
+        self.type_entry_page_with_seed(custom, filter, from, None)
+    }
+
+    pub fn type_entry_page_with_seed(
+        &self,
+        custom: bool,
+        filter: &TagFilter,
+        from: TagCursor,
+        random_seed: Option<u64>,
+    ) -> Page<TypeEntry> {
+        let exact_direct =
+            self.direct_type_entries(custom, filter, random_seed);
         let needs_indirect = !filter.is_empty()
             && (!filter.any.is_empty() || !filter.label.is_empty());
         if !needs_indirect {
@@ -893,8 +1083,9 @@ impl Db {
             let entries = exact_direct[start..end].to_vec();
             return Page { entries, next };
         }
-        let mut entry = self.take_or_init_tag_cache(custom, filter);
-        if entry.loaded.is_empty() && entry.cursor.is_some() {
+        let mut entry =
+            self.take_or_init_tag_cache(custom, filter, random_seed);
+        if entry.loaded.is_empty() && !entry.is_done() {
             self.advance_tag_query(&mut entry, custom, filter, TAG_PAGE);
         }
         let mut indirect =
@@ -902,7 +1093,7 @@ impl Db {
         let need_total = from.offset.saturating_add(TAG_PAGE);
         while from.offset > 0
             && exact_direct.len() + indirect.len() < need_total
-            && entry.cursor.is_some()
+            && !entry.is_done()
         {
             let next_target = entry.loaded.len().saturating_add(TAG_PAGE);
             self.advance_tag_query(&mut entry, custom, filter, next_target);
@@ -913,7 +1104,7 @@ impl Db {
         all.extend(indirect);
         let start = from.offset.min(all.len());
         let end = need_total.min(all.len());
-        let has_more = end < all.len() || entry.cursor.is_some();
+        let has_more = end < all.len() || !entry.is_done();
         let next = has_more.then_some(TagCursor {
             source: entry.loaded.len(),
             offset: end,
@@ -947,5 +1138,126 @@ impl Db {
     pub fn knows_type(&self, tag_type: &TagType) -> bool {
         let name = tag_type.to_string();
         !name.eq_ignore_ascii_case("null") && self.type_names().contains(&name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+
+    use super::{
+        active_window_len, advance_stream_after_pop,
+        partition_broad_match_tags, seeded_shuffle, SourceMatch, SourceStream,
+        TagFilter, TagSource, RANDOM_MIX_WINDOW,
+    };
+    use crate::model::tags::parse_tag;
+
+    fn test_stream(
+        label: &str,
+        buffered: usize,
+        exhausted: bool,
+    ) -> SourceStream {
+        let queue = (0..buffered)
+            .map(|i| parse_tag(&format!("{label}:v{i}")).unwrap())
+            .collect::<VecDeque<_>>();
+        SourceStream {
+            source: TagSource::Dictionary {
+                query: label.to_string(),
+                mode: SourceMatch::All,
+            },
+            offset: 0,
+            exhausted,
+            buffered: queue,
+        }
+    }
+
+    fn stream_name(s: &SourceStream) -> &str {
+        s.source.query().unwrap_or("")
+    }
+
+    #[test]
+    fn active_window_len_caps_random_streams_and_keeps_linear_one() {
+        assert_eq!(active_window_len(0, true), 0);
+        assert_eq!(active_window_len(2, true), 2);
+        assert_eq!(active_window_len(10, true), RANDOM_MIX_WINDOW);
+        assert_eq!(active_window_len(0, false), 0);
+        assert_eq!(active_window_len(10, false), 1);
+    }
+
+    #[test]
+    fn advance_stream_after_pop_rotates_and_removes_appropriately() {
+        let mut streams = vec![
+            test_stream("s0", 1, false),
+            test_stream("s1", 0, false),
+            test_stream("s2", 0, true),
+            test_stream("s3", 2, false),
+            test_stream("s4", 2, false),
+            test_stream("s5", 2, false),
+        ];
+        let mut rr = 0;
+        advance_stream_after_pop(&mut streams, 0, &mut rr, true);
+        assert_eq!(rr, 1);
+        assert_eq!(stream_name(&streams[0]), "s0");
+
+        advance_stream_after_pop(&mut streams, 1, &mut rr, true);
+        assert_eq!(rr, 1);
+        assert_eq!(stream_name(&streams.last().unwrap()), "s1");
+
+        advance_stream_after_pop(&mut streams, 1, &mut rr, true);
+        assert_eq!(streams.len(), 5);
+        assert_eq!(rr, 1);
+        assert!(!streams.iter().any(|s| stream_name(s) == "s2"));
+
+        advance_stream_after_pop(&mut streams, 1, &mut rr, false);
+        assert_eq!(streams.len(), 5);
+        assert_eq!(rr, 1);
+    }
+
+    #[test]
+    fn partition_broad_match_tags_shuffles_extra_attrs_equally_when_random() {
+        let loaded = vec![
+            parse_tag("item_id:1").unwrap(),
+            parse_tag("rank:0").unwrap(),
+            parse_tag("extension:rs").unwrap(),
+            parse_tag("filename:main.rs").unwrap(),
+        ];
+        let filter = TagFilter::default();
+
+        let linear = partition_broad_match_tags(&loaded, &filter, None);
+        assert_eq!(linear, loaded);
+
+        let extra = [loaded[0].to_string(), loaded[1].to_string()];
+        let mut saw_extra_in_front = false;
+        for seed in 1..=30 {
+            let random =
+                partition_broad_match_tags(&loaded, &filter, Some(seed));
+            assert_eq!(random.len(), 4);
+            if extra.contains(&random[0].to_string()) {
+                saw_extra_in_front = true;
+                break;
+            }
+        }
+        assert!(
+            saw_extra_in_front,
+            "extra attrs must shuffle equally with other tags"
+        );
+    }
+
+    #[test]
+    fn seeded_shuffle_is_deterministic_and_preserves_elements() {
+        let orig: Vec<i32> = (0..16).collect();
+        let mut a = orig.clone();
+        let mut b = orig.clone();
+        let mut c = orig.clone();
+
+        seeded_shuffle(&mut a, 42);
+        seeded_shuffle(&mut b, 42);
+        seeded_shuffle(&mut c, 99);
+
+        assert_eq!(a, b);
+        assert_ne!(a, orig);
+        assert_ne!(a, c);
+        a.sort();
+        assert_eq!(a, orig);
     }
 }

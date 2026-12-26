@@ -94,8 +94,7 @@ fn run_bottom_pane_stacks() {
     assert!(all_files.len() >= 2);
     let f0 = all_files[0].clone();
     let f1 = all_files[1].clone();
-    let expected_or =
-        format!("item_id:{} | item_id:{}", f0.id.as_i64(), f1.id.as_i64());
+    let expected_or = format!("item_id:{} | item_id:{}", f0.id, f1.id);
 
     items_ui.show(false, false, &[f0.clone(), f1.clone()], Some(false), None);
     pump(Duration::from_millis(30));
@@ -115,18 +114,16 @@ fn run_bottom_pane_stacks() {
         .any(|l| l.label() == "アイテムスタック (2 件)"));
 
     let buttons = focus_card_buttons(&items_ui.root);
-    let labels: Vec<String> = buttons
-        .iter()
-        .filter_map(|b| b.label().map(|s| s.to_string()))
-        .collect();
-    assert!(labels.iter().any(|l| l == "↑ 検索"), "{labels:?}");
-    assert!(labels.iter().any(|l| l == "開く (Enter)"), "{labels:?}");
-    assert!(labels.iter().any(|l| l == "削除"), "{labels:?}");
-    assert!(labels.iter().any(|l| l == "仮置きへ固定"), "{labels:?}");
+    let labels: Vec<String> = buttons.iter().filter_map(button_text).collect();
+    assert!(labels.iter().any(|l| l == "選択"), "{labels:?}");
+    assert!(labels.iter().any(|l| l == "開く"), "{labels:?}");
+    assert!(!labels.iter().any(|l| l == "削除"), "{labels:?}");
+    assert!(labels.iter().any(|l| l == "仮留"), "{labels:?}");
+    assert!(labels.iter().any(|l| l == "▾"), "{labels:?}");
     assert!(!labels.iter().any(|l| l == "& 追加"), "{labels:?}");
 
-    button_with_label(&buttons, &display_name(&f0)).emit_clicked();
-    button_with_label(&buttons, "↑ 検索").emit_clicked();
+    button_with_label(&buttons, &item_title(&f0)).emit_clicked();
+    button_with_label(&buttons, "選択").emit_clicked();
     let msgs = drain(&seen);
     assert!(
         msgs.iter()
@@ -176,9 +173,9 @@ fn run_bottom_pane_stacks() {
     let pin_btn = named_widget(&items_ui.root, "focus-stage-pin")
         .downcast::<gtk::Button>()
         .unwrap();
-    assert_eq!(pin_btn.label().as_deref(), Some("仮置き解除"));
-    button_with_label(&buttons, "[TAG] project:selector").emit_clicked();
-    button_with_label(&buttons, "↑ 検索").emit_clicked();
+    assert_eq!(button_text(&pin_btn).as_deref(), Some("解除"));
+    button_with_label(&buttons, "project:selector").emit_clicked();
+    button_with_label(&buttons, "選択").emit_clicked();
     button_with_label(&buttons, "& 追加").emit_clicked();
     let msgs = drain(&seen);
     assert!(
@@ -395,7 +392,7 @@ fn run_focus_omits_tags_and_single_select() {
         .collect();
     assert!(focus_tag_chips.is_empty(), "focus card must omit tag chips");
     let focus_labels = visible_label_texts(&focus);
-    assert!(focus_labels.iter().any(|t| t == &display_name(&main_rs)));
+    assert!(focus_labels.iter().any(|t| t == &item_title(&main_rs)));
     assert!(!focus_labels.iter().any(|t| {
         t.starts_with("場所:")
             || t.contains("サイズ:")
@@ -882,18 +879,16 @@ fn run_focus_card_actions() {
     pump(Duration::from_millis(30));
 
     let buttons = focus_card_buttons(&items_ui.root);
-    let labels: Vec<String> = buttons
-        .iter()
-        .filter_map(|b| b.label().map(|s| s.to_string()))
-        .collect();
-    assert!(labels.iter().any(|l| l == "↑ 検索"), "{labels:?}");
+    let labels: Vec<String> = buttons.iter().filter_map(button_text).collect();
+    assert!(labels.iter().any(|l| l == "選択"), "{labels:?}");
     assert!(labels.iter().any(|l| l == "& 追加"), "{labels:?}");
-    assert!(labels.iter().any(|l| l == "削除"), "{labels:?}");
-    assert!(labels.iter().any(|l| l == "仮置きへ固定"), "{labels:?}");
-    assert!(labels.iter().any(|l| l == "閉じる (Esc)"), "{labels:?}");
-    assert!(!labels.iter().any(|l| l == "開く (Enter)"), "{labels:?}");
+    assert!(!labels.iter().any(|l| l == "削除"), "{labels:?}");
+    assert!(labels.iter().any(|l| l == "仮留"), "{labels:?}");
+    assert!(labels.iter().any(|l| l == "▾"), "{labels:?}");
+    assert!(labels.iter().any(|l| l == "閉じる"), "{labels:?}");
+    assert!(!labels.iter().any(|l| l == "開く"), "{labels:?}");
 
-    button_with_label(&buttons, "↑ 検索").emit_clicked();
+    button_with_label(&buttons, "選択").emit_clicked();
     button_with_label(&buttons, "& 追加").emit_clicked();
     named_widget(&items_ui.root, "focus-stage-pin")
         .downcast::<gtk::Button>()
@@ -915,9 +910,9 @@ fn run_focus_card_actions() {
     let pin_btn = named_widget(&items_ui.root, "focus-stage-pin")
         .downcast::<gtk::Button>()
         .unwrap();
-    assert_eq!(pin_btn.label().as_deref(), Some("仮置き解除"));
+    assert_eq!(button_text(&pin_btn).as_deref(), Some("解除"));
 
-    // Volatile type item gets ↑/& and no delete button.
+    // Volatile type item gets 選択/& and no delete button.
     let type_item = virtual_type_item(&TagType::from("project"));
     items_ui.show(
         false,
@@ -928,12 +923,9 @@ fn run_focus_card_actions() {
     );
     pump(Duration::from_millis(20));
     let buttons = focus_card_buttons(&items_ui.root);
-    let labels: Vec<String> = buttons
-        .iter()
-        .filter_map(|b| b.label().map(|s| s.to_string()))
-        .collect();
+    let labels: Vec<String> = buttons.iter().filter_map(button_text).collect();
     assert!(!labels.iter().any(|l| l == "削除"), "{labels:?}");
-    button_with_label(&buttons, "↑ 検索").emit_clicked();
+    button_with_label(&buttons, "選択").emit_clicked();
     button_with_label(&buttons, "& 追加").emit_clicked();
     let msgs = drain(&seen);
     assert!(msgs
@@ -944,7 +936,7 @@ fn run_focus_card_actions() {
         Msg::AppendQuery(op, q) if op == "&" && q == "project:*"
     )));
 
-    // Regular file keeps Open (Enter) and omits ↑/&.
+    // Regular editable text file defaults to 編集 (Selector) and omits 選択/&.
     let files = ctx.db.items("name:main.rs").unwrap();
     let main_rs = files[0].clone();
     items_ui.show(
@@ -956,12 +948,9 @@ fn run_focus_card_actions() {
     );
     pump(Duration::from_millis(20));
     let buttons = focus_card_buttons(&items_ui.root);
-    let labels: Vec<String> = buttons
-        .iter()
-        .filter_map(|b| b.label().map(|s| s.to_string()))
-        .collect();
-    assert!(labels.iter().any(|l| l == "開く (Enter)"), "{labels:?}");
-    assert!(!labels.iter().any(|l| l == "↑ 検索"), "{labels:?}");
+    let labels: Vec<String> = buttons.iter().filter_map(button_text).collect();
+    assert!(labels.iter().any(|l| l == "編集"), "{labels:?}");
+    assert!(!labels.iter().any(|l| l == "選択"), "{labels:?}");
     assert!(!labels.iter().any(|l| l == "& 追加"), "{labels:?}");
 }
 
@@ -1007,6 +996,7 @@ fn run_mouse_down_stage_and_menus() {
     assert_eq!(
         labels,
         vec![
+            "タグを編集",
             "クエリ入れ替え (↑)",
             "クエリへ & 追加",
             "下ペインへ仮置き",
@@ -1055,6 +1045,7 @@ fn run_mouse_down_stage_and_menus() {
     assert_eq!(
         labels,
         vec![
+            "タグを編集",
             "クエリ入れ替え (↑)",
             "クエリへ & 追加",
             "下ペインへ仮置き",
@@ -1180,16 +1171,19 @@ fn run_mouse_down_stage_and_menus() {
     let card_tag = descendants(&card)
         .into_iter()
         .find(|w| {
-            w.has_css_class("tag-chip")
-                && (has_chip_text(w, "project:selector")
-                    || has_chip_text(w, "status:todo"))
+            w.has_css_class("card-tag-icon")
+                && matches!(
+                    w.tooltip_text().as_deref(),
+                    Some("project:selector" | "status:todo")
+                )
         })
-        .expect("card tag chip must exist");
-    let expected_tag = if has_chip_text(&card_tag, "project:selector") {
-        proj_tag.clone()
-    } else {
-        todo_tag.clone()
-    };
+        .expect("card tag icon must exist");
+    let expected_tag =
+        if card_tag.tooltip_text().as_deref() == Some("project:selector") {
+            proj_tag.clone()
+        } else {
+            todo_tag.clone()
+        };
     press_chip(&card_tag);
     let msgs = drain(&seen);
     assert!(
@@ -1204,6 +1198,7 @@ fn run_mouse_down_stage_and_menus() {
     assert_eq!(
         panel_button_labels(&overlay),
         vec![
+            "タグを編集",
             "クエリ入れ替え (↑)",
             "クエリへ & 追加",
             "下ペインへ仮置き",
@@ -1222,12 +1217,15 @@ fn run_mouse_down_stage_and_menus() {
     assert_eq!(
         panel_button_labels(&overlay),
         vec![
+            "タグを編集",
             "クエリ入れ替え (↑)",
             "クエリへ & 追加",
             "下ペインへ仮置き",
             "詳細を表示",
             "アイテムとして表示",
             "コピー",
+            "「タグ」のアイコンを変更",
+            "アイコン種類: デフォルト ▸",
         ]
     );
     ctx.panel.close();
@@ -1256,7 +1254,7 @@ fn run_mouse_down_stage_and_menus() {
         "focus card must not render tag chips"
     );
     let focus_labels = visible_label_texts(&focus);
-    assert!(focus_labels.iter().any(|t| t == &display_name(&main_rs)));
+    assert!(focus_labels.iter().any(|t| t == &item_title(&main_rs)));
     assert!(!focus_labels.iter().any(|t| {
         t.starts_with("場所:")
             || t.contains("サイズ:")

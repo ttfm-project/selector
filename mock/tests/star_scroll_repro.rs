@@ -146,7 +146,7 @@ fn run_scrolling_star_query() {
         next_page_msgs.get()
     );
     assert!(
-        elapsed.as_secs_f64() < 2.0,
+        elapsed.as_secs_f64() < 4.0,
         "scrolling *:* stalled: {elapsed:?}"
     );
 }

@@ -357,6 +357,38 @@ pub fn join_with(query: &str, operator: &str, operand: &str) -> String {
     format!("{left} {operator} {operand}")
 }
 
+pub fn join_operands_with(
+    query: &str,
+    operator: &str,
+    operands: &[String],
+) -> String {
+    let base = normalized(query);
+    if operands.is_empty() {
+        return base.to_string();
+    }
+    match operator {
+        "|" => join_all_or(base, operands),
+        "-" if base != STAR_QUERY => join_all_diff(base, operands),
+        _ => join_all_and(base, operands),
+    }
+}
+
+pub fn join_chain_with(
+    query: &str,
+    operator: &str,
+    operands: &[String],
+) -> String {
+    let base = normalized(query);
+    if operands.is_empty() {
+        return base.to_string();
+    }
+    match operator {
+        "|" => join_all_or(base, operands),
+        "-" if base != STAR_QUERY => join_all_diff(base, operands),
+        _ => join_and(base, operands),
+    }
+}
+
 pub fn join_all_and(query: &str, operands: &[String]) -> String {
     let trimmed = normalized(query);
     operands.iter().fold(trimmed.to_string(), |acc, operand| {
@@ -653,9 +685,30 @@ pub fn delete_block(tokens: &mut Vec<String>, index: usize) {
     normalize_blocks(tokens);
 }
 
+/// Join valid newline-separated TTQL expressions with ` | ` when pasted.
+pub fn normalize_pasted_query(raw: &str) -> String {
+    let lines: Vec<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.len() >= 2 && lines.iter().all(|line| validate(line).is_ok()) {
+        return lines.join(" | ");
+    }
+    if lines.len() == 1
+        && raw.contains(['\n', '\r'])
+        && validate(lines[0]).is_ok()
+    {
+        return lines[0].to_string();
+    }
+    raw.to_string()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::join_and;
+    use super::{
+        join_and, join_chain_with, join_operands_with, normalize_pasted_query,
+    };
 
     #[test]
     fn join_and_respects_or_inside_func_parens() {
@@ -663,5 +716,62 @@ mod tests {
             join_and("count(a:1 | b:2)", &[String::from("c:3")]),
             "count(a:1 | b:2) & c:3"
         );
+    }
+
+    #[test]
+    fn join_operands_and_chain_respect_operator() {
+        let s = |v: &str| v.to_string();
+        let one = vec![s("b:2")];
+        let two = vec![s("b:2"), s("c:3")];
+        let empty: Vec<String> = Vec::new();
+
+        assert_eq!(join_operands_with("a:1", "&", &empty), "a:1");
+        assert_eq!(join_operands_with("a:1", "&", &one), "a:1 & b:2");
+        assert_eq!(join_operands_with("a:1", "&", &two), "a:1 & b:2 & c:3");
+        assert_eq!(join_operands_with("a:1", "|", &two), "a:1 | b:2 | c:3");
+        assert_eq!(join_operands_with("a:1", "-", &two), "a:1 - b:2 - c:3");
+        assert_eq!(join_operands_with("*:*", "-", &two), "b:2 & c:3");
+        assert_eq!(
+            join_operands_with("project:", "-", &[s("status:")]),
+            "project: -: status:"
+        );
+        assert_eq!(join_operands_with("a:1", "?", &one), "a:1 & b:2");
+        assert_eq!(
+            join_operands_with("a:1 | d:4", "&", &one),
+            "(a:1 | d:4) & b:2"
+        );
+
+        assert_eq!(join_chain_with("a:1", "&", &empty), "a:1");
+        assert_eq!(join_chain_with("a:1", "&", &one), "a:1 & b:2");
+        assert_eq!(join_chain_with("a:1", "&", &two), "a:1 & (b:2 | c:3)");
+        assert_eq!(join_chain_with("a:1", "|", &two), "a:1 | b:2 | c:3");
+        assert_eq!(join_chain_with("a:1", "-", &two), "a:1 - b:2 - c:3");
+        assert_eq!(join_chain_with("*:*", "-", &two), "b:2 | c:3");
+        assert_eq!(
+            join_chain_with("a:1 | d:4", "&", &two),
+            "(a:1 | d:4) & (b:2 | c:3)"
+        );
+        assert_eq!(join_chain_with("a:1", "?", &two), "a:1 & (b:2 | c:3)");
+    }
+
+    #[test]
+    fn normalize_pasted_query_joins_valid_multiline_tags_with_pipe() {
+        assert_eq!(normalize_pasted_query("status:todo"), "status:todo");
+        assert_eq!(
+            normalize_pasted_query("item_id:File(0)\n"),
+            "item_id:File(0)"
+        );
+        assert_eq!(
+            normalize_pasted_query("item_id:File(0)\nitem_id:File(1)"),
+            "item_id:File(0) | item_id:File(1)"
+        );
+        assert_eq!(
+            normalize_pasted_query(
+                "  status:todo \r\n\r\n project:selector  \r\n"
+            ),
+            "status:todo | project:selector"
+        );
+        let invalid = "status:todo\n((broken";
+        assert_eq!(normalize_pasted_query(invalid), invalid);
     }
 }

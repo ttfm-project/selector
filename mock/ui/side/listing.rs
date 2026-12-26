@@ -15,12 +15,14 @@ use crate::model::side_mode::{
     ATTACHED_CREATE_HEIGHT,
 };
 
+pub(super) type ListingKey = (u64, bool, TagFilter, Option<u64>);
+
 pub(super) struct Listing {
     pub(super) flow: WrapBox,
     pub(super) more: gtk::Button,
     pub(super) next: Cell<Option<TagCursor>>,
     pub(super) started: Cell<bool>,
-    loaded_for: RefCell<Option<(u64, bool, TagFilter)>>,
+    loaded_for: RefCell<Option<ListingKey>>,
     pub(super) chips: RefCell<Vec<ChipEntry>>,
     pub(super) type_chips: RefCell<Vec<TypeChipEntry>>,
 }
@@ -50,11 +52,11 @@ impl Listing {
         self.type_chips.borrow_mut().clear();
     }
 
-    pub(super) fn is_stale(&self, key: &(u64, bool, TagFilter)) -> bool {
+    pub(super) fn is_stale(&self, key: &ListingKey) -> bool {
         self.loaded_for.borrow().as_ref() != Some(key)
     }
 
-    pub(super) fn renew(&self, key: (u64, bool, TagFilter)) {
+    pub(super) fn renew(&self, key: ListingKey) {
         self.reset();
         self.loaded_for.replace(Some(key));
     }

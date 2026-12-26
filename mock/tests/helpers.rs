@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -8,9 +8,10 @@ use relm4::gtk::prelude::*;
 use relm4::gtk::{gdk, glib};
 use ttfm::edit::confirm::{
     ConfirmPrompt, ConfirmSummary, ConflictChoice, HardlinkChoice,
-    ReplaceChoice, TargetConflict,
+    IncludeDirChoice, NonEmptyDirChoice, ReplaceChoice, TargetConflict,
 };
 use ttfm::edit::FsMove;
+use ttfm::itemfile::PlannedVilla;
 use ttfm::types::{ItemId, Label};
 use ttfm::TagType;
 
@@ -142,4 +143,61 @@ impl ConfirmPrompt for AlwaysConfirm {
     fn ask_mkdir_confirmation(&mut self, _: &Path) -> anyhow::Result<bool> {
         Ok(true)
     }
+
+    fn ask_index_confirmation(&mut self, _: &Path) -> anyhow::Result<bool> {
+        Ok(true)
+    }
+
+    fn ask_villa_confirmation(
+        &mut self,
+        _: &PlannedVilla,
+    ) -> anyhow::Result<bool> {
+        Ok(true)
+    }
+
+    fn ask_non_empty_dir_delete(
+        &mut self,
+        _: &ItemId,
+        _: &Path,
+        _: usize,
+    ) -> anyhow::Result<NonEmptyDirChoice> {
+        Ok(NonEmptyDirChoice::DeleteAll)
+    }
+
+    fn ask_include_dir(
+        &mut self,
+        _: &[PathBuf],
+    ) -> anyhow::Result<IncludeDirChoice> {
+        Ok(IncludeDirChoice::Recursive)
+    }
+}
+
+/// Render a laid-out GTK4 widget directly to a PNG file via
+/// `gtk::WidgetPaintable` + `gsk::CairoRenderer` without X11/`import`.
+pub(super) fn capture_widget_png(
+    widget: &impl IsA<gtk::Widget>,
+    path: &Path,
+) -> Result<(i32, i32), String> {
+    let widget = widget.upcast_ref::<gtk::Widget>();
+    let (w, h) = (widget.width(), widget.height());
+    if w <= 0 || h <= 0 {
+        return Err(format!("widget is not laid out yet: {w}x{h}"));
+    }
+    let paintable = gtk::WidgetPaintable::new(Some(widget));
+    let snapshot = gtk::Snapshot::new();
+    paintable.snapshot(&snapshot, f64::from(w), f64::from(h));
+    let node = snapshot
+        .to_node()
+        .ok_or_else(|| "snapshot produced empty render node".to_string())?;
+    let renderer = gtk::gsk::CairoRenderer::new();
+    renderer
+        .realize(None::<&gdk::Surface>)
+        .map_err(|err| format!("CairoRenderer realize failed: {err}"))?;
+    let bounds = gtk::graphene::Rect::new(0.0, 0.0, w as f32, h as f32);
+    let texture = renderer.render_texture(&node, Some(&bounds));
+    renderer.unrealize();
+    texture
+        .save_to_png(path)
+        .map_err(|err| format!("save_to_png failed: {err}"))?;
+    Ok((w, h))
 }

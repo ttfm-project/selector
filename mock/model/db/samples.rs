@@ -368,7 +368,7 @@ fn sample_text_body(name: &str) -> String {
     }
 }
 
-pub(super) fn sample_file_bytes(name: &str) -> Vec<u8> {
+pub(crate) fn sample_file_bytes(name: &str) -> Vec<u8> {
     if name.ends_with(".png") {
         return sample_cat_png();
     }

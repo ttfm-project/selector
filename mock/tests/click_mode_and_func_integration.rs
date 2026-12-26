@@ -632,7 +632,7 @@ fn query_bar_func_block_uses_symbol_and_menus_show_full_names() {
 
         let mut qbar = QueryBar::new(STAR_QUERY);
         assert!(qbar.submit("sum(size:)").unwrap());
-        bar.show(&qbar, false);
+        bar.show(&qbar);
         pump(Duration::from_millis(20));
 
         let mut stack = vec![bar.header.clone().upcast::<gtk::Widget>()];

@@ -299,6 +299,7 @@ fn run_trash_drag_feedback_and_library_deletion() {
         Payload::Type(TagType::from("project"), Origin::Library),
         Payload::StagedItems(1, vec![ItemId::Stored(1)]),
         Payload::Tag(parse_tag("status:todo").unwrap(), Origin::Inspector),
+        Payload::Tag(parse_tag("path:/tmp/a").unwrap(), Origin::Inspector),
     ];
     for payload in ready {
         set_active_drag(Some(payload.clone()));
@@ -316,7 +317,10 @@ fn run_trash_drag_feedback_and_library_deletion() {
         Payload::Tag(parse_tag("tag:*").unwrap(), Origin::Library),
         Payload::Type(TagType::from("size"), Origin::Library),
         Payload::Type(TagType::from("name"), Origin::Library),
-        Payload::Tag(parse_tag("path:/tmp/a").unwrap(), Origin::Inspector),
+        Payload::Tag(
+            TypedTag::new(SType::Mtime, 1_700_000_000_i64),
+            Origin::Inspector,
+        ),
         Payload::Query("status:todo".into()),
         Payload::Favorite(0),
     ];
@@ -467,10 +471,10 @@ fn run_delete_preview_mode_ux() {
     let card_labels: Vec<String> = descendants(&focus_card)
         .into_iter()
         .filter_map(|w| w.downcast::<gtk::Button>().ok())
-        .filter_map(|b| b.label().map(|s| s.to_string()))
+        .filter_map(|b| button_text(&b))
         .collect();
-    assert!(card_labels.iter().any(|l| l == "開く (Enter)"));
-    assert!(card_labels.iter().any(|l| l == "閉じる (Esc)"));
+    assert!(card_labels.iter().any(|l| l == "編集"));
+    assert!(card_labels.iter().any(|l| l == "閉じる"));
     assert!(!card_labels.iter().any(|l| l == "削除"));
     assert!(descendants(&focus_card)
         .into_iter()
@@ -626,14 +630,14 @@ fn run_trash_checkboxes_and_unified_preview() {
     items.show(false, false, &[], None, None);
     pump(Duration::from_millis(30));
 
-    // Normal mode: checkboxes exist in grid overlay top-left, hidden.
+    // Normal mode: checkboxes exist in grid overlay top-right, hidden.
     let grid_widget = named_widget(&items.root, "items-grid-view");
     let checkboxes = trash_checkbox_widgets(&grid_widget);
     assert_eq!(checkboxes.len(), 2);
     for cb in &checkboxes {
         assert!(!cb.is_visible());
         assert!(cb.can_target());
-        assert_eq!(cb.halign(), gtk::Align::Start);
+        assert_eq!(cb.halign(), gtk::Align::End);
         assert_eq!(cb.valign(), gtk::Align::Start);
         let parent_overlay = cb
             .parent()
@@ -689,10 +693,10 @@ fn run_trash_checkboxes_and_unified_preview() {
         let card_rect = card.compute_bounds(&overlay).expect("card bounds");
         let cx = cb_rect.x() + cb_rect.width() / 2.0;
         let cy = cb_rect.y() + cb_rect.height() / 2.0;
+        let card_right = card_rect.x() + card_rect.width();
         assert!(
-            (cx - card_rect.x()).abs() <= 1.5,
-            "checkbox center x={cx} vs card left={}",
-            card_rect.x()
+            (cx - card_right).abs() <= 1.5,
+            "checkbox center x={cx} vs card right={card_right}"
         );
         assert!(
             (cy - card_rect.y()).abs() <= 1.5,
@@ -882,11 +886,16 @@ fn run_click_mode_toggle_clear_test() {
     let type_idx = order.iter().position(|n| n == "side-type-toggle").unwrap();
     let mode_idx = order.iter().position(|n| n == "side-click-mode").unwrap();
     let func_idx = order.iter().position(|n| n == "side-func-mode").unwrap();
+    let rand_idx = order
+        .iter()
+        .position(|n| n == "side-random-button")
+        .unwrap();
     let clear_idx =
         order.iter().position(|n| n == "side-clear-button").unwrap();
     assert_eq!(mode_idx, type_idx + 1);
     assert_eq!(func_idx, mode_idx + 1);
-    assert_eq!(clear_idx, func_idx + 1);
+    assert_eq!(rand_idx, func_idx + 1);
+    assert_eq!(clear_idx, rand_idx + 1);
     assert_eq!(func_btn.label().as_deref(), Some("id"));
 
     assert_replace_mode_icon(&mode_btn);

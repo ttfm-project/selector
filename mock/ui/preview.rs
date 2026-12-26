@@ -11,9 +11,10 @@ use image::build_image_medium;
 use image::canvas_cursor_name;
 pub use image::PreparedImageViewer;
 use relm4::gtk;
+use relm4::gtk::pango;
 use relm4::gtk::prelude::*;
-use relm4::gtk::{cairo, gdk, pango};
 use text::{build_text_preview, TextPreviewSpec};
+pub use text::{ActiveTextEditor, TextEditInit};
 use ttfm::types::ItemId;
 
 use super::Tx;
@@ -27,40 +28,7 @@ use crate::model::preview::{
 pub struct BuiltPreview {
     pub body: gtk::Widget,
     pub toolbar: Option<gtk::Box>,
-}
-
-fn draw_mode_icon(
-    mode: FocusPreviewMode,
-    cr: &cairo::Context,
-    fg: gdk::RGBA,
-    w: i32,
-    h: i32,
-) {
-    cr.set_source_rgba(
-        fg.red() as f64,
-        fg.green() as f64,
-        fg.blue() as f64,
-        fg.alpha() as f64,
-    );
-    let (cx, cy) = (w as f64 * 0.5, h as f64 * 0.5);
-    let side = match mode {
-        FocusPreviewMode::Medium => 7.0,
-        FocusPreviewMode::Large => 11.0,
-    };
-    cr.set_line_width(1.5);
-    cr.rectangle(cx - side * 0.5, cy - side * 0.5, side, side);
-    // DrawingArea の draw_func は () を返すため描画エラーは伝播できない。
-    let _ = cr.stroke();
-}
-
-fn mode_icon_widget(mode: FocusPreviewMode) -> gtk::DrawingArea {
-    let area = gtk::DrawingArea::new();
-    area.set_content_width(14);
-    area.set_content_height(14);
-    area.set_draw_func(move |widget, cr, w, h| {
-        draw_mode_icon(mode, cr, widget.color(), w, h);
-    });
-    area
+    pub editor: Option<ActiveTextEditor>,
 }
 
 pub fn build_mode_switcher(
@@ -72,8 +40,11 @@ pub fn build_mode_switcher(
     box_row.set_widget_name("focus-preview-modes");
     box_row.add_css_class("focus-preview-modes");
     let target = active.toggled();
-    let btn = gtk::Button::new();
-    btn.set_child(Some(&mode_icon_widget(target)));
+    let icon = match target {
+        FocusPreviewMode::Large => "view-fullscreen-symbolic",
+        FocusPreviewMode::Medium => "view-restore-symbolic",
+    };
+    let btn = gtk::Button::from_icon_name(icon);
     btn.set_widget_name(target.widget_name());
     btn.set_tooltip_text(Some(target.tooltip()));
     let tx = tx.clone();
@@ -149,7 +120,29 @@ fn build_directory_preview(
     BuiltPreview {
         body: scroller.upcast(),
         toolbar: None,
+        editor: None,
     }
+}
+
+pub fn build_text_editor_preview(
+    source_path: Option<&std::path::Path>,
+    mode: FocusPreviewMode,
+    text_font_size: &Rc<Cell<u16>>,
+    tx: &Tx,
+    edit: TextEditInit,
+) -> BuiltPreview {
+    let text_len = edit.base_text.len();
+    build_text_preview(TextPreviewSpec {
+        text: "",
+        source_path,
+        loaded_bytes: text_len,
+        total_bytes: text_len,
+        truncated: false,
+        mode,
+        font_size: text_font_size,
+        tx,
+        edit: Some(edit),
+    })
 }
 
 pub fn build_preview_body(
@@ -179,6 +172,7 @@ pub fn build_preview_body(
             mode,
             font_size: text_font_size,
             tx,
+            edit: None,
         })),
         PreviewContent::Directory { entries, truncated } => {
             Some(build_directory_preview(entries, *truncated, mode))

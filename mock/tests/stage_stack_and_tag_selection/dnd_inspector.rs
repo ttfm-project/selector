@@ -473,14 +473,7 @@ fn run_fixed_intrinsic_attributes() {
             .unwrap_or_else(|| panic!("missing chip {prefix}"))
     };
 
-    for prefix in [
-        "item_id:",
-        "item_kind:",
-        "origin:",
-        "size:",
-        "mtime:",
-        "path:",
-    ] {
+    for prefix in ["item_kind:", "origin:", "size:"] {
         let chip = chip_by_prefix(prefix);
         assert!(
             chip.has_css_class("tag-chip-forbidden"),
@@ -495,6 +488,50 @@ fn run_fixed_intrinsic_attributes() {
         );
         ctx.panel.close();
     }
+    let item_id_chip = chip_by_prefix("item_id:");
+    assert!(item_id_chip.has_css_class("tag-chip"));
+    assert!(!item_id_chip.has_css_class("tag-chip-unremovable"));
+    assert!(!item_id_chip.has_css_class("tag-chip-forbidden"));
+    right_click_widget(&item_id_chip);
+    pump(Duration::from_millis(15));
+    let id_labels = panel_button_labels(&overlay);
+    assert!(
+        !id_labels.contains(&"タグを編集".to_string()),
+        "item_id: menu must omit edit: {id_labels:?}"
+    );
+    assert!(
+        id_labels.contains(&"タグを外す".to_string()),
+        "item_id: menu must include untag: {id_labels:?}"
+    );
+    ctx.panel.close();
+
+    let path_chip = chip_by_prefix("path:");
+    assert!(path_chip.has_css_class("tag-chip"));
+    assert!(!path_chip.has_css_class("tag-chip-unremovable"));
+    assert!(!path_chip.has_css_class("tag-chip-forbidden"));
+    right_click_widget(&path_chip);
+    pump(Duration::from_millis(15));
+    let path_labels = panel_button_labels(&overlay);
+    assert_eq!(path_labels.first().map(String::as_str), Some("タグを編集"));
+    assert!(
+        path_labels.contains(&"タグを外す".to_string()),
+        "path: menu must include untag: {path_labels:?}"
+    );
+    ctx.panel.close();
+
+    let mtime_chip = chip_by_prefix("mtime:");
+    assert!(mtime_chip.has_css_class("tag-chip"));
+    assert!(mtime_chip.has_css_class("tag-chip-unremovable"));
+    assert!(!mtime_chip.has_css_class("tag-chip-forbidden"));
+    right_click_widget(&mtime_chip);
+    pump(Duration::from_millis(15));
+    let mtime_labels = panel_button_labels(&overlay);
+    assert_eq!(mtime_labels.first().map(String::as_str), Some("タグを編集"));
+    assert!(
+        !mtime_labels.contains(&"タグを外す".to_string()),
+        "mtime: menu must omit untag: {mtime_labels:?}"
+    );
+    ctx.panel.close();
     let rank_chip = chip_by_prefix("rank:");
     assert!(rank_chip.has_css_class("tag-chip"));
     assert!(!rank_chip.has_css_class("tag-chip-forbidden"));
@@ -565,13 +602,16 @@ fn run_drop_targets_pre_accept() {
     let todo = parse_tag("status:todo").unwrap();
     let proj = parse_tag("project:selector").unwrap();
     let path_tag = parse_tag("path:/tmp/a").unwrap();
+    let mtime_tag = TypedTag::new(SType::Mtime, 1_700_000_000_i64);
     let item_id_tag = parse_tag("item_id:1").unwrap();
     let size_tag = parse_tag("size:100").unwrap();
     let item_p = Payload::Items(vec![ItemId::Stored(1)]);
     let lib_todo = Payload::Tag(todo.clone(), Origin::Library);
     let ins_todo = Payload::Tag(todo.clone(), Origin::Inspector);
     let ins_path = Payload::Tag(path_tag, Origin::Inspector);
+    let ins_mtime = Payload::Tag(mtime_tag, Origin::Inspector);
     let ins_id = Payload::Tag(item_id_tag.clone(), Origin::Inspector);
+    let ins_size = Payload::Tag(size_tag.clone(), Origin::Inspector);
     let lib_size = Payload::Tag(size_tag.clone(), Origin::Library);
     let type_p = Payload::Type(TagType::from("status"), Origin::Library);
     let sys_type_p = Payload::Type(TagType::from("size"), Origin::Library);
@@ -599,15 +639,23 @@ fn run_drop_targets_pre_accept() {
 
     assert!(can_accept_drop(&ins_todo, &Zone::Side, true));
     assert!(!can_accept_drop(&ins_todo, &Zone::Side, false));
-    assert!(!can_accept_drop(&ins_path, &Zone::Side, true));
-    assert!(!can_accept_drop(&ins_id, &Zone::Side, true));
+    assert!(can_accept_drop(&ins_path, &Zone::Side, true));
+    assert!(!can_accept_drop(&ins_path, &Zone::Side, false));
+    assert!(can_accept_drop(&ins_id, &Zone::Side, true));
+    assert!(!can_accept_drop(&ins_id, &Zone::Side, false));
+    assert!(!can_accept_drop(&ins_mtime, &Zone::Side, true));
+    assert!(!can_accept_drop(&ins_size, &Zone::Side, true));
     assert!(!can_accept_drop(&lib_todo, &Zone::Side, true));
 
     // Trash, Center, Stage, and locked Query.
     assert!(can_accept_drop(&item_p, &Zone::Trash, false));
     assert!(can_accept_drop(&ins_todo, &Zone::Trash, true));
-    assert!(!can_accept_drop(&ins_path, &Zone::Trash, true));
-    assert!(!can_accept_drop(&ins_id, &Zone::Trash, true));
+    assert!(can_accept_drop(&ins_path, &Zone::Trash, true));
+    assert!(!can_accept_drop(&ins_path, &Zone::Trash, false));
+    assert!(can_accept_drop(&ins_id, &Zone::Trash, true));
+    assert!(!can_accept_drop(&ins_id, &Zone::Trash, false));
+    assert!(!can_accept_drop(&ins_mtime, &Zone::Trash, true));
+    assert!(!can_accept_drop(&ins_size, &Zone::Trash, true));
     assert!(can_accept_drop(&lib_todo, &Zone::Trash, false));
     assert!(!can_accept_drop(&lib_size, &Zone::Trash, false));
     assert!(can_accept_drop(&type_p, &Zone::Trash, false));

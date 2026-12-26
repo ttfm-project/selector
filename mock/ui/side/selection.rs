@@ -613,14 +613,21 @@ pub(super) fn selectable_tag_chip(
     let click = gtk::GestureClick::new();
     click.set_button(gdk::BUTTON_PRIMARY);
     let mods = Rc::new(Cell::new(gdk::ModifierType::empty()));
-    let (captured, sel_press, tag_press, tx_press, modes_press) = (
+    let (captured, sel_press, tag_press, tx_press, modes_press, root_press) = (
         mods.clone(),
         Rc::downgrade(&ctrl.selection),
         spec.tag.clone(),
         ctrl.ctx.tx.clone(),
         ctrl.modes.downgrade(),
+        root.downgrade(),
     );
     click.connect_pressed(move |gesture, _, _, _| {
+        if root_press
+            .upgrade()
+            .is_some_and(|w| w.has_css_class("tag-chip-editing"))
+        {
+            return;
+        }
         captured.set(gesture.current_event_state());
         let (Some(modes_p), Some(sel_p)) =
             (modes_press.upgrade(), sel_press.upgrade())
@@ -633,8 +640,15 @@ pub(super) fn selectable_tag_chip(
         let targets = sel_p.borrow().drag_targets(&tag_press);
         tx_press.emit(Msg::StageTempTags(targets));
     });
-    let (ctrl_c, tag_c) = (Rc::downgrade(ctrl), spec.tag.clone());
+    let (ctrl_c, tag_c, root_rel) =
+        (Rc::downgrade(ctrl), spec.tag.clone(), root.downgrade());
     click.connect_released(move |_, _, _, _| {
+        if root_rel
+            .upgrade()
+            .is_some_and(|w| w.has_css_class("tag-chip-editing"))
+        {
+            return;
+        }
         if let Some(ctrl_c) = ctrl_c.upgrade() {
             ctrl_c.handle_chip_click(
                 tag_c.clone(),
@@ -644,15 +658,30 @@ pub(super) fn selectable_tag_chip(
     });
     root.add_controller(click);
 
-    let (sel_drag, attached_drag, tag_drag, text_drag, modes_drag, origin) = (
+    let (
+        sel_drag,
+        attached_drag,
+        tag_drag,
+        text_drag,
+        modes_drag,
+        origin,
+        root_drag,
+    ) = (
         Rc::downgrade(&ctrl.selection),
         Rc::downgrade(attached_keys),
         spec.tag.clone(),
         format_tag_display(spec.tag),
         ctrl.modes.downgrade(),
         spec.origin,
+        root.downgrade(),
     );
     dnd::drag_source(root, move |_| {
+        if root_drag
+            .upgrade()
+            .is_some_and(|w| w.has_css_class("tag-chip-editing"))
+        {
+            return None;
+        }
         let (Some(sel_d), Some(attached_d), Some(modes_d)) = (
             sel_drag.upgrade(),
             attached_drag.upgrade(),

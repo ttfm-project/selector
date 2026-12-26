@@ -5,7 +5,7 @@ use relm4::gtk::prelude::*;
 
 use super::super::history_scale::{history_tick, HistoryTick};
 use super::super::identicon::{
-    fav_corner_badge, identicon_widget, IDENTICON_SIZE,
+    fav_corner_badge, favorite_icon_widget, IDENTICON_SIZE,
 };
 use super::super::set_class;
 use crate::model::favorites::{FavoriteIcon, FavoritesStore, PinSetIcon};
@@ -255,23 +255,8 @@ fn text_icon(text: &str) -> gtk::Widget {
     gtk::Label::new(Some(text)).upcast()
 }
 
-fn theme_icon(name: &str) -> gtk::Widget {
-    let image = gtk::Image::from_icon_name(name);
-    image.set_pixel_size(IDENTICON_SIZE);
-    image.upcast()
-}
-
 pub(super) fn icon_widget(icon: &FavoriteIcon) -> gtk::Widget {
-    match icon {
-        FavoriteIcon::Theme(name) => theme_icon(name),
-        FavoriteIcon::Symbol(symbol) => text_icon(symbol),
-        FavoriteIcon::Auto(identicon) => {
-            let slot = gtk::CenterBox::new();
-            let widget = identicon_widget(*identicon, IDENTICON_SIZE);
-            slot.set_center_widget(Some(&widget));
-            slot.upcast()
-        }
-    }
+    favorite_icon_widget(icon, IDENTICON_SIZE)
 }
 
 fn sized_history_base(icon: &FavoriteIcon) -> gtk::Widget {

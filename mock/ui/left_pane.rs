@@ -1313,6 +1313,10 @@ impl LeftPane {
         }
     }
 
+    pub fn start_home_edit(&self) {
+        self.inner.begin_home_edit();
+    }
+
     pub fn begin_rename_pin_set(&self) {
         if !self.inner.expanded.get() || !self.inner.show_headers.get() {
             return;

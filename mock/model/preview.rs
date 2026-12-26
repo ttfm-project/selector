@@ -13,6 +13,7 @@ use super::tags::{is_dir, item_path, tag_value};
 
 pub const TEXT_INITIAL_BYTES: usize = 32 * 1024;
 pub const TEXT_STEP_BYTES: usize = 128 * 1024;
+pub const INLINE_EDIT_MAX_BYTES: usize = 2 * 1024 * 1024;
 pub const HIGHLIGHT_MAX_LINE_BYTES: usize = 4096;
 pub const WRAP_AUTO_OFF_TOTAL_BYTES: usize = 16 * 1024;
 pub const TEXT_FONT_SIZE_DEFAULT: u16 = 13;
@@ -44,7 +45,7 @@ impl PreviewKind {
     pub fn setting_label(self) -> &'static str {
         match self {
             Self::Image => "画像プレビューを有効にする",
-            Self::Text => "テキスト / Note プレビューを有効にする",
+            Self::Text => "テキストプレビューを有効にする",
             Self::Directory => "ディレクトリプレビューを有効にする",
         }
     }
@@ -256,22 +257,144 @@ fn truncate_utf8_prefix(mut text: String, max_bytes: usize) -> (String, bool) {
     (text, true)
 }
 
-pub fn load_preview(item: &Item) -> PreviewContent {
-    if item.item_kind == ItemKind::Note {
-        let Some(raw) = tag_value(item, SType::Content) else {
-            return PreviewContent::None;
-        };
-        let total_bytes = raw.len();
-        let (text, truncated) = truncate_utf8_prefix(raw, TEXT_INITIAL_BYTES);
-        let loaded_bytes = text.len();
-        return PreviewContent::Text {
-            text,
-            source_path: None,
-            loaded_bytes,
-            total_bytes,
-            truncated,
+pub(super) fn is_gztext(item: &Item) -> bool {
+    tag_value(item, SType::ItemfileType).is_some_and(|v| v == "gztext")
+}
+
+fn read_gztext_preview(
+    path: &Path,
+    max_bytes: usize,
+) -> Option<PreviewContent> {
+    // Unreadable or invalid gztext falls back to the icon-only focus card.
+    let raw = ttfm::itemdata::read_itemdata(
+        path,
+        true,
+        ttfm::itemdata::MAX_ITEMDATA_BYTES,
+    )
+    .ok()?;
+    let total_bytes = raw.len();
+    let (text, truncated) = truncate_utf8_prefix(raw, max_bytes);
+    let loaded_bytes = text.len();
+    Some(PreviewContent::Text {
+        text,
+        source_path: None,
+        loaded_bytes,
+        total_bytes,
+        truncated,
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Editability {
+    Editable,
+    ReadOnly(String),
+    NotApplicable,
+}
+
+fn is_binary_itemfile(item: &Item) -> bool {
+    tag_value(item, SType::ItemfileType).is_some_and(|v| v == "binary")
+}
+
+/// Classify whether `item` can be edited in the inline focus text editor.
+pub fn item_editability(item: &Item) -> Editability {
+    if item.item_kind == ItemKind::Item {
+        return if item.id.is_stored() {
+            Editability::Editable
+        } else {
+            Editability::NotApplicable
         };
     }
+    if item.item_kind != ItemKind::File {
+        return Editability::NotApplicable;
+    }
+    if is_binary_itemfile(item) {
+        return Editability::ReadOnly(
+            "バイナリ形式のため外部アプリで開いてください".to_string(),
+        );
+    }
+    let Some(path) = item_path(item) else {
+        return Editability::NotApplicable;
+    };
+    if is_dir(item) || path.is_dir() || is_image_path(&path) {
+        return Editability::NotApplicable;
+    }
+    if is_gztext(item) {
+        return match ttfm::itemdata::read_itemdata(
+            &path,
+            true,
+            INLINE_EDIT_MAX_BYTES,
+        ) {
+            Ok(_) => Editability::Editable,
+            Err(_) => Editability::ReadOnly(
+                "テキストデータを読み込めないか上限 (2 MiB) を超えています"
+                    .to_string(),
+            ),
+        };
+    }
+    let Ok(meta) = fs::metadata(&path) else {
+        return Editability::NotApplicable;
+    };
+    if !meta.is_file() {
+        return Editability::NotApplicable;
+    }
+    if meta.len() > INLINE_EDIT_MAX_BYTES as u64 {
+        return Editability::ReadOnly(
+            "ファイルサイズが上限 (2 MiB) を超えています".to_string(),
+        );
+    }
+    if meta.permissions().readonly() {
+        return Editability::ReadOnly("読み取り専用ファイルです".to_string());
+    }
+    let Ok(file) = File::open(&path) else {
+        return Editability::ReadOnly("ファイルを読み込めません".to_string());
+    };
+    let mut probe =
+        Vec::with_capacity(TEXT_INITIAL_BYTES.min(meta.len() as usize));
+    if file
+        .take(TEXT_INITIAL_BYTES as u64)
+        .read_to_end(&mut probe)
+        .is_err()
+    {
+        return Editability::ReadOnly("ファイルを読み込めません".to_string());
+    }
+    let truncated = meta.len() as usize > probe.len();
+    if decode_utf8_prefix(&probe, truncated).is_none() {
+        return Editability::NotApplicable;
+    }
+    Editability::Editable
+}
+
+/// Load the full UTF-8 content for inline editing of `item`.
+pub fn load_full_editable_text(item: &Item) -> Result<String, String> {
+    if item.item_kind == ItemKind::Item {
+        return Ok(String::new());
+    }
+    let path = item_path(item)
+        .ok_or_else(|| "編集対象のパスが見つかりません".to_string())?;
+    if is_gztext(item) {
+        return ttfm::itemdata::read_itemdata(
+            &path,
+            true,
+            INLINE_EDIT_MAX_BYTES,
+        )
+        .map_err(|e| format!("テキストデータを読み込めません: {e}"));
+    }
+    let meta = fs::metadata(&path)
+        .map_err(|e| format!("ファイル情報を取得できません: {e}"))?;
+    if meta.len() > INLINE_EDIT_MAX_BYTES as u64 {
+        return Err("ファイルサイズが上限 (2 MiB) を超えています".into());
+    }
+    let bytes = fs::read(&path)
+        .map_err(|e| format!("ファイルを読み込めません: {e}"))?;
+    if bytes.contains(&0) {
+        return Err("バイナリファイルは内蔵エディタで編集できません".into());
+    }
+    String::from_utf8(bytes).map_err(|_| {
+        "UTF-8 以外のテキストは内蔵エディタで編集できません".into()
+    })
+}
+
+pub fn load_preview(item: &Item) -> PreviewContent {
     if item.item_kind != ItemKind::File {
         return PreviewContent::None;
     }
@@ -280,6 +403,10 @@ pub fn load_preview(item: &Item) -> PreviewContent {
     };
     if is_dir(item) || path.is_dir() {
         return read_directory_preview(&path, DIR_ENTRY_LIMIT)
+            .unwrap_or(PreviewContent::None);
+    }
+    if is_gztext(item) {
+        return read_gztext_preview(&path, TEXT_INITIAL_BYTES)
             .unwrap_or(PreviewContent::None);
     }
     if is_image_path(&path) {
@@ -536,20 +663,23 @@ mod tests {
         clamp_text_font_size, decode_utf8_prefix, default_large_text_wrap,
         fit_image_scale, focus_nav_for, focus_wheel_step, format_zoom_label,
         has_long_line, highlight_source_text, is_image_path,
-        is_in_side_nav_zone, is_near_viewer_edge, line_number_digits,
-        load_preview, read_directory_preview, read_text_preview, step_focus_id,
+        is_in_side_nav_zone, is_near_viewer_edge, item_editability,
+        line_number_digits, load_full_editable_text, load_preview,
+        read_directory_preview, read_text_preview, step_focus_id,
         step_image_zoom, step_image_zoom_from, step_text_font_size,
-        zoom_around_point, DirEntryPreview, FocusNav, FocusPreviewMode,
-        ImageZoom, PreviewContent, PreviewKind, HIGHLIGHT_MAX_LINE_BYTES,
-        TEXT_FONT_SIZE_DEFAULT, TEXT_FONT_SIZE_MAX, TEXT_FONT_SIZE_MIN,
-        TEXT_INITIAL_BYTES, WRAP_AUTO_OFF_TOTAL_BYTES,
+        zoom_around_point, DirEntryPreview, Editability, FocusNav,
+        FocusPreviewMode, ImageZoom, PreviewContent, PreviewKind,
+        HIGHLIGHT_MAX_LINE_BYTES, TEXT_FONT_SIZE_DEFAULT, TEXT_FONT_SIZE_MAX,
+        TEXT_FONT_SIZE_MIN, TEXT_INITIAL_BYTES, WRAP_AUTO_OFF_TOTAL_BYTES,
     };
-    use crate::test_support::TempHome;
+    use crate::test_support::{write_gz, TempHome};
 
     fn file_item(id: i64, dir: &str, name: &str, is_dir: bool) -> Item {
         let mut item = Item::new_empty(ItemId::Stored(id), ItemKind::File);
         item.tags
             .push(TypedTag::new(SType::Parentdir, dir), Origin::Builtin);
+        item.tags
+            .push(TypedTag::new(SType::Filename, name), Origin::File);
         item.tags
             .push(TypedTag::new(SType::Name, name), Origin::Builtin);
         if is_dir {
@@ -699,11 +829,21 @@ mod tests {
         let missing = file_item(4, &dir_str, "gone.txt", false);
         assert_eq!(load_preview(&missing), PreviewContent::None);
 
-        let mut note = Item::new_empty(ItemId::Stored(5), ItemKind::Note);
-        note.tags
-            .push(TypedTag::new(SType::Content, "メモ本文"), Origin::User);
+        let plain_item = Item::new_empty(ItemId::Stored(5), ItemKind::Item);
+        assert_eq!(load_preview(&plain_item), PreviewContent::None);
+
+        let gz_path = dir.join("memo.txt.gz");
+        write_gz(&gz_path, "メモ本文");
+        let mut gz_item = Item::new_empty(ItemId::Stored(7), ItemKind::File);
+        gz_item.tags.push(
+            TypedTag::new(SType::Itemfile, gz_path.to_string_lossy().as_ref()),
+            Origin::File,
+        );
+        gz_item
+            .tags
+            .push(TypedTag::new(SType::ItemfileType, "gztext"), Origin::User);
         assert_eq!(
-            load_preview(&note),
+            load_preview(&gz_item),
             PreviewContent::Text {
                 text: "メモ本文".to_string(),
                 source_path: None,
@@ -904,26 +1044,55 @@ mod tests {
             .iter()
             .all(|s| s.end_char <= long_start || s.start_char >= long_end));
 
-        let mut note = Item::new_empty(ItemId::Stored(77), ItemKind::Note);
+        let dir = TempHome::new("preview-large-gztext");
+        let gz_path = dir.join("large.txt.gz");
         let body = "あ".repeat(12_000);
         let total = body.len();
         assert!(total > TEXT_INITIAL_BYTES);
-        note.tags
-            .push(TypedTag::new(SType::Content, body.as_str()), Origin::User);
+        write_gz(&gz_path, &body);
+        let mut gz_item = Item::new_empty(ItemId::Stored(77), ItemKind::File);
+        gz_item.tags.push(
+            TypedTag::new(SType::Itemfile, gz_path.to_string_lossy().as_ref()),
+            Origin::File,
+        );
+        gz_item
+            .tags
+            .push(TypedTag::new(SType::ItemfileType, "gztext"), Origin::User);
         let PreviewContent::Text {
             text,
             source_path,
             loaded_bytes,
             total_bytes,
             truncated,
-        } = load_preview(&note)
+        } = load_preview(&gz_item)
         else {
-            panic!("note must load as text");
+            panic!("gztext itemfile must load as text");
         };
         assert!(source_path.is_none());
         assert!(loaded_bytes <= TEXT_INITIAL_BYTES);
         assert_eq!(text.len(), loaded_bytes);
         assert_eq!(total_bytes, total);
         assert!(truncated);
+    }
+
+    #[test]
+    fn item_editability_and_load_full_text_handle_item_gztext_and_binary() {
+        let item = Item::new_empty(ItemId::Stored(1), ItemKind::Item);
+        assert_eq!(item_editability(&item), Editability::Editable);
+        assert_eq!(load_full_editable_text(&item).unwrap(), "");
+
+        let volatile = Item::new_empty(ItemId::Volatile(1), ItemKind::Item);
+        assert_eq!(item_editability(&volatile), Editability::NotApplicable);
+
+        let mut bin = Item::new_empty(ItemId::Stored(2), ItemKind::File);
+        bin.tags.push(
+            TypedTag::new(SType::Itemfile, "/tmp/slot.bin"),
+            Origin::Builtin,
+        );
+        bin.tags.push(
+            TypedTag::new(SType::ItemfileType, "binary"),
+            Origin::Builtin,
+        );
+        assert!(matches!(item_editability(&bin), Editability::ReadOnly(_)));
     }
 }

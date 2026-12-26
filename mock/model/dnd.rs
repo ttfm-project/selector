@@ -777,12 +777,13 @@ mod tests {
         let ins_proj = Payload::Tag(proj.clone(), Origin::Inspector);
         let ins_rank = Payload::Tag(rank, Origin::Inspector);
         let ins_path = Payload::Tag(path, Origin::Inspector);
-        let ins_id = Payload::Tag(item_id.clone(), Origin::Inspector);
+        let ins_id = Payload::Tag(item_id, Origin::Inspector);
+        let ins_size = Payload::Tag(size.clone(), Origin::Inspector);
         let lib_size = Payload::Tag(size.clone(), Origin::Library);
         let lib_many_bad =
             Payload::Tags(vec![proj.clone(), size.clone()], Origin::Library);
         let ins_many_bad =
-            Payload::Tags(vec![proj.clone(), item_id], Origin::Inspector);
+            Payload::Tags(vec![proj.clone(), size.clone()], Origin::Inspector);
         let block_tag = Payload::Tag(proj.clone(), Origin::Block(0));
         let staged_type =
             Payload::Type(TagType::from("status"), Origin::Staged(2));
@@ -807,8 +808,11 @@ mod tests {
         assert!(can_accept_drop(&ins_proj, &Zone::Side, true));
         assert!(can_accept_drop(&ins_rank, &Zone::Side, true));
         assert!(!can_accept_drop(&ins_proj, &Zone::Side, false));
-        assert!(!can_accept_drop(&ins_path, &Zone::Side, true));
-        assert!(!can_accept_drop(&ins_id, &Zone::Side, true));
+        assert!(can_accept_drop(&ins_path, &Zone::Side, true));
+        assert!(!can_accept_drop(&ins_path, &Zone::Side, false));
+        assert!(can_accept_drop(&ins_id, &Zone::Side, true));
+        assert!(!can_accept_drop(&ins_id, &Zone::Side, false));
+        assert!(!can_accept_drop(&ins_size, &Zone::Side, true));
         assert!(!can_accept_drop(&ins_many_bad, &Zone::Side, true));
         assert!(!can_accept_drop(&lib_proj, &Zone::Side, true));
 
@@ -817,8 +821,12 @@ mod tests {
         assert!(can_accept_drop(&block_tag, &Zone::Trash, false));
         assert!(can_accept_drop(&ins_proj, &Zone::Trash, true));
         assert!(!can_accept_drop(&ins_proj, &Zone::Trash, false));
-        assert!(!can_accept_drop(&ins_path, &Zone::Trash, true));
-        assert!(!can_accept_drop(&ins_id, &Zone::Trash, true));
+        assert!(can_accept_drop(&ins_path, &Zone::Trash, true));
+        assert!(!can_accept_drop(&ins_path, &Zone::Trash, false));
+        assert!(can_accept_drop(&ins_id, &Zone::Trash, true));
+        assert!(!can_accept_drop(&ins_id, &Zone::Trash, false));
+        assert!(!can_accept_drop(&ins_size, &Zone::Trash, true));
+        assert!(!can_accept_drop(&ins_many_bad, &Zone::Trash, true));
         assert!(can_accept_drop(&lib_proj, &Zone::Trash, false));
         assert!(!can_accept_drop(&lib_size, &Zone::Trash, false));
         assert!(!can_accept_drop(&lib_many_bad, &Zone::Trash, false));

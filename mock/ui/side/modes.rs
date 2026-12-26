@@ -8,7 +8,8 @@ use relm4::gtk::prelude::*;
 
 use super::super::dnd::{self, Payload, Zone};
 use super::super::{
-    func_icon, func_menu_content, replace_arrow_icon, set_class, Ctx,
+    func_icon, func_menu_content, replace_arrow_icon, resource_icon_image,
+    set_class, Ctx,
 };
 use super::finder::Finder;
 use super::selection::{
@@ -187,6 +188,28 @@ fn build_func_button_widget() -> gtk::Button {
     btn
 }
 
+fn sync_random_button_visual(button: &gtk::Button, active: bool) {
+    set_class(button, "random-mode-active", active);
+    let tip = if active {
+        "ランダム表示: ON (左クリックで通常順へ / 右クリックで再シャッフル)"
+    } else {
+        "ランダム表示: OFF (左クリックでランダム化)"
+    };
+    button.set_tooltip_text(Some(tip));
+}
+
+fn build_random_button_widget() -> gtk::Button {
+    let btn = gtk::Button::new();
+    btn.set_widget_name("side-random-button");
+    btn.add_css_class("flat");
+    btn.add_css_class("side-random-button");
+    btn.set_valign(gtk::Align::Center);
+    let icon = resource_icon_image("dice-symbolic.svg", "side-random-icon", 15);
+    btn.set_child(Some(&icon));
+    sync_random_button_visual(&btn, false);
+    btn
+}
+
 fn sync_cycle_checkbox_sensitivity(
     checks: &[(ClickMode, gtk::CheckButton)],
     cycle: &[ClickMode],
@@ -216,6 +239,7 @@ struct ModeInner {
     type_toggle: gtk::ToggleButton,
     click_button: gtk::Button,
     func_button: gtk::Button,
+    random_button: gtk::Button,
     clear_button: gtk::Button,
     finder: Finder,
     query_chips: Rc<RefCell<QueryChipStates>>,
@@ -263,6 +287,7 @@ impl SideModeController {
         click_button.set_valign(gtk::Align::Center);
 
         let func_button = build_func_button_widget();
+        let random_button = build_random_button_widget();
 
         let clear_button = gtk::Button::from_icon_name("edit-clear-symbolic");
         clear_button.set_widget_name("side-clear-button");
@@ -277,6 +302,7 @@ impl SideModeController {
                 type_toggle,
                 click_button,
                 func_button,
+                random_button,
                 clear_button,
                 finder: init.finder,
                 query_chips: init.query_chips,
@@ -307,8 +333,16 @@ impl SideModeController {
         &self.inner.func_button
     }
 
+    pub(super) fn random_button(&self) -> &gtk::Button {
+        &self.inner.random_button
+    }
+
     pub(super) fn clear_button(&self) -> &gtk::Button {
         &self.inner.clear_button
+    }
+
+    pub(super) fn random_seed(&self) -> Option<u64> {
+        self.inner.state.borrow().random_seed
     }
 
     /// Reads Type/Tag mode directly from the GTK toggle button.
@@ -540,6 +574,7 @@ impl SideModeController {
 
     fn wire_controls(&self) {
         self.wire_func_button();
+        self.wire_random_button();
         self.wire_click_button();
 
         let weak_t = Rc::downgrade(&self.inner);
@@ -639,6 +674,42 @@ impl SideModeController {
             let label = func.button_label().to_string();
             Some((label, dnd::provider(Payload::Func(func), &[])))
         });
+    }
+
+    fn wire_random_button(&self) {
+        let btn = &self.inner.random_button;
+        let weak_click = Rc::downgrade(&self.inner);
+        btn.connect_clicked(move |_| {
+            with_modes(&weak_click, |m| {
+                if m.is_preview_readonly() {
+                    return;
+                }
+                let seed = m.inner.state.borrow_mut().toggle_random();
+                sync_random_button_visual(
+                    &m.inner.random_button,
+                    seed.is_some(),
+                );
+                m.inner.ctx.tx.emit(Msg::Refresh);
+            });
+        });
+
+        let right = gtk::GestureClick::new();
+        right.set_button(gdk::BUTTON_SECONDARY);
+        let weak_reroll = Rc::downgrade(&self.inner);
+        right.connect_pressed(move |gesture, _, _, _| {
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+            with_modes(&weak_reroll, |m| {
+                if m.is_preview_readonly() {
+                    return;
+                }
+                let rerolled = m.inner.state.borrow_mut().reroll_random();
+                if rerolled.is_some() {
+                    sync_random_button_visual(&m.inner.random_button, true);
+                    m.inner.ctx.tx.emit(Msg::Refresh);
+                }
+            });
+        });
+        btn.add_controller(right);
     }
 
     pub(super) fn bind_modifier_keys(&self, window: &impl IsA<gtk::Widget>) {

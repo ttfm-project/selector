@@ -9,14 +9,14 @@ use relm4::gtk::graphene;
 use relm4::gtk::prelude::*;
 
 use super::dnd::{self, Zone};
-use super::identicon::label_identicon_widget;
+use super::identicon::{label_identicon_widget, origin_id_widget};
 use super::{
     clear, context_menu, on_click, scrolled, set_class, stack_icon_widget, Ctx,
 };
 use crate::app::Msg;
 use crate::model::identicon::{
-    is_always_icon_label, plan_label_compaction, should_compact_single,
-    CompactSlot,
+    is_always_icon_label, parse_origin_id_label, plan_label_compaction,
+    should_compact_single, CompactSlot,
 };
 use crate::model::stage::{
     dragged_stage_height, is_collapsed_stage_visible,
@@ -43,7 +43,7 @@ fn point_y_in_container(
 
 struct StageChipView {
     button: gtk::Button,
-    full_label: gtk::Label,
+    full_widget: gtk::Widget,
     compact_box: Option<gtk::Box>,
     slot: CompactSlot,
 }
@@ -54,8 +54,8 @@ impl StageChipView {
             return;
         };
         let show_full = !compact;
-        if self.full_label.is_visible() != show_full {
-            self.full_label.set_visible(show_full);
+        if self.full_widget.is_visible() != show_full {
+            self.full_widget.set_visible(show_full);
         }
         if compact_box.is_visible() != compact {
             compact_box.set_visible(compact);
@@ -477,8 +477,25 @@ impl StagePane {
         let full_text = entry.staged.text();
         let placed = gtk::Button::new();
         placed.set_tooltip_text(Some(&entry.staged.tooltip()));
-        let label = gtk::Label::new(Some(&full_text));
         let compact_parts = entry.staged.compact_parts();
+        let origin_id = compact_parts.as_ref().and_then(|(p, lbl, sfx)| {
+            let prefix = p.as_deref()?;
+            let (origin, offset) = parse_origin_id_label(prefix, lbl)?;
+            Some((prefix, origin, offset, sfx.as_deref()))
+        });
+        let full_widget: gtk::Widget =
+            if let Some((prefix, origin, offset, sfx)) = origin_id {
+                let fbox = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+                fbox.set_valign(gtk::Align::Center);
+                fbox.append(&gtk::Label::new(Some(prefix)));
+                fbox.append(&origin_id_widget(origin, offset));
+                if let Some(sfx) = sfx {
+                    fbox.append(&gtk::Label::new(Some(sfx)));
+                }
+                fbox.upcast()
+            } else {
+                gtk::Label::new(Some(&full_text)).upcast()
+            };
         let mut label_chars = 0usize;
         let mut always_compact = false;
         let compact_box =
@@ -513,13 +530,13 @@ impl StagePane {
             if entry.staged.is_stack() {
                 row.append(&stack_icon_widget(18));
             }
-            row.append(&label);
+            row.append(&full_widget);
             if let Some(cbox) = &compact_box {
                 row.append(cbox);
             }
             placed.set_child(Some(&row));
         } else {
-            placed.set_child(Some(&label));
+            placed.set_child(Some(&full_widget));
         }
         if entry.staged.is_stack() {
             placed.add_css_class("stack-chip");
@@ -615,15 +632,15 @@ impl StagePane {
             Some(menu)
         });
         let slot = if let Some(cbox) = &compact_box {
-            label.set_visible(true);
+            full_widget.set_visible(true);
             cbox.set_visible(false);
             let (_, full_width, _, _) =
                 placed.measure(gtk::Orientation::Horizontal, -1);
-            label.set_visible(false);
+            full_widget.set_visible(false);
             cbox.set_visible(true);
             let (_, compact_width, _, _) =
                 placed.measure(gtk::Orientation::Horizontal, -1);
-            label.set_visible(!always_compact);
+            full_widget.set_visible(!always_compact);
             cbox.set_visible(always_compact);
             CompactSlot {
                 full_width,
@@ -645,7 +662,7 @@ impl StagePane {
         };
         StageChipView {
             button: placed,
-            full_label: label,
+            full_widget,
             compact_box,
             slot,
         }

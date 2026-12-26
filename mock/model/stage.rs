@@ -4,7 +4,8 @@ use ttfm::{Item, ItemKind, TagType, TypedTag};
 use super::dnd::{Origin, Payload};
 use super::query::STAR_QUERY;
 use super::tags::{
-    format_tag_display, format_tag_label, item_title, parse_tag_title, tag_text,
+    definition_key, format_tag_display, format_tag_label, item_title,
+    parse_tag_title, tag_text,
 };
 
 pub type StageId = u64;
@@ -681,14 +682,14 @@ pub fn staged_for_focus(items: &[Item]) -> Option<Staged> {
         many if many.iter().all(|item| item.item_kind == ItemKind::Tag) => {
             let tags: Vec<TypedTag> = many
                 .iter()
-                .filter_map(|item| parse_tag_title(&item_title(item)))
+                .filter_map(|item| parse_tag_title(&definition_key(item)))
                 .collect();
             (!tags.is_empty()).then_some(Staged::Tags(tags))
         }
         many if many.iter().all(|item| item.item_kind == ItemKind::Type) => {
             let types: Vec<TagType> = many
                 .iter()
-                .map(|item| TagType::from(item_title(item)))
+                .map(|item| TagType::from(definition_key(item)))
                 .collect();
             (!types.is_empty()).then_some(Staged::Types(types))
         }

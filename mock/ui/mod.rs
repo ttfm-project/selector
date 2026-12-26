@@ -13,6 +13,7 @@ pub mod preview;
 pub mod side;
 pub mod stage;
 pub mod style;
+pub mod tag_editor;
 pub mod window;
 pub mod wrap_box;
 
@@ -30,7 +31,8 @@ use self::overlay::Panel;
 use crate::app::{ChipTarget, Msg, QueryApplyMode};
 use crate::model::db::Db;
 use crate::model::tags::{
-    is_meta_wildcard_tag, tag_definition_query, type_definition_query,
+    can_replace_tag, is_meta_wildcard_tag, tag_definition_query,
+    type_definition_query,
 };
 
 pub type Tx = relm4::Sender<Msg>;
@@ -120,13 +122,11 @@ pub fn bundled_adwaita_icon_image(
 }
 
 pub fn replace_arrow_icon(size: i32) -> gtk::Image {
-    let img = bundled_adwaita_icon_image(
-        "actions/go-up-symbolic.svg",
+    resource_icon_image(
+        "click-replace-symbolic.svg",
         "click-replace-icon",
         size,
-    );
-    img.add_css_class("icon-rotate-replace");
-    img
+    )
 }
 
 pub fn func_min_icon(size: i32) -> gtk::Image {
@@ -280,6 +280,16 @@ pub fn build_tag_menu(
             "アイテムとして表示",
             tx,
             Msg::SetQuery(tag_definition_query(&tag)),
+        ));
+    }
+    if !is_meta_wildcard_tag(&tag) && can_replace_tag(&tag.tag_type()) {
+        menu.prepend(&panel.button(
+            "タグを編集",
+            tx,
+            Msg::StartEditTag {
+                tag: tag.clone(),
+                origin,
+            },
         ));
     }
     menu.append(&panel.button("コピー", tx, Msg::CopyText(tag.to_string())));
@@ -465,15 +475,18 @@ mod tests {
             ))
             .iter()
             .any(|l| l == "アイテムとして表示"));
-            assert!(labels(&build_tag_menu(
+            let reg_labels = labels(&build_tag_menu(
                 &panel,
                 &tx,
                 regular,
                 Origin::Library,
-                false
-            ))
-            .iter()
-            .any(|l| l == "アイテムとして表示"));
+                false,
+            ));
+            assert_eq!(
+                reg_labels.first().map(String::as_str),
+                Some("タグを編集")
+            );
+            assert!(reg_labels.iter().any(|l| l == "アイテムとして表示"));
 
             let ro_tag = labels(&build_tag_menu_readonly(
                 &panel,
@@ -499,30 +512,46 @@ mod tests {
 
         let expected = [
             "actions/action-unavailable-symbolic.svg",
+            "actions/document-edit-symbolic.svg",
             "actions/document-open-recent-symbolic.svg",
+            "actions/document-open-symbolic.svg",
+            "actions/document-save-symbolic.svg",
             "actions/edit-clear-symbolic.svg",
             "actions/edit-cut-symbolic.svg",
+            "actions/edit-redo-symbolic.svg",
+            "actions/edit-undo-symbolic.svg",
             "actions/go-down-symbolic.svg",
             "actions/go-next-symbolic.svg",
             "actions/go-previous-symbolic.svg",
             "actions/go-up-symbolic.svg",
+            "actions/list-add-symbolic.svg",
             "actions/object-select-symbolic.svg",
             "actions/system-search-symbolic.svg",
             "actions/view-app-grid-symbolic.svg",
+            "actions/view-fullscreen-symbolic.svg",
             "actions/view-grid-symbolic.svg",
             "actions/view-list-symbolic.svg",
             "actions/view-pin-symbolic.svg",
+            "actions/view-restore-symbolic.svg",
             "categories/preferences-system-symbolic.svg",
             "devices/input-keyboard-symbolic.svg",
+            "emotes/emote-love-symbolic.svg",
             "legacy/emblem-system-symbolic.svg",
+            "legacy/text-editor-symbolic.svg",
+            "mimetypes/application-x-addon-symbolic.svg",
             "mimetypes/text-x-generic-symbolic.svg",
             "places/folder-documents-symbolic.svg",
             "places/folder-download-symbolic.svg",
+            "places/folder-pictures-symbolic.svg",
             "places/folder-symbolic.svg",
             "places/user-home-symbolic.svg",
             "places/user-trash-symbolic.svg",
+            "status/avatar-default-symbolic.svg",
             "status/dialog-warning-symbolic.svg",
             "status/starred-symbolic.svg",
+            "status/system-lock-screen-symbolic.svg",
+            "ui/radio-checked-symbolic.svg",
+            "ui/radio-symbolic.svg",
             "ui/window-close-symbolic.svg",
             "ui/window-maximize-symbolic.svg",
             "ui/window-minimize-symbolic.svg",
@@ -544,18 +573,35 @@ mod tests {
             assert_eq!(theme.theme_name().as_str(), "Adwaita");
             for name in [
                 "folder-download-symbolic",
+                "folder-pictures-symbolic",
                 "go-up-symbolic",
                 "user-home-symbolic",
                 "view-pin-symbolic",
                 "object-select-symbolic",
+                "text-x-generic-symbolic",
+                "avatar-default-symbolic",
+                "emblem-system-symbolic",
+                "application-x-addon-symbolic",
+                "text-editor-symbolic",
+                "view-fullscreen-symbolic",
+                "view-restore-symbolic",
+                "emote-love-symbolic",
             ] {
                 assert!(theme.has_icon(name), "missing theme icon: {name}");
             }
 
             let replace = super::replace_arrow_icon(14);
             assert_eq!(replace.widget_name(), "click-replace-icon");
-            assert!(replace.has_css_class("icon-rotate-replace"));
-            assert!(replace.gicon().is_some());
+            assert!(!replace.has_css_class("icon-rotate-replace"));
+            let file_icon = replace
+                .gicon()
+                .and_downcast::<super::gio::FileIcon>()
+                .expect("replace icon must use FileIcon");
+            let base = file_icon
+                .file()
+                .basename()
+                .and_then(|p| p.to_str().map(str::to_owned));
+            assert_eq!(base.as_deref(), Some("click-replace-symbolic.svg"));
 
             let min = super::func_min_icon(14);
             assert_eq!(min.widget_name(), "func-min-icon");
@@ -566,6 +612,40 @@ mod tests {
             assert_eq!(max.widget_name(), "func-max-icon");
             assert!(max.has_css_class("icon-rotate-max"));
             assert!(max.gicon().is_some());
+        });
+    }
+
+    #[test]
+    fn dice_symbolic_svg_has_single_evenodd_fill_path() {
+        let svg_path = super::resource_icon_root().join("dice-symbolic.svg");
+        let svg = std::fs::read_to_string(&svg_path).unwrap();
+        assert_eq!(svg.matches("<path ").count(), 1, "{svg}");
+        assert!(svg.contains("fill-rule=\"evenodd\""), "{svg}");
+        for bad in ["stroke=", "fill=\"none\"", "<rect", "<circle"] {
+            assert!(!svg.contains(bad), "unexpected {bad} in {svg}");
+        }
+    }
+
+    #[test]
+    fn click_replace_symbolic_svg_has_single_baked_arrow_path() {
+        let svg_path =
+            super::resource_icon_root().join("click-replace-symbolic.svg");
+        let svg = std::fs::read_to_string(&svg_path).unwrap();
+        assert_eq!(svg.matches("<path ").count(), 1, "{svg}");
+        for bad in
+            ["transform=", "stroke=", "fill=\"none\"", "<rect", "<circle"]
+        {
+            assert!(!svg.contains(bad), "unexpected {bad} in {svg}");
+        }
+        crate::on_gtk_thread(move || {
+            use super::gio;
+
+            let paintable = gtk::IconPaintable::for_file(
+                &gio::File::for_path(&svg_path),
+                16,
+                1,
+            );
+            assert!(paintable.file().is_some());
         });
     }
 }

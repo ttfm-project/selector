@@ -196,6 +196,7 @@ impl Adder {
         let label_part = gtk::Button::new();
         let join_part = gtk::Button::new();
         root.add_css_class("adder-faint");
+        join_part.set_widget_name("query-adder-join");
         join_part.add_css_class("flat");
         join_part.add_css_class("adder-join");
         join_part.set_tooltip_text(Some("結合方法を選択"));
@@ -245,6 +246,14 @@ impl Adder {
 
     pub fn is_empty(&self) -> bool {
         self.parts.tag_type.borrow().is_empty()
+    }
+
+    pub fn selected_join(&self) -> &'static str {
+        self.parts.join.get()
+    }
+
+    pub fn reset_join(&self) {
+        self.parts.set_join(self.parts.mode.join);
     }
 
     pub fn offer_types(&self) {

@@ -1,5 +1,6 @@
 use crate::model::identicon::{
-    is_always_icon_label, is_always_icon_type, plan_label_compaction,
+    is_always_icon_label, is_always_icon_type, is_origin_id_type,
+    origin_icon_name, parse_origin_id_label, plan_label_compaction,
     should_compact_single, unquote_label, CompactSlot, Identicon,
     LabelIdenticon, GRID, LABEL_ICON_COLS, LABEL_ICON_ROWS,
 };
@@ -110,7 +111,7 @@ fn should_compact_single_and_always_icon_type_behave_as_expected() {
     assert!(!should_compact_single(slot(40, 50, 1), 30));
     assert!(!should_compact_single(slot(120, 50, 8), 0));
 
-    assert!(is_always_icon_type("item_id"));
+    assert!(!is_always_icon_type("item_id"));
     assert!(is_always_icon_type("file_id:"));
     assert!(is_always_icon_type("FILE_ID:"));
     assert!(!is_always_icon_type("project"));
@@ -120,7 +121,7 @@ fn should_compact_single_and_always_icon_type_behave_as_expected() {
     assert!(!is_always_icon_label("file_id:", ""));
     assert!(!is_always_icon_label("project:", "abc"));
     assert!(is_always_icon_label("file_id:", "abc"));
-    assert!(is_always_icon_label("item_id", "123"));
+    assert!(!is_always_icon_label("item_id", "123"));
     assert!(is_always_icon_label("FILE_ID:", "deadbeef"));
 
     let id_slot = CompactSlot {
@@ -139,5 +140,53 @@ fn should_compact_single_and_always_icon_type_behave_as_expected() {
     assert_eq!(
         plan_label_compaction(&[id_slot, sibling], 4, 260),
         vec![true, false]
+    );
+}
+
+#[test]
+fn origin_id_parsing_and_icons_cover_all_origins_and_reject_wildcards() {
+    use ttfm::Origin;
+
+    assert!(is_origin_id_type("item_id"));
+    assert!(is_origin_id_type("item_id:"));
+    assert!(is_origin_id_type("filelink"));
+    assert!(is_origin_id_type("FILELINK:"));
+    assert!(!is_origin_id_type("file_id:"));
+    assert!(!is_origin_id_type("project"));
+
+    assert_eq!(
+        parse_origin_id_label("item_id:", "File(1)"),
+        Some((Origin::File, 1))
+    );
+    assert_eq!(
+        parse_origin_id_label("item_id", "User(2)"),
+        Some((Origin::User, 2))
+    );
+    assert_eq!(
+        parse_origin_id_label("item_id:", "Sys(3)"),
+        Some((Origin::Builtin, 3))
+    );
+    assert_eq!(
+        parse_origin_id_label("item_id:", "Plg(4)"),
+        Some((Origin::Plugin, 4))
+    );
+    assert_eq!(
+        parse_origin_id_label("filelink:", "File(7)"),
+        Some((Origin::File, 7))
+    );
+    assert_eq!(
+        parse_origin_id_label("item_id:", &Origin::File.block_lo().to_string()),
+        Some((Origin::File, 0))
+    );
+    assert_eq!(parse_origin_id_label("item_id:", "*"), None);
+    assert_eq!(parse_origin_id_label("item_id:", "File(*)"), None);
+    assert_eq!(parse_origin_id_label("project:", "File(1)"), None);
+
+    assert_eq!(origin_icon_name(Origin::File), "text-x-generic-symbolic");
+    assert_eq!(origin_icon_name(Origin::User), "avatar-default-symbolic");
+    assert_eq!(origin_icon_name(Origin::Builtin), "emblem-system-symbolic");
+    assert_eq!(
+        origin_icon_name(Origin::Plugin),
+        "application-x-addon-symbolic"
     );
 }

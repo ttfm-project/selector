@@ -4,11 +4,11 @@ use relm4::gtk::prelude::*;
 use ttfm::TagType;
 
 use super::dnd::{self, Origin, Payload, Zone};
-use super::identicon::label_identicon_widget;
+use super::identicon::{label_identicon_widget, origin_id_widget};
 use super::{clear, func_icon, func_menu_content, scrolled, Ctx};
 use crate::app::Msg;
 use crate::model::identicon::{
-    is_always_icon_label, unquote_label, CompactSlot,
+    is_always_icon_label, parse_origin_id_label, unquote_label, CompactSlot,
 };
 use crate::model::query::{
     block_has_parts, is_func_open, is_operator, is_paren, operators,
@@ -260,13 +260,19 @@ pub fn block(ctx: &Ctx, index: usize, token: &str) -> BlockView {
             always_compact =
                 is_always_icon_label(part_text(token, BlockPart::Type), clean);
             let content = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-            let lbl = gtk::Label::new(Some(&text));
+            let lbl: gtk::Widget = if let Some((origin, offset)) =
+                parse_origin_id_label(part_text(token, BlockPart::Type), clean)
+            {
+                origin_id_widget(origin, offset).upcast()
+            } else {
+                gtk::Label::new(Some(&text)).upcast()
+            };
             let icon = label_identicon_widget(clean);
             icon.set_visible(false);
             content.append(&lbl);
             content.append(&icon);
             button.set_child(Some(&content));
-            label_widget = Some(lbl.upcast());
+            label_widget = Some(lbl);
             icon_widget = Some(icon.upcast());
         } else if let Some(icon) = QueryFunc::from_open_token(token)
             .filter(|_| part == BlockPart::Whole)

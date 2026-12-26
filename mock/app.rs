@@ -1,4 +1,6 @@
+mod create;
 mod edit;
+mod editor;
 mod focus;
 mod left_pane;
 mod query;
@@ -33,12 +35,16 @@ pub(crate) use self::routing::{
 };
 #[cfg(test)]
 pub(crate) use self::routing::{
-    focus_key_action, is_click_inside_preview_area, key_action, KeyAction,
+    editor_key_action, focus_key_action, is_click_inside_preview_area,
+    key_action, EditorKeyAction, KeyAction,
 };
 use self::routing::{layout, route_keys, route_outside_side_clicks};
 use self::startup::{startup, Startup};
 use crate::model::db::Db;
+use crate::model::drafts::DraftStore;
 use crate::model::favorites::FavoritesStore;
+use crate::model::new_item::CreateChoice;
+use crate::model::open_apps::{OpenAppPref, ResolvedOpenApp};
 use crate::model::pane_layout::{PaneArea, PaneSplit};
 use crate::model::preview::{
     focus_nav_for, step_focus_id, FocusPreviewMode, PreviewKind,
@@ -46,12 +52,16 @@ use crate::model::preview::{
 use crate::model::query::{
     analyze_query_chips, ChipQueryRole, QueryBar, QueryFunc, STAR_QUERY,
 };
+use crate::model::rank_adjust::{decay_rank_boosts, now_unix_secs};
 pub use crate::model::stage::{StageClickOutcome, StageId, StageShelf, Staged};
 use crate::model::tags::{definable_tag, definable_type, tag_text};
 use crate::model::ui_prefs::{ClickMode, ClickModePrefs, UiPrefsStore};
+use crate::model::view_prefs::{
+    CardSize, DefaultItemKind, ItemIconMode, ThumbDisplayMode, ThumbItemKind,
+};
 use crate::ui::bar::Bar;
 use crate::ui::dialogs::Settings;
-use crate::ui::dnd::{Payload, Zone};
+use crate::ui::dnd::{Origin as DndOrigin, Payload, Zone};
 use crate::ui::items::Items;
 use crate::ui::left_pane::LeftPane;
 use crate::ui::overlay::{Modal, Panel};
@@ -86,6 +96,7 @@ pub enum LeftPaneMsg {
     SetPinSetIcon(usize, Option<String>),
     SetPinSetSymbol(usize, String),
     DeletePinSet(usize),
+    StartEditHome,
     SetHome(String),
     TogglePaneFocus(PaneArea),
     SetLeftPaneSplit(PaneSplit),
@@ -143,6 +154,15 @@ pub enum Msg {
     CommitDraft,
     LeftPane(LeftPaneMsg),
     ToggleView,
+    SetViewMenuCollapsed(bool),
+    SetGridCardSize(CardSize),
+    SetListCardSize(CardSize),
+    SetItemIconMode(ItemIconMode),
+    SetDefaultItemIcon(DefaultItemKind, Option<String>),
+    SetDefaultItemSymbol(DefaultItemKind, String),
+    SetThumbDisplayMode(ThumbItemKind, ThumbDisplayMode),
+    SetThumbTextFontSize(u16),
+    SetListColumns(Vec<String>),
     Reload,
     NextPage,
     ClickItem(ItemId),
@@ -158,6 +178,17 @@ pub enum Msg {
     Enter,
     Escape,
     CreateTag(TypedTag),
+    StartEditTag {
+        tag: TypedTag,
+        origin: DndOrigin,
+    },
+    EditSelectedTag,
+    CommitEditTag {
+        old: TypedTag,
+        new: TypedTag,
+        origin: DndOrigin,
+    },
+    TagEditError(String),
     MoreTags(TagList),
     SideAdd(SideAddKind, String),
     TagSelectionChanged(Vec<TypedTag>),
@@ -196,11 +227,24 @@ pub enum Msg {
     ToggleFocusedStagePin,
     SetFocusPreviewMode(PreviewKind, FocusPreviewMode),
     SetFocusTextFontSize(u16),
+    StartInlineEdit,
+    SaveInlineEdit,
+    OpenFocusedWith(ResolvedOpenApp),
+    RenameFocusedItem(String),
+    SetOpenAppOverride {
+        key: String,
+        pref: Option<OpenAppPref>,
+    },
     StepFocus(isize),
     Dropped(Payload, Zone),
     FilesDropped(Vec<PathBuf>),
     OpenSettings,
     OpenFirstRun,
+    OpenCreateMenu {
+        x: f64,
+        y: f64,
+    },
+    CreateNewItem(CreateChoice),
     Refresh,
 }
 
@@ -218,6 +262,8 @@ pub struct App {
     pub(crate) side: Side,
     pub(crate) left_pane: LeftPane,
     pub(crate) modal: Modal,
+    pub(crate) panel: Panel,
+    pub(crate) tx: relm4::Sender<Msg>,
     status: gtk::Label,
     pub(crate) query: QueryBar,
     pub(crate) items: Vec<Item>,
@@ -229,12 +275,15 @@ pub struct App {
     pub(crate) staged: StageShelf,
     pub(crate) favorites: FavoritesStore,
     ui_prefs: UiPrefsStore,
+    drafts: DraftStore,
     missing: Option<TypedTag>,
     tags_epoch: u64,
     settings: Settings,
     delete_preview: Option<DeletePreview>,
     all_selection: AllSelection,
     mode: AppMode,
+    #[cfg(test)]
+    templates_dir_override: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -341,8 +390,33 @@ impl App {
             Msg::LeftPane(msg) => self.handle_left_pane(msg),
             Msg::ToggleView => {
                 self.list_view = !self.list_view;
-                Ok(())
+                self.ui_prefs.set_list_view(self.list_view)
             }
+            Msg::SetViewMenuCollapsed(collapsed) => {
+                self.ui_prefs.set_view_menu_collapsed(collapsed)
+            }
+            Msg::SetGridCardSize(size) => {
+                self.ui_prefs.set_grid_card_size(size)
+            }
+            Msg::SetListCardSize(size) => {
+                self.ui_prefs.set_list_card_size(size)
+            }
+            Msg::SetItemIconMode(mode) => {
+                self.ui_prefs.set_item_icon_mode(mode)
+            }
+            Msg::SetDefaultItemIcon(kind, icon) => {
+                self.ui_prefs.set_default_item_theme_icon(kind, icon)
+            }
+            Msg::SetDefaultItemSymbol(kind, raw) => {
+                self.ui_prefs.set_default_item_symbol(kind, &raw)
+            }
+            Msg::SetThumbDisplayMode(kind, mode) => {
+                self.ui_prefs.set_thumb_display_mode(kind, mode)
+            }
+            Msg::SetThumbTextFontSize(size) => {
+                self.ui_prefs.set_thumb_text_font_size(size)
+            }
+            Msg::SetListColumns(cols) => self.ui_prefs.set_list_columns(cols),
             Msg::Reload => self.handle_reload(),
             Msg::NextPage => self.next_page(),
             Msg::ClickItem(id) => {
@@ -386,6 +460,18 @@ impl App {
                 self.enter_item_delete_mode()
             }
             Msg::CreateTag(tag) => self.create_tag(tag),
+            Msg::StartEditTag { tag, origin } => {
+                self.side.start_inline_edit(&tag, origin);
+                Ok(())
+            }
+            Msg::EditSelectedTag => {
+                self.side.start_edit_selected_tag();
+                Ok(())
+            }
+            Msg::CommitEditTag { old, new, origin } => {
+                self.replace_tag(old, new, origin)
+            }
+            Msg::TagEditError(err) => Err(err),
             Msg::MoreTags(list) => {
                 self.side.load_more(list);
                 Ok(())
@@ -490,20 +576,31 @@ impl App {
                 Ok(())
             }
             Msg::ToggleFocusedStagePin => {
+                self.preserve_draft_across_mode_switch();
                 self.toggle_focused_stage_pin();
                 Ok(())
             }
             Msg::SetFocusPreviewMode(kind, mode) => {
+                self.preserve_draft_across_mode_switch();
                 self.ui_prefs.set_focus_preview_mode(kind, mode)
             }
             Msg::SetFocusTextFontSize(size) => {
                 self.ui_prefs.set_focus_text_font_size(size)
+            }
+            Msg::StartInlineEdit => self.start_inline_edit(),
+            Msg::SaveInlineEdit => self.save_inline_edit(),
+            Msg::OpenFocusedWith(target) => self.open_focused_with(target),
+            Msg::RenameFocusedItem(name) => self.rename_focused_item(name),
+            Msg::SetOpenAppOverride { key, pref } => {
+                self.set_open_app_override(key, pref)
             }
             Msg::StepFocus(delta) => self.handle_step_focus(delta),
             Msg::Dropped(payload, zone) => self.dropped(payload, zone),
             Msg::FilesDropped(paths) => self.files_dropped(paths),
             Msg::OpenSettings => self.open_settings(),
             Msg::OpenFirstRun => self.open_first_run(),
+            Msg::OpenCreateMenu { x, y } => self.open_create_menu(x, y),
+            Msg::CreateNewItem(choice) => self.create_new_item(choice),
             Msg::Refresh => Ok(()),
         }
     }
@@ -576,9 +673,9 @@ impl App {
         self.list.set_selection_count_override(override_count);
         if let Some(preview) = &self.delete_preview {
             if let Some(query) = &preview.preview_query {
-                self.bar.show(&QueryBar::new(query), self.list_view);
+                self.bar.show(&QueryBar::new(query));
             } else {
-                self.bar.show(&self.query, self.list_view);
+                self.bar.show(&self.query);
             }
             let icon = delete_preview_banner_icon(&preview.target);
             let (btn_text, detail, can_confirm) = delete_preview_banner_texts(
@@ -593,7 +690,7 @@ impl App {
                 can_confirm,
             )));
         } else {
-            self.bar.show(&self.query, self.list_view);
+            self.bar.show(&self.query);
             self.list.show_delete_preview(None);
         }
         let focused = self.focused_items();
@@ -605,6 +702,22 @@ impl App {
         );
         self.list
             .set_focus_text_font_size(self.ui_prefs.data.focus_text_font_size);
+        self.list
+            .set_open_app_overrides(&self.ui_prefs.data.open_apps);
+        self.list
+            .set_view_menu_collapsed(self.ui_prefs.data.view_menu_collapsed);
+        self.list.set_grid_size(self.ui_prefs.data.grid_card_size);
+        self.list.set_list_size(self.ui_prefs.data.list_card_size);
+        self.list
+            .set_icon_mode(self.ui_prefs.data.item_icon_mode.clone());
+        self.list
+            .set_default_item_icons(&self.ui_prefs.data.default_item_icons);
+        self.list
+            .set_thumb_display_modes(&self.ui_prefs.data.thumb_display_modes);
+        self.list
+            .set_thumb_text_font_size(self.ui_prefs.data.thumb_text_font_size);
+        self.list.set_list_columns(&self.ui_prefs.data.list_columns);
+        self.list.set_favorites(&self.favorites);
         self.list.set_focus_nav(focus_nav_for(
             &self.items,
             &focused,
@@ -665,10 +778,11 @@ impl SimpleComponent for App {
         let tx = sender.input_sender().clone();
         let status = gtk::Label::new(Some("準備完了"));
         let overlay = gtk::Overlay::new();
+        let panel = Panel::new(&overlay);
         let ctx = Ctx {
-            tx,
+            tx: tx.clone(),
             db: Rc::new(db),
-            panel: Panel::new(&overlay),
+            panel: panel.clone(),
         };
         let (list, side, bar) =
             (Items::new(&ctx), Side::new(&ctx), Bar::new(&ctx));
@@ -693,6 +807,7 @@ impl SimpleComponent for App {
             favorites,
             query,
             ui_prefs,
+            drafts,
             problems,
         } = startup();
         let settings = Settings {
@@ -704,6 +819,22 @@ impl SimpleComponent for App {
         left_pane.set_show_headers(ui_prefs.data.show_headers);
         left_pane.set_split(ui_prefs.data.split);
         side.apply_click_mode_prefs(ui_prefs.data.click_mode.clone());
+        list.set_view_menu_collapsed(ui_prefs.data.view_menu_collapsed);
+        list.set_grid_size(ui_prefs.data.grid_card_size);
+        list.set_list_size(ui_prefs.data.list_card_size);
+        list.set_icon_mode(ui_prefs.data.item_icon_mode.clone());
+        list.set_default_item_icons(&ui_prefs.data.default_item_icons);
+        list.set_thumb_display_modes(&ui_prefs.data.thumb_display_modes);
+        list.set_thumb_text_font_size(ui_prefs.data.thumb_text_font_size);
+        list.set_list_columns(&ui_prefs.data.list_columns);
+        list.set_open_app_overrides(&ui_prefs.data.open_apps);
+        list.set_favorites(&favorites);
+        let flush_draft = list.draft_flusher();
+        window.connect_close_request(move |_| {
+            flush_draft();
+            gtk::glib::Propagation::Proceed
+        });
+        let initial_list_view = ui_prefs.data.list_view;
         let mut staged = StageShelf::default();
         staged.set_keep_zero_rank(ui_prefs.data.keep_zero_rank_stage);
         let mut model = App {
@@ -714,6 +845,8 @@ impl SimpleComponent for App {
             side,
             left_pane,
             modal,
+            panel,
+            tx,
             status,
             query,
             items: Vec::new(),
@@ -721,17 +854,23 @@ impl SimpleComponent for App {
             focus: Vec::new(),
             focus_items: Vec::new(),
             selected_tags: Vec::new(),
-            list_view: false,
+            list_view: initial_list_view,
             staged,
             favorites,
             ui_prefs,
+            drafts,
             missing: None,
             tags_epoch: 0,
             settings,
             delete_preview: None,
             all_selection: AllSelection::default(),
             mode,
+            #[cfg(test)]
+            templates_dir_override: None,
         };
+        if let Err(err) = decay_rank_boosts(&model.db, now_unix_secs()) {
+            model.note(err);
+        }
         if let Err(message) = model.reload() {
             model.note(message);
         }

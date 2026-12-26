@@ -77,7 +77,7 @@ pub(crate) fn pump_until(
 
 #[cfg(test)]
 pub(crate) fn assert_replace_mode_icon(btn: &relm4::gtk::Button) {
-    use relm4::gtk::{self, prelude::*};
+    use relm4::gtk::{self, gio, prelude::*};
 
     assert!(btn.label().is_none());
     let img = btn
@@ -85,7 +85,16 @@ pub(crate) fn assert_replace_mode_icon(btn: &relm4::gtk::Button) {
         .and_downcast::<gtk::Image>()
         .expect("replace mode button must show icon");
     assert_eq!(img.widget_name(), "click-replace-icon");
-    assert!(img.has_css_class("icon-rotate-replace"));
+    assert!(!img.has_css_class("icon-rotate-replace"));
+    let file_icon = img
+        .gicon()
+        .and_downcast::<gio::FileIcon>()
+        .expect("replace mode icon must use FileIcon");
+    let base = file_icon
+        .file()
+        .basename()
+        .and_then(|p| p.to_str().map(str::to_owned));
+    assert_eq!(base.as_deref(), Some("click-replace-symbolic.svg"));
 }
 
 #[cfg(test)]
@@ -205,12 +214,17 @@ pub(crate) fn test_window(
 
 #[cfg(test)]
 mod tests {
+    mod center_view_menu_and_thumbs_integration;
     mod click_mode_and_func_integration;
     mod focus_card_preview_integration;
+    mod focus_editor_and_open_integration;
     mod harness;
     mod helpers;
     mod left_pane_integration;
+    mod new_item_creation_integration;
     mod query_bar_mode_button;
+    mod rank_auto_adjust_integration;
+    mod right_pane_random_and_tag_edit;
     mod right_pane_unified_tabs;
     mod side_pane_dictionary_search;
     mod stage_stack_and_tag_selection;

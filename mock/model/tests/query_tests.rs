@@ -199,27 +199,31 @@ fn forbidden_type_is_rejected_by_standard_registry() {
 
 #[test]
 fn editability_and_untaggability_follow_edit_strategy() {
-    for name in ["project", "name", "rank"] {
+    for name in ["project", "name", "rank", "path", "itemdata", "filelink"] {
         let kind = TagType::from(name);
         assert!(tags::is_editable(&kind), "{name} must be editable");
         assert!(tags::can_untag(&kind), "{name} must be untaggable");
     }
     for name in [
-        "path",
         "parentdir",
         "filename",
         "stem",
         "extension",
         "mtime",
+        "itemfile_type",
     ] {
         let kind = TagType::from(name);
         assert!(tags::is_editable(&kind), "{name} must be editable");
         assert!(!tags::can_untag(&kind), "{name} must not be untaggable");
     }
+    for name in ["item_id", "itemfile"] {
+        let kind = TagType::from(name);
+        assert!(!tags::is_editable(&kind), "{name} must not be editable");
+        assert!(tags::can_untag(&kind), "{name} must be untaggable");
+    }
     for name in [
-        "item_id",
         "item_kind",
-        "content",
+        "definition",
         "origin",
         "size",
         "hash",

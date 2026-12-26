@@ -1,11 +1,16 @@
 use ttfm::edit::QueryType;
-use ttfm::types::ItemId;
-use ttfm::{TagType, TypedTag};
+use ttfm::types::{ItemId, SType};
+use ttfm::{ItemKind, Origin, TagType, TypedTag};
 
 use super::{App, Outcome};
 use crate::model::db::{DeleteResult, DeleteSummary, PAGE_SIZE};
-use crate::model::tags::{can_untag, id_query, is_editable, tag_text};
+use crate::model::rank_adjust::{apply_edit_rank_boost, now_unix_secs};
+use crate::model::tags::{
+    build_replace_old_query, can_untag, escape_ttql_quoted, id_query,
+    is_editable, item_title, tag_text,
+};
 use crate::ui::dialogs::Prompt;
+use crate::ui::dnd::Origin as DndOrigin;
 use crate::ui::items::DeleteBannerIcon;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -164,6 +169,23 @@ impl App {
             self.note("編集は適用されませんでした");
             return Ok(());
         }
+        let touches_rank = steps.iter().any(|(_, edit)| {
+            edit.split_whitespace().any(|tok| {
+                tok.trim_start_matches('(')
+                    .to_ascii_lowercase()
+                    .starts_with("rank:")
+            })
+        });
+        let deletes_items = steps.iter().any(|(qt, edit)| {
+            *qt == QueryType::Untag && edit.trim() == "item_id:"
+        });
+        if deleted == 0 && !touches_rank && !deletes_items {
+            if let Err(err) =
+                apply_edit_rank_boost(&self.db, targets, now_unix_secs())
+            {
+                self.note(format!("ランク更新に失敗しました: {err}"));
+            }
+        }
         if deleted > 0 || !self.has_focus() {
             self.clear_focus();
             self.all_selection.clear();
@@ -228,6 +250,50 @@ impl App {
             return Err("編集不可のタグは削除できません".into());
         }
         self.edit_tags(&self.inspector_targets(), &[], tags)
+    }
+
+    pub(crate) fn replace_tag(
+        &mut self,
+        old: TypedTag,
+        new: TypedTag,
+        origin: DndOrigin,
+    ) -> Outcome {
+        let targets = if origin == DndOrigin::Inspector {
+            let ids = self.inspector_targets();
+            if ids.is_empty() {
+                return Err("置換対象のアイテムが見つかりません".into());
+            }
+            Some(ids)
+        } else {
+            None
+        };
+        let old_query = build_replace_old_query(&old, targets.as_deref());
+        let new_query = tag_text(&new);
+        let mut prompt = Prompt(&self.modal);
+        let response = self
+            .db
+            .replace(&old_query, &new_query, &mut prompt)
+            .map_err(|error| format!("タグ置換に失敗しました: {error}"))?;
+        let changed = response.updated + response.fs_ops + response.deleted;
+        if changed == 0 {
+            self.note("タグの置換は適用されませんでした");
+            return Ok(());
+        }
+        if response.deleted == 0
+            && !response.edited_items.is_empty()
+            && new.tag_type() != TagType::Base(SType::Rank)
+        {
+            if let Err(err) = apply_edit_rank_boost(
+                &self.db,
+                &response.edited_items,
+                now_unix_secs(),
+            ) {
+                self.note(format!("ランク更新に失敗しました: {err}"));
+            }
+        }
+        self.note(format!("タグを置換しました: {changed} 件"));
+        self.reload()?;
+        self.drop_missing_staged_items()
     }
 
     pub(crate) fn delete(&mut self, targets: &[ItemId]) -> Outcome {
@@ -461,5 +527,57 @@ impl App {
         ));
         self.reload()?;
         self.drop_missing_staged_items()
+    }
+
+    pub(super) fn rename_focused_item(&mut self, raw: String) -> Outcome {
+        let focused = self.focused_items();
+        let [only] = focused.as_slice() else {
+            return Ok(());
+        };
+        if !only.id.is_stored() {
+            return Ok(());
+        }
+        let target_id = only.id;
+        let trimmed = raw.trim();
+        let (query, qtype, ok_note) = if trimmed.is_empty() {
+            if only.item_kind == ItemKind::Item {
+                return Ok(());
+            }
+            let has_user_name = only.tags.entries.iter().any(|e| {
+                e.origin == Origin::User
+                    && e.typed_tag.tag_type() == TagType::Base(SType::Name)
+            });
+            if !has_user_name {
+                return Ok(());
+            }
+            (
+                "name:".to_string(),
+                QueryType::Untag,
+                "名前を既定へ戻しました".to_string(),
+            )
+        } else {
+            if trimmed == item_title(only) {
+                return Ok(());
+            }
+            let escaped = escape_ttql_quoted(trimmed, false);
+            (
+                format!("name:\"{escaped}\""),
+                QueryType::Tag,
+                format!("名前を変更しました: {trimmed}"),
+            )
+        };
+        self.db
+            .edit_noconfirm(&id_query(&[target_id]), Some(&query), qtype)
+            .map_err(|err| format!("名前を変更できません: {err}"))?;
+        if let Err(err) =
+            apply_edit_rank_boost(&self.db, &[target_id], now_unix_secs())
+        {
+            self.note(format!("{ok_note}（ランク更新に失敗しました: {err}）"));
+        } else {
+            self.note(ok_note);
+        }
+        self.reload()?;
+        self.focus_on(vec![target_id]);
+        Ok(())
     }
 }

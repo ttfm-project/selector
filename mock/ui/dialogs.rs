@@ -1,14 +1,15 @@
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Result};
 use relm4::gtk;
 use relm4::gtk::prelude::*;
 use ttfm::edit::confirm::{
     ConfirmPrompt, ConfirmSummary, ConflictChoice, HardlinkChoice,
-    ReplaceChoice, TargetConflict,
+    IncludeDirChoice, NonEmptyDirChoice, ReplaceChoice, TargetConflict,
 };
 use ttfm::edit::FsMove;
+use ttfm::itemfile::PlannedVilla;
 use ttfm::types::{ItemId, Label};
 use ttfm::TagType;
 
@@ -93,6 +94,79 @@ impl ConfirmPrompt for Prompt<'_> {
         let text = format!("{} を作成しますか？", dir.display());
         let answer = self.0.ask_text("ディレクトリの作成", &text, &["作成"]);
         Ok(answer.is_some())
+    }
+
+    fn ask_index_confirmation(&mut self, dir: &Path) -> Result<bool> {
+        let text = format!(
+            "{} はインデックス対象外です。インデックスに追加しますか？",
+            dir.display()
+        );
+        let answer =
+            self.0
+                .ask_text("インデックス外のディレクトリ", &text, &["追加"]);
+        Ok(answer.is_some())
+    }
+
+    fn ask_villa_confirmation(&mut self, villa: &PlannedVilla) -> Result<bool> {
+        let name = villa.path.file_name().unwrap_or_default();
+        let root_villa = villa.drive_root.join(name);
+        let text = if villa.fallback_from_root {
+            format!(
+                "警告: {} に Villa を作成できないため {} を使用します。\n\
+                 TTFM Villa を作成しますか？",
+                root_villa.display(),
+                villa.path.display()
+            )
+        } else {
+            format!(
+                "{} に別ドライブ用の TTFM Villa を作成しますか？",
+                villa.path.display()
+            )
+        };
+        let answer = self.0.ask_text("TTFM Villa の作成", &text, &["作成"]);
+        Ok(answer.is_some())
+    }
+
+    fn ask_non_empty_dir_delete(
+        &mut self,
+        _item: &ItemId,
+        dir: &Path,
+        file_count: usize,
+    ) -> Result<NonEmptyDirChoice> {
+        let text = format!(
+            "{} にはインデックス済みファイルが {} 件あります。",
+            dir.display(),
+            file_count
+        );
+        let choices =
+            ["ディレクトリごと削除", "配下を Itemfile へ移動して削除"];
+        let answer =
+            self.0
+                .ask_text("中身のあるディレクトリの削除", &text, &choices);
+        Ok(match answer {
+            Some(0) => NonEmptyDirChoice::DeleteAll,
+            Some(1) => NonEmptyDirChoice::HouseFilesAndDeleteDir,
+            _ => NonEmptyDirChoice::Cancel,
+        })
+    }
+
+    fn ask_include_dir(
+        &mut self,
+        dirs: &[PathBuf],
+    ) -> Result<IncludeDirChoice> {
+        let text = dirs
+            .iter()
+            .map(|d| d.display().to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let choices = ["配下ごとコピー", "ディレクトリ外のファイルのみコピー"];
+        let answer =
+            self.0.ask_text("ディレクトリのコピー方法", &text, &choices);
+        Ok(match answer {
+            Some(0) => IncludeDirChoice::Recursive,
+            Some(1) => IncludeDirChoice::Files,
+            _ => IncludeDirChoice::Cancel,
+        })
     }
 }
 

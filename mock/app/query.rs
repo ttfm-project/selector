@@ -1,6 +1,7 @@
 use ttfm::types::SType;
 use ttfm::{ItemKind, SearchOptions, SearchResponse, TagType, TypedTag};
 
+use super::focus::refresh_focus_items_from;
 use super::{App, ChipTarget, Outcome, QueryApplyMode, SingleChip};
 use crate::model::db::PAGE_SIZE;
 use crate::model::query::{
@@ -9,7 +10,7 @@ use crate::model::query::{
     remove_func_tag, remove_func_type, remove_nest_type, remove_or_tag,
     remove_or_type, ChipQueryRole, QueryBar, QueryFunc, STAR_QUERY,
 };
-use crate::model::tags::{is_droppable, item_title, parse_tag};
+use crate::model::tags::{definition_key, is_droppable, parse_tag};
 use crate::model::ui_prefs::ClickMode;
 
 pub(super) fn commit_draft_into(bar: &mut QueryBar) -> Option<String> {
@@ -57,7 +58,9 @@ impl App {
         self.has_more = response.has_more;
         self.list.set_items(&self.items, self.has_more);
         let items = &self.items;
-        self.focus.retain(|id| items.iter().any(|i| i.id == *id));
+        if self.focus_items.is_empty() {
+            self.focus.retain(|id| items.iter().any(|i| i.id == *id));
+        }
         self.missing = if self.delete_preview.is_some() {
             None
         } else {
@@ -68,7 +71,14 @@ impl App {
 
     pub(crate) fn reload(&mut self) -> Outcome {
         self.tags_epoch += 1;
-        self.search(self.items.len().max(PAGE_SIZE))
+        self.search(self.items.len().max(PAGE_SIZE))?;
+        if !self.focus_items.is_empty() {
+            let (ids, items) =
+                refresh_focus_items_from(&self.db, &self.focus_items);
+            self.focus = ids;
+            self.focus_items = items;
+        }
+        Ok(())
     }
 
     pub(super) fn handle_reload(&mut self) -> Outcome {
@@ -137,11 +147,6 @@ impl App {
         let res = self.set_query(&next);
         self.sync_staged_or_chips();
         res
-    }
-
-    pub(crate) fn append_query(&mut self, operand: String) -> Outcome {
-        let next = self.query.appended(&[operand]);
-        self.set_query(&next)
     }
 
     pub(crate) fn delete_block(&mut self, index: usize) -> Outcome {
@@ -259,7 +264,7 @@ impl App {
         let is_known = |tag: &TypedTag| {
             let text = tag.to_string();
             let listed = self.items.iter().any(|item| {
-                item.item_kind == ItemKind::Tag && item_title(item) == text
+                item.item_kind == ItemKind::Tag && definition_key(item) == text
             });
             listed || self.db.knows_tag(tag)
         };

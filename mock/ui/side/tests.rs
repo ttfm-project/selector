@@ -9,7 +9,7 @@ use ttfm::{TagType, TypedTag};
 
 use super::finder::{should_clear_finder_focus, GhostEntry};
 use super::rubberband::{is_interactive_target, widget_rect};
-use super::{ClickMode, ClickMods, Side, SideTab};
+use super::{tag_chip_classes, ClickMode, ClickMods, Side, SideTab};
 use crate::app::{
     ChipTarget, Msg, QueryApplyMode, SingleChip, StageShelf, Staged,
 };
@@ -1367,13 +1367,7 @@ fn right_click_menus_and_type_sync_with_modifiers_work() {
         assert_eq!(mode_btn.label().as_deref(), Some("&:"));
         assert_eq!(side.tab(), SideTab::Types);
         side.set_modifier_keys_for_test(false, false);
-        assert!(mode_btn.label().is_none());
-        let replace_icon = mode_btn
-            .child()
-            .and_downcast::<gtk::Image>()
-            .expect("replace mode must show icon");
-        assert_eq!(replace_icon.widget_name(), "click-replace-icon");
-        assert!(replace_icon.has_css_class("icon-rotate-replace"));
+        crate::assert_replace_mode_icon(&mode_btn);
         assert_eq!(side.tab(), SideTab::Tags);
 
         side.open_func_mode_menu_for_test();
@@ -1645,4 +1639,40 @@ fn type_toggle_stays_active_when_clicked_off_while_modifier_forces_type() {
         assert!(toggle.is_active());
         assert!(toggle.has_css_class("side-type-active"));
     });
+}
+
+#[test]
+fn tag_chip_classes_distinguish_editable_and_removable_states() {
+    use ttfm::types::SType;
+
+    let status = parse_tag("status:todo").unwrap();
+    assert_eq!(tag_chip_classes(&status, true), ("tag-chip", false));
+    assert_eq!(tag_chip_classes(&status, false), ("tag-chip", true));
+
+    let path = parse_tag("path:/tmp/demo").unwrap();
+    assert_eq!(tag_chip_classes(&path, true), ("tag-chip", false));
+    assert_eq!(tag_chip_classes(&path, false), ("tag-chip", true));
+
+    let itemfile = TypedTag::new(SType::Itemfile, "/tmp/demo");
+    assert_eq!(tag_chip_classes(&itemfile, true), ("tag-chip", false));
+    assert_eq!(
+        tag_chip_classes(&itemfile, false),
+        ("tag-chip-forbidden", false)
+    );
+
+    let item_id = TypedTag::new(SType::ItemId, 1_i64);
+    assert_eq!(tag_chip_classes(&item_id, true), ("tag-chip", false));
+    assert_eq!(
+        tag_chip_classes(&item_id, false),
+        ("tag-chip-forbidden", false)
+    );
+
+    let size = TypedTag::new(SType::Size, 10_i64);
+    assert_eq!(
+        tag_chip_classes(&size, false),
+        ("tag-chip-forbidden", false)
+    );
+
+    let meta = TypedTag::new(SType::TypedTag, "*");
+    assert_eq!(tag_chip_classes(&meta, true), ("tag-chip-forbidden", false));
 }

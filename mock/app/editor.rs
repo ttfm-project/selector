@@ -1,0 +1,266 @@
+use std::fs;
+use std::io::Read;
+use std::path::Path;
+
+use anyhow::{bail, Result};
+use ttfm::config::ConfirmMode;
+use ttfm::edit::{DataInput, QueryType, WriteOptions};
+use ttfm::types::{ItemId, SType};
+use ttfm::{Item, ItemKind};
+
+use super::{App, Outcome};
+use crate::model::drafts::content_hash;
+use crate::model::open_apps::{
+    launch_external_app, OpenAppPref, ResolvedOpenApp,
+};
+use crate::model::preview::{
+    item_editability, load_full_editable_text, Editability,
+};
+use crate::model::rank_adjust::{apply_edit_rank_boost, now_unix_secs};
+use crate::model::tags::{id_query, item_path, tag_value};
+use crate::ui::dialogs::Prompt;
+
+struct InlineSaveInput {
+    bytes: Vec<u8>,
+}
+
+impl DataInput for InlineSaveInput {
+    fn stdin(&mut self) -> Result<Box<dyn Read + '_>> {
+        bail!("stdin is unused for inline saves")
+    }
+
+    fn check_terminal(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn open_editor(&mut self, _command: &str, file: &Path) -> Result<bool> {
+        fs::write(file, &self.bytes)?;
+        Ok(true)
+    }
+}
+
+fn is_ttfm_managed_text(item: &Item) -> bool {
+    item.item_kind == ItemKind::Item
+        || tag_value(item, SType::Itemfile).is_some()
+}
+
+fn resolve_saved_id(old_id: ItemId, resp: &ttfm::edit::EditResponse) -> ItemId {
+    resp.renumbered
+        .iter()
+        .find(|(from, _)| *from == old_id)
+        .map(|(_, to)| *to)
+        .or_else(|| resp.edited_items.first().copied())
+        .unwrap_or(old_id)
+}
+
+impl App {
+    pub(super) fn flush_active_draft_note(&self) {
+        if let Err(err) = self.list.flush_active_draft() {
+            self.note(err);
+        }
+    }
+
+    pub(super) fn maybe_restore_draft_for_focus(&mut self) {
+        let focused = self.focused_items();
+        let [only] = focused.as_slice() else {
+            self.list.end_inline_edit();
+            return;
+        };
+        if !only.id.is_stored() {
+            self.list.end_inline_edit();
+            return;
+        }
+        let draft = match self.drafts.load(only.id) {
+            Ok(Some(draft)) => draft,
+            Ok(None) => {
+                self.list.end_inline_edit();
+                return;
+            }
+            Err(err) => {
+                self.note(err);
+                self.list.end_inline_edit();
+                return;
+            }
+        };
+        if item_editability(only) != Editability::Editable {
+            self.list.end_inline_edit();
+            return;
+        }
+        let saved = match load_full_editable_text(only) {
+            Ok(text) => text,
+            Err(err) => {
+                self.note(err);
+                self.list.end_inline_edit();
+                return;
+            }
+        };
+        if draft.text == saved {
+            // Remove stale draft matching the saved content.
+            let _ = self.drafts.remove(only.id);
+            self.list.end_inline_edit();
+            return;
+        }
+        self.list.begin_inline_edit(
+            only.id,
+            saved,
+            Some(draft.text),
+            self.drafts.clone(),
+        );
+    }
+
+    pub(super) fn preserve_draft_across_mode_switch(&mut self) {
+        let Some((item_id, _, current)) = self.list.active_editor_text() else {
+            return;
+        };
+        self.flush_active_draft_note();
+        let focused = self.focused_items();
+        let Some(only) = focused.first().filter(|i| i.id == item_id) else {
+            return;
+        };
+        if let Ok(saved) = load_full_editable_text(only) {
+            let restored = (current != saved).then_some(current);
+            self.list.begin_inline_edit(
+                item_id,
+                saved,
+                restored,
+                self.drafts.clone(),
+            );
+        }
+    }
+
+    pub(super) fn start_inline_edit(&mut self) -> Outcome {
+        let focused = self.focused_items();
+        let [only] = focused.as_slice() else {
+            return Ok(());
+        };
+        match item_editability(only) {
+            Editability::Editable => {}
+            Editability::ReadOnly(reason) => return Err(reason),
+            Editability::NotApplicable => {
+                return Err("このアイテムは内蔵エディタで編集できません".into());
+            }
+        }
+        let saved = load_full_editable_text(only)?;
+        let restored = self
+            .drafts
+            .load(only.id)?
+            .map(|d| d.text)
+            .filter(|t| *t != saved);
+        self.list.begin_inline_edit(
+            only.id,
+            saved,
+            restored,
+            self.drafts.clone(),
+        );
+        Ok(())
+    }
+
+    pub(super) fn save_inline_edit(&mut self) -> Outcome {
+        let Some((item_id, base_hash, text)) = self.list.active_editor_text()
+        else {
+            return Ok(());
+        };
+        let focused = self.focused_items();
+        let Some(item) = focused.iter().find(|i| i.id == item_id).cloned()
+        else {
+            return Err("編集対象のアイテムが見つかりません".into());
+        };
+        let current_saved = load_full_editable_text(&item)?;
+        if text == current_saved {
+            self.drafts.remove(item_id)?;
+            self.list.end_inline_edit();
+            self.note("保存する変更はありませんでした");
+            return Ok(());
+        }
+        if content_hash(&current_saved) != base_hash {
+            let answer = self.modal.ask_text(
+                "外部変更の検知",
+                "編集開始後に本体が変更されています。上書き保存しますか？",
+                &["上書き保存"],
+            );
+            if answer.is_none() {
+                return Ok(());
+            }
+        }
+        let target_id = if is_ttfm_managed_text(&item) {
+            let mut prompt = Prompt(&self.modal);
+            let mut input = InlineSaveInput {
+                bytes: text.into_bytes(),
+            };
+            let opts = WriteOptions {
+                confirm: ConfirmMode::Never,
+                text_editor: Some("selector-inline".to_string()),
+                ..WriteOptions::noconfirm()
+            };
+            let resp = self
+                .db
+                .edit_with_data_input(
+                    &id_query(&[item_id]),
+                    Some("itemdata:"),
+                    QueryType::Tag,
+                    opts,
+                    &mut prompt,
+                    &mut input,
+                )
+                .map_err(|e| format!("保存に失敗しました: {e}"))?;
+            resolve_saved_id(item_id, &resp)
+        } else {
+            let path = item_path(&item)
+                .ok_or_else(|| "保存先のパスが見つかりません".to_string())?;
+            // Write in place so inode and hardlinks remain unchanged.
+            fs::write(&path, text.as_bytes())
+                .map_err(|e| format!("ファイルの保存に失敗しました: {e}"))?;
+            item_id
+        };
+        self.drafts.remove(item_id)?;
+        if target_id != item_id {
+            self.drafts.remove(target_id)?;
+        }
+        self.list.end_inline_edit();
+        if let Err(err) =
+            apply_edit_rank_boost(&self.db, &[target_id], now_unix_secs())
+        {
+            self.note(format!("保存しましたがランク更新に失敗しました: {err}"));
+        } else {
+            self.note("保存しました");
+        }
+        self.reload()?;
+        self.focus_on(vec![target_id]);
+        Ok(())
+    }
+
+    pub(super) fn open_focused_with(
+        &mut self,
+        target: ResolvedOpenApp,
+    ) -> Outcome {
+        if target == ResolvedOpenApp::BuiltinEditor {
+            return self.start_inline_edit();
+        }
+        let focused = self.focused_items();
+        let [only] = focused.as_slice() else {
+            return Ok(());
+        };
+        let path = item_path(only)
+            .ok_or_else(|| "開く対象のパスが見つかりません".to_string())?;
+        let note = launch_external_app(&path, &target)?;
+        self.flush_active_draft_note();
+        self.clear_focus();
+        self.note(note);
+        Ok(())
+    }
+
+    pub(super) fn set_open_app_override(
+        &mut self,
+        key: String,
+        pref: Option<OpenAppPref>,
+    ) -> Outcome {
+        let is_clear = pref.is_none();
+        self.ui_prefs.set_open_app_override(key.clone(), pref)?;
+        if is_clear {
+            self.note(format!("{key} の既定関連付けを解除しました"));
+        } else {
+            self.note(format!("{key} の既定関連付けを更新しました"));
+        }
+        Ok(())
+    }
+}

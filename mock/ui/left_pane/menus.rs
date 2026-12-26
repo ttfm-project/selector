@@ -97,8 +97,12 @@ pub fn history_menu(ctx: &Ctx, row: &HistoryRow) -> gtk::Box {
     menu
 }
 
-pub fn home_menu(ctx: &Ctx, home: &HomeRow) -> gtk::Box {
+pub fn home_menu(ctx: &Ctx, home: &HomeRow, expanded: bool) -> gtk::Box {
     let menu = menu_box();
+    if expanded {
+        let edit = Msg::LeftPane(LeftPaneMsg::StartEditHome);
+        menu_item(&menu, ctx, "ホームを編集", edit, true);
+    }
     let current = Msg::LeftPane(LeftPaneMsg::SetHome(home.current.clone()));
     menu_item(&menu, ctx, "現在のクエリを設定", current, !home.active);
     let empty = Msg::LeftPane(LeftPaneMsg::SetHome(String::new()));

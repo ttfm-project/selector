@@ -1,0 +1,7 @@
+@define-color surface_input @theme_base_color;
+@define-color surface_elevated #2b2b2b;
+@define-color surface_elevated_hover #32353a;
+@define-color surface_viewer #161618;
+@define-color fg_elevated #f6f5f4;
+@define-color accent_color #3584e4;
+@define-color danger_color #e01b24;

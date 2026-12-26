@@ -15,6 +15,13 @@ use crate::ui::overlay::{Modal, Panel};
 use crate::ui::side::Side;
 use crate::ui::Ctx;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EditorKeyAction {
+    Save,
+    Redo,
+    Escape,
+}
+
 #[derive(Clone, Debug)]
 pub enum KeyAction {
     Emit(Msg),
@@ -63,6 +70,15 @@ pub(crate) fn should_auto_clear_finder(msg: &Msg) -> bool {
         | Msg::DeleteFocused
         | Msg::FocusItems(_)
         | Msg::ToggleView
+        | Msg::SetViewMenuCollapsed(_)
+        | Msg::SetGridCardSize(_)
+        | Msg::SetListCardSize(_)
+        | Msg::SetItemIconMode(_)
+        | Msg::SetDefaultItemIcon(_, _)
+        | Msg::SetDefaultItemSymbol(_, _)
+        | Msg::SetThumbDisplayMode(_, _)
+        | Msg::SetThumbTextFontSize(_)
+        | Msg::SetListColumns(_)
         | Msg::ToggleTrash
         | Msg::FilesDropped(_)
         | Msg::StageTempItems(_)
@@ -90,6 +106,10 @@ pub(crate) fn should_auto_clear_finder(msg: &Msg) -> bool {
         | Msg::CancelDeletePreview
         | Msg::Escape
         | Msg::CreateTag(_)
+        | Msg::StartEditTag { .. }
+        | Msg::EditSelectedTag
+        | Msg::CommitEditTag { .. }
+        | Msg::TagEditError(_)
         | Msg::MoreTags(_)
         | Msg::SideAdd(_, _)
         | Msg::TagSelectionChanged(_)
@@ -110,9 +130,16 @@ pub(crate) fn should_auto_clear_finder(msg: &Msg) -> bool {
         | Msg::ClearUnpinnedFinder
         | Msg::SetFocusPreviewMode(_, _)
         | Msg::SetFocusTextFontSize(_)
+        | Msg::StartInlineEdit
+        | Msg::SaveInlineEdit
+        | Msg::OpenFocusedWith(_)
+        | Msg::RenameFocusedItem(_)
+        | Msg::SetOpenAppOverride { .. }
         | Msg::Dropped(_, _)
         | Msg::OpenSettings
         | Msg::OpenFirstRun
+        | Msg::OpenCreateMenu { .. }
+        | Msg::CreateNewItem(_)
         | Msg::Refresh => false,
     }
 }
@@ -222,13 +249,24 @@ pub(crate) fn blocked_by_delete_preview(msg: &Msg, in_preview: bool) -> bool {
         | Msg::NextPage
         | Msg::Reload
         | Msg::ToggleView
+        | Msg::SetViewMenuCollapsed(_)
+        | Msg::SetGridCardSize(_)
+        | Msg::SetListCardSize(_)
+        | Msg::SetItemIconMode(_)
+        | Msg::SetDefaultItemIcon(_, _)
+        | Msg::SetDefaultItemSymbol(_, _)
+        | Msg::SetThumbDisplayMode(_, _)
+        | Msg::SetThumbTextFontSize(_)
+        | Msg::SetListColumns(_)
         | Msg::MoreTags(_)
         | Msg::CopyText(_)
         | Msg::CopySelection
         | Msg::SetFocusPreviewMode(_, _)
         | Msg::SetFocusTextFontSize(_)
+        | Msg::OpenFocusedWith(_)
         | Msg::StepFocus(_)
         | Msg::ClearUnpinnedFinder
+        | Msg::TagEditError(_)
         | Msg::Refresh => false,
         Msg::SetQuery(_)
         | Msg::AppendQuery(_, _)
@@ -241,6 +279,9 @@ pub(crate) fn blocked_by_delete_preview(msg: &Msg, in_preview: bool) -> bool {
         | Msg::CommitDraft
         | Msg::DeleteFocused
         | Msg::CreateTag(_)
+        | Msg::StartEditTag { .. }
+        | Msg::EditSelectedTag
+        | Msg::CommitEditTag { .. }
         | Msg::SideAdd(_, _)
         | Msg::TagSelectionChanged(_)
         | Msg::TypeSelectionChanged(_)
@@ -264,6 +305,12 @@ pub(crate) fn blocked_by_delete_preview(msg: &Msg, in_preview: bool) -> bool {
         | Msg::FilesDropped(_)
         | Msg::OpenSettings
         | Msg::OpenFirstRun
+        | Msg::OpenCreateMenu { .. }
+        | Msg::CreateNewItem(_)
+        | Msg::StartInlineEdit
+        | Msg::SaveInlineEdit
+        | Msg::SetOpenAppOverride { .. }
+        | Msg::RenameFocusedItem(_)
         | Msg::LeftPane(_) => true,
     }
 }
@@ -282,10 +329,21 @@ pub(crate) fn blocked_by_focus(msg: &Msg, has_focus: bool) -> bool {
         | Msg::UpdateDraft(_)
         | Msg::CommitDraft
         | Msg::Dropped(_, Zone::Query)
-        | Msg::Dropped(_, Zone::QueryBlock(_)) => true,
+        | Msg::Dropped(_, Zone::QueryBlock(_))
+        | Msg::OpenCreateMenu { .. }
+        | Msg::CreateNewItem(_) => true,
         Msg::SetQuery(_)
         | Msg::AppendQuery(_, _)
         | Msg::ToggleView
+        | Msg::SetViewMenuCollapsed(_)
+        | Msg::SetGridCardSize(_)
+        | Msg::SetListCardSize(_)
+        | Msg::SetItemIconMode(_)
+        | Msg::SetDefaultItemIcon(_, _)
+        | Msg::SetDefaultItemSymbol(_, _)
+        | Msg::SetThumbDisplayMode(_, _)
+        | Msg::SetThumbTextFontSize(_)
+        | Msg::SetListColumns(_)
         | Msg::Reload
         | Msg::NextPage
         | Msg::ClickItem(_)
@@ -301,6 +359,10 @@ pub(crate) fn blocked_by_focus(msg: &Msg, has_focus: bool) -> bool {
         | Msg::Enter
         | Msg::Escape
         | Msg::CreateTag(_)
+        | Msg::StartEditTag { .. }
+        | Msg::EditSelectedTag
+        | Msg::CommitEditTag { .. }
+        | Msg::TagEditError(_)
         | Msg::MoreTags(_)
         | Msg::SideAdd(_, _)
         | Msg::TagSelectionChanged(_)
@@ -329,6 +391,11 @@ pub(crate) fn blocked_by_focus(msg: &Msg, has_focus: bool) -> bool {
         | Msg::ToggleFocusedStagePin
         | Msg::SetFocusPreviewMode(_, _)
         | Msg::SetFocusTextFontSize(_)
+        | Msg::StartInlineEdit
+        | Msg::SaveInlineEdit
+        | Msg::OpenFocusedWith(_)
+        | Msg::RenameFocusedItem(_)
+        | Msg::SetOpenAppOverride { .. }
         | Msg::StepFocus(_)
         | Msg::Dropped(_, _)
         | Msg::FilesDropped(_)
@@ -351,8 +418,14 @@ pub fn key_action(
     let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK)
         && !state.contains(gdk::ModifierType::ALT_MASK);
     let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
+    let no_mods = !state.intersects(
+        gdk::ModifierType::CONTROL_MASK
+            | gdk::ModifierType::SHIFT_MASK
+            | gdk::ModifierType::ALT_MASK,
+    );
     match key {
         gdk::Key::Escape => Some(KeyAction::Emit(Msg::Escape)),
+        gdk::Key::F2 if no_mods => Some(KeyAction::Emit(Msg::EditSelectedTag)),
         gdk::Key::Return | gdk::Key::KP_Enter => {
             Some(KeyAction::Emit(Msg::Enter))
         }
@@ -406,10 +479,39 @@ pub fn focus_key_action(
         match key {
             gdk::Key::Left => return Some(KeyAction::Emit(Msg::StepFocus(-1))),
             gdk::Key::Right => return Some(KeyAction::Emit(Msg::StepFocus(1))),
+            gdk::Key::p | gdk::Key::P => {
+                return Some(KeyAction::Emit(Msg::ToggleFocusedStagePin));
+            }
+            gdk::Key::Delete => {
+                return Some(KeyAction::Emit(Msg::DeleteFocused));
+            }
             _ => {}
         }
     }
     key_action(key, state, typing, overlaid)
+}
+
+pub fn editor_key_action(
+    key: gdk::Key,
+    state: gdk::ModifierType,
+    overlaid: bool,
+) -> Option<EditorKeyAction> {
+    if overlaid {
+        return None;
+    }
+    let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK)
+        && !state.contains(gdk::ModifierType::ALT_MASK);
+    let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
+    match key {
+        gdk::Key::Escape => Some(EditorKeyAction::Escape),
+        gdk::Key::s | gdk::Key::S if ctrl && !shift => {
+            Some(EditorKeyAction::Save)
+        }
+        gdk::Key::y | gdk::Key::Y if ctrl && !shift => {
+            Some(EditorKeyAction::Redo)
+        }
+        _ => None,
+    }
 }
 
 pub(super) fn route_keys(
@@ -429,27 +531,56 @@ pub(super) fn route_keys(
     keys.connect_key_pressed(move |_, key, _, state| {
         let widget = gtk::prelude::GtkWindowExt::focus(&focus);
         let typing = widget.as_ref().is_some_and(|w| w.is::<gtk::Text>());
+        let editable_tv = widget
+            .as_ref()
+            .and_then(|w| w.downcast_ref::<gtk::TextView>())
+            .filter(|tv| tv.is_editable());
         let text_selected = widget
             .as_ref()
             .and_then(|w| w.downcast_ref::<gtk::TextView>())
             .is_some_and(|tv| tv.buffer().has_selection());
         let overlaid = modal.is_open() || ctx.panel.is_open();
         match key {
-            gdk::Key::Escape if modal.is_open() => modal.cancel(),
-            gdk::Key::Escape if ctx.panel.is_open() => ctx.panel.close(),
-            _ => match focus_key_action(
-                key,
-                state,
-                focus_flag.get(),
-                text_selected,
-                typing,
-                overlaid,
-            ) {
-                Some(KeyAction::Emit(msg)) => ctx.tx.emit(msg),
-                None => return glib::Propagation::Proceed,
-            },
+            gdk::Key::Escape if modal.is_open() => {
+                modal.cancel();
+                return glib::Propagation::Stop;
+            }
+            gdk::Key::Escape if ctx.panel.cancel_inline_or_close() => {
+                return glib::Propagation::Stop;
+            }
+            _ => {}
         }
-        glib::Propagation::Stop
+        if let Some(tv) = editable_tv {
+            return match editor_key_action(key, state, overlaid) {
+                Some(EditorKeyAction::Save) => {
+                    ctx.tx.emit(Msg::SaveInlineEdit);
+                    glib::Propagation::Stop
+                }
+                Some(EditorKeyAction::Redo) => {
+                    tv.buffer().redo();
+                    glib::Propagation::Stop
+                }
+                Some(EditorKeyAction::Escape) => {
+                    ctx.tx.emit(Msg::Escape);
+                    glib::Propagation::Stop
+                }
+                None => glib::Propagation::Proceed,
+            };
+        }
+        match focus_key_action(
+            key,
+            state,
+            focus_flag.get(),
+            text_selected,
+            typing,
+            overlaid,
+        ) {
+            Some(KeyAction::Emit(msg)) => {
+                ctx.tx.emit(msg);
+                glib::Propagation::Stop
+            }
+            None => glib::Propagation::Proceed,
+        }
     });
     window.add_controller(keys);
 }

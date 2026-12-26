@@ -206,6 +206,10 @@ impl App {
                 self.favorites.set_pin_set_symbol(i, &raw)
             }
             LeftPaneMsg::DeletePinSet(i) => self.delete_pin_set(i),
+            LeftPaneMsg::StartEditHome => {
+                self.left_pane.start_home_edit();
+                Ok(())
+            }
             LeftPaneMsg::SetHome(query) => self.set_home(&query),
             LeftPaneMsg::TogglePaneFocus(area) => {
                 self.left_pane.toggle_focus(area);

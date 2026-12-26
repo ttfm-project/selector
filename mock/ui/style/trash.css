@@ -1,0 +1,63 @@
+.trash-active {
+    border: 2px solid @danger_color;
+    background-color: rgba(224, 27, 36, 0.18);
+    color: @danger_color;
+}
+.side-trash-button.trash-drop-ready {
+    border: 1.5px solid rgba(224, 27, 36, 0.55);
+    background-color: rgba(224, 27, 36, 0.10);
+    color: #f66151;
+}
+.side-trash-button.trash-drop-ready:drop(active) {
+    border: 2px solid @danger_color;
+    background-color: rgba(224, 27, 36, 0.24);
+    color: #ff7b63;
+}
+.side-trash-button.trash-drop-forbidden .trash-base-icon {
+    opacity: 0.32;
+}
+.trash-forbidden-icon {
+    color: rgba(255, 255, 255, 0.90);
+}
+.delete-preview-bar {
+    padding: 8px 12px;
+    border-radius: 8px;
+    border: 1.5px solid rgba(224, 27, 36, 0.70);
+    background-color: rgba(224, 27, 36, 0.12);
+}
+.delete-preview-icon {
+    color: @danger_color;
+}
+.trash-mode .items-grid > child:selected .item-card {
+    border: 2px solid @danger_color;
+    background-color: rgba(224, 27, 36, 0.16);
+}
+.trash-mode .items-grid > child:selected .item-id-tab {
+    margin: 12px 0 0 12px;
+    border-radius: 8px 0 8px 0;
+    background-image: linear-gradient(
+        rgba(224, 27, 36, 0.16),
+        rgba(224, 27, 36, 0.16)
+    );
+}
+.trash-mode columnview > listview > row:selected {
+    background-color: rgba(224, 27, 36, 0.16);
+}
+.trash-checkbox {
+    min-width: 18px;
+    min-height: 18px;
+    border-radius: 5px;
+    border: 1px solid mix(@theme_fg_color, @theme_base_color, 0.55);
+    background-color: @theme_base_color;
+}
+.trash-checkbox-mark {
+    opacity: 0;
+}
+.trash-checkbox.trash-checkbox-checked {
+    border-color: @danger_color;
+    background-color: @danger_color;
+    color: #ffffff;
+}
+.trash-checkbox.trash-checkbox-checked .trash-checkbox-mark {
+    opacity: 1;
+}

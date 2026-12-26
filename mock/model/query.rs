@@ -11,15 +11,15 @@ pub use self::chips::{
 pub use self::tokens::{
     apply_func_to_block, block_has_parts, blocks, delete_block, invalid_blocks,
     is_blockable, is_func_open, is_operator, is_paren, join_all_and,
-    join_all_diff, join_all_nest, join_all_or, join_and, join_blocks,
-    join_with, normalize_blocks, normalized, operators, part_candidate_query,
-    part_text, partial_type, replace_block_part, validate, wrap_blocks,
-    BlockPart, QueryFunc,
+    join_all_diff, join_all_nest, join_all_or, join_blocks, join_chain_with,
+    join_operands_with, join_with, normalize_blocks, normalize_pasted_query,
+    normalized, operators, part_candidate_query, part_text, partial_type,
+    replace_block_part, validate, wrap_blocks, BlockPart, QueryFunc,
 };
 #[cfg(test)]
 #[allow(unused_imports)]
 pub use self::tokens::{
-    is_open_paren, is_projection_or_nest_expr, join_diff, join_nest,
+    is_open_paren, is_projection_or_nest_expr, join_and, join_diff, join_nest,
 };
 
 pub const STAR_QUERY: &str = "*:*";
@@ -256,8 +256,21 @@ impl QueryBar {
         join_blocks(&tokens)
     }
 
+    #[cfg(test)]
     pub fn appended(&self, operands: &[String]) -> String {
         join_and(self.base(), operands)
+    }
+
+    pub fn appended_with(&self, operator: &str, operands: &[String]) -> String {
+        join_operands_with(self.base(), operator, operands)
+    }
+
+    pub fn appended_chain_with(
+        &self,
+        operator: &str,
+        operands: &[String],
+    ) -> String {
+        join_chain_with(self.base(), operator, operands)
     }
 
     pub fn appended_all(&self, operands: &[String]) -> String {
