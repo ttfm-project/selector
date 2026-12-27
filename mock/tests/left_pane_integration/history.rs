@@ -9,7 +9,7 @@ fn run_history_centered_navigation() {
     let _css = ScopedCss::load();
     let (ctx, overlay, rx) = ctx_with_overlay();
     let seen = listen(rx);
-    let pane = LeftPane::new(&ctx);
+    let pane = LeftPane::new(&ctx.shell(), ctx.db.clone());
     let store = FavoritesStore::detached();
     let mut query = QueryBar::new(STAR_QUERY);
     for i in 0..14 {
@@ -127,7 +127,7 @@ fn run_history_separator_arrows() {
     let mut query = QueryBar::with_history(history, "name:q25").unwrap();
     let (ctx, overlay, rx) = ctx_with_overlay();
     let seen = listen(rx);
-    let pane = LeftPane::new(&ctx);
+    let pane = LeftPane::new(&ctx.shell(), ctx.db.clone());
     pane.show(&FavoritesStore::detached(), &query);
 
     overlay.set_child(Some(&pane.root));
@@ -207,7 +207,7 @@ fn run_history_dedup_ui() {
     let history = HistoryStore::open_tail(dir.to_path_buf(), 2).unwrap();
     let mut query = QueryBar::with_history(history, "name:q01").unwrap();
     let (ctx, overlay, _rx) = ctx_with_overlay();
-    let pane = LeftPane::new(&ctx);
+    let pane = LeftPane::new(&ctx.shell(), ctx.db.clone());
     pane.show(&FavoritesStore::detached(), &query);
 
     overlay.set_child(Some(&pane.root));
@@ -293,14 +293,15 @@ fn run_history_icon_without_favoriting() {
     assert!(query.submit("status:wip").unwrap());
     let (ctx, overlay, rx) = ctx_with_overlay();
     let seen = listen(rx);
-    let pane = LeftPane::new(&ctx);
+    let pane = LeftPane::new(&ctx.shell(), ctx.db.clone());
     pane.show(&store, &query);
 
     overlay.set_child(Some(&pane.root));
     let _win = crate::test_window(600, 480, &overlay);
     wait_for_height(&pane.root.last_child().unwrap());
 
-    let menu = history_menu(&ctx, &history_row("status:wip", false, false));
+    let menu =
+        history_menu(&ctx.shell(), &history_row("status:wip", false, false));
     let expected = state(&[
         ("お気に入りに登録", true),
         ("ピン留めする", true),
@@ -381,7 +382,7 @@ fn theme_css(rgb: &str) -> ScopedCss {
 fn run_identicon_theme_color() {
     let _css1 = theme_css("25, 50, 75");
     let (ctx, overlay, _rx) = ctx_with_overlay();
-    let pane = LeftPane::new(&ctx);
+    let pane = LeftPane::new(&ctx.shell(), ctx.db.clone());
     let store = FavoritesStore::detached();
     let query = QueryBar::new(STAR_QUERY);
     pane.show(&store, &query);

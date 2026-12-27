@@ -16,29 +16,30 @@ use super::helpers::{
     descendants, drain, listen, named, pump_once, AlwaysConfirm,
 };
 use crate::app::{key_action, KeyAction, Msg};
-use crate::model::db::{Db, TagCursor, TagFilter, TypeMatch, TAG_PAGE};
-use crate::model::tags::{
+use crate::browser::Items;
+use crate::domain::db::{Db, TagCursor, TagFilter, TypeMatch, TAG_PAGE};
+use crate::domain::tags::{
     build_replace_old_query, can_untag, id_query, item_all_tags, item_path,
     item_title, parse_tag, tag_text,
 };
+use crate::inspector::{Side, TagList};
+use crate::kit::dnd::Origin as DndOrigin;
+use crate::kit::overlay::Panel;
+use crate::kit::{build_tag_menu, build_tag_menu_readonly, UiShell};
 use crate::test_support::TempHome;
-use crate::ui::dnd::Origin as DndOrigin;
-use crate::ui::items::Items;
-use crate::ui::overlay::Panel;
-use crate::ui::side::{Side, TagList};
-use crate::ui::{build_tag_menu, build_tag_menu_readonly, Ctx};
 
-fn setup_side(db: Rc<Db>) -> (Side, gtk::Overlay, Rc<RefCell<Vec<Msg>>>, Ctx) {
+fn setup_side(
+    db: Rc<Db>,
+) -> (Side, gtk::Overlay, Rc<RefCell<Vec<Msg>>>, (UiShell, Rc<Db>)) {
     let (tx, rx) = relm4::channel::<Msg>();
     let overlay = gtk::Overlay::new();
-    let ctx = Ctx {
+    let shell = UiShell {
         tx,
-        db,
         panel: Panel::new(&overlay),
     };
-    let side = Side::new(&ctx);
+    let side = Side::new(&shell, db.clone(), db.clone());
     overlay.set_child(Some(&side.inspector));
-    (side, overlay, listen(rx), ctx)
+    (side, overlay, listen(rx), (shell, db))
 }
 
 fn menu_labels(menu: &gtk::Box) -> Vec<String> {
@@ -113,7 +114,7 @@ fn itemfile_path_resolves_for_preview_and_thumbnail() {
         let img_path = dir.join("housed.png");
         fs::write(
             &img_path,
-            crate::model::db::sample_file_bytes("photos/cat.png"),
+            crate::domain::db::sample_file_bytes("photos/cat.png"),
         )
         .unwrap();
 
@@ -129,15 +130,14 @@ fn itemfile_path_resolves_for_preview_and_thumbnail() {
         let db = Db::shared_samples();
         let (tx, _rx) = relm4::channel::<Msg>();
         let overlay = gtk::Overlay::new();
-        let ctx = Ctx {
+        let shell = UiShell {
             tx,
-            db,
             panel: Panel::new(&overlay),
         };
-        let items = Items::new(&ctx);
+        let items = Items::new(&shell, db.clone());
         overlay.set_child(Some(&items.root));
         let _win = crate::test_window(900, 620, &overlay);
-        items.show(false, false, &[item], Some(false), None);
+        items.show(false, false, &[item], Some(false), &[], None);
         pump_once();
 
         let pics: Vec<_> = descendants(items.root.upcast_ref())
@@ -281,7 +281,7 @@ fn inline_tag_edit_focuses_label_moves_to_type_and_completes() {
             .downcast::<gtk::Entry>()
             .unwrap();
         assert!(crate::pump_until(Duration::from_millis(400), || {
-            crate::ui::focused_within(&label_entry)
+            crate::kit::focused_within(&label_entry)
                 && chip.width() > 0
                 && label_entry.width() > 0
         }));
@@ -322,17 +322,17 @@ fn inline_tag_edit_focuses_label_moves_to_type_and_completes() {
             gdk::ModifierType::SHIFT_MASK,
         );
         assert!(crate::pump_until(Duration::from_millis(200), || {
-            crate::ui::focused_within(&type_entry)
+            crate::kit::focused_within(&type_entry)
         }));
 
         press_entry_key(&type_entry, gdk::Key::Tab, gdk::ModifierType::empty());
         assert!(crate::pump_until(Duration::from_millis(200), || {
-            crate::ui::focused_within(&label_entry)
+            crate::kit::focused_within(&label_entry)
         }));
 
         emit_primary_click(&type_entry);
         assert!(crate::pump_until(Duration::from_millis(200), || {
-            crate::ui::focused_within(&type_entry)
+            crate::kit::focused_within(&type_entry)
         }));
 
         type_entry.set_text("project");
@@ -385,8 +385,8 @@ fn dice_symbolic_svg_is_single_evenodd_path_without_stroke() {
     }
 
     crate::on_gtk_thread(|| {
-        crate::ui::install_default_icon_theme();
-        let img = crate::ui::resource_icon_image(
+        crate::kit::install_default_icon_theme();
+        let img = crate::kit::resource_icon_image(
             "dice-symbolic.svg",
             "side-random-icon",
             15,
@@ -518,8 +518,8 @@ fn right_pane_tag_chips_mark_editable_and_unremovable_states() {
             ],
             1,
         );
+        side.show_tags_tab();
         side.load_more(TagList::User);
-        side.load_more(TagList::System);
         pump_once();
 
         let find_in = |parent: &gtk::Widget, prefix: &str| -> gtk::Widget {
@@ -560,10 +560,13 @@ fn right_pane_tag_chips_mark_editable_and_unremovable_states() {
         assert!(att_size.has_css_class("tag-chip-forbidden"));
         assert!(!att_size.has_css_class("tag-chip"));
 
-        let sys_exp = named(&side.inspector, "system-tags-expander");
-        let lib_meta = find_in(&sys_exp, "tag:*");
+        side.apply_finder_filter("tag:*");
+        pump_once();
+        let lib_meta = find_in(insp, "tag:*");
         assert!(lib_meta.has_css_class("tag-chip-forbidden"));
 
+        side.apply_finder_filter("status:");
+        pump_once();
         let lib_user = find_in(insp, "status:");
         assert!(lib_user.has_css_class("tag-chip"));
         assert!(!lib_user.has_css_class("tag-chip-unremovable"));
@@ -571,13 +574,13 @@ fn right_pane_tag_chips_mark_editable_and_unremovable_states() {
 
         side.apply_finder_filter("item_kind:");
         pump_once();
-        let lib_kind = find_in(&sys_exp, "item_kind:");
+        let lib_kind = find_in(insp, "item_kind:");
         assert!(lib_kind.has_css_class("tag-chip-forbidden"));
         assert!(!lib_kind.has_css_class("tag-chip"));
 
         side.apply_finder_filter("rank:");
         pump_once();
-        let lib_rank = find_in(&sys_exp, "rank:");
+        let lib_rank = find_in(insp, "rank:");
         assert!(lib_rank.has_css_class("tag-chip"));
         assert!(lib_rank.has_css_class("tag-chip-unremovable"));
         assert!(!lib_rank.has_css_class("tag-chip-forbidden"));
@@ -678,7 +681,7 @@ fn inline_tag_edit_cancel_via_panel_escape_path_does_not_reenter_borrow() {
     crate::on_gtk_thread(|| {
         let _css = super::helpers::ScopedCss::load();
         let db = Db::shared_samples();
-        let (side, overlay, _, ctx) = setup_side(db);
+        let (side, overlay, _, (shell, _db)) = setup_side(db);
         let _win = crate::test_window(420, 640, &overlay);
 
         let status_todo = parse_tag("status:todo").unwrap();
@@ -691,12 +694,12 @@ fn inline_tag_edit_cancel_via_panel_escape_path_does_not_reenter_borrow() {
             .into_iter()
             .any(|w| w.has_css_class("tag-chip-editing") && w.is_visible()));
 
-        assert!(ctx.panel.cancel_inline_or_close());
+        assert!(shell.panel.cancel_inline_or_close());
         pump_once();
         assert!(!descendants(side.inspector.upcast_ref())
             .into_iter()
             .any(|w| w.has_css_class("tag-chip-editing") && w.is_visible()));
-        assert!(!ctx.panel.is_open());
-        assert!(!ctx.panel.cancel_inline_or_close());
+        assert!(!shell.panel.is_open());
+        assert!(!shell.panel.cancel_inline_or_close());
     });
 }

@@ -14,29 +14,28 @@ use super::helpers::{
     descendants, drain, has_named, listen, named, pump_layout, pump_once,
 };
 use crate::app::{LeftPaneMsg, Msg};
-use crate::model::db::Db;
-use crate::model::favorites::FavoritesStore;
-use crate::model::ui_prefs::UiPrefsStore;
-use crate::model::view_prefs::{
+use crate::browser::prefs::{
     CardSize, DefaultItemIcon, DefaultItemKind, ItemIconMode, ThumbDisplayMode,
     ThumbItemKind,
 };
+use crate::browser::Items;
+use crate::domain::db::Db;
+use crate::domain::prefs::UiPrefsStore;
+use crate::kit::overlay::Panel;
+use crate::kit::UiShell;
+use crate::navigation::favorites::FavoritesStore;
+use crate::query_bar::Bar;
 use crate::test_support::TempHome;
-use crate::ui::bar::Bar;
-use crate::ui::items::Items;
-use crate::ui::overlay::Panel;
-use crate::ui::Ctx;
 
 fn setup_items() -> (Items, gtk::Overlay, Rc<RefCell<Vec<Msg>>>, Rc<Db>) {
     let db = Db::shared_samples();
     let (tx, rx) = relm4::channel::<Msg>();
     let overlay = gtk::Overlay::new();
-    let ctx = Ctx {
+    let shell = UiShell {
         tx,
-        db: db.clone(),
         panel: Panel::new(&overlay),
     };
-    let items = Items::new(&ctx);
+    let items = Items::new(&shell, db.clone());
     overlay.set_child(Some(&items.root));
     (items, overlay, listen(rx), db)
 }
@@ -104,12 +103,11 @@ fn header_bar_omits_view_toggle_and_center_menu_controls_view_and_sizes() {
         let db = Db::shared_samples();
         let (tx, rx) = relm4::channel::<Msg>();
         let overlay = gtk::Overlay::new();
-        let ctx = Ctx {
+        let shell = UiShell {
             tx,
-            db,
             panel: Panel::new(&overlay),
         };
-        let bar = Bar::new(&ctx);
+        let bar = Bar::new(&shell, db.clone());
         let bar_msgs = listen(rx);
         let _ = &bar_msgs;
         let has_view_icon = descendants(bar.header.upcast_ref())
@@ -130,7 +128,7 @@ fn header_bar_omits_view_toggle_and_center_menu_controls_view_and_sizes() {
         let _css = super::helpers::ScopedCss::load();
         let (items, ov, seen, _) = setup_items();
         let _win = crate::test_window(900, 620, &ov);
-        items.show(false, false, &[], None, None);
+        items.show(false, false, &[], None, &[], None);
         pump_layout();
 
         let menu = named(&items.root, "items-view-menu");
@@ -206,7 +204,7 @@ fn header_bar_omits_view_toggle_and_center_menu_controls_view_and_sizes() {
 
         items.set_grid_size(CardSize::Thumb2);
         items.set_list_size(CardSize::IconMedium);
-        items.show(true, false, &[], None, None);
+        items.show(true, false, &[], None, &[], None);
         pump_layout();
         assert_eq!(slider.adjustment().upper() as usize, 7);
         assert_eq!(slider.value() as usize, 1);
@@ -230,7 +228,7 @@ fn header_bar_omits_view_toggle_and_center_menu_controls_view_and_sizes() {
             .iter()
             .any(|m| matches!(m, Msg::SetListCardSize(CardSize::Thumb4))));
 
-        items.show(false, false, &[], None, None);
+        items.show(false, false, &[], None, &[], None);
         pump_layout();
         assert_eq!(slider.adjustment().upper() as usize, 8);
         assert_eq!(slider.value() as usize, 7);
@@ -303,7 +301,7 @@ fn view_menu_toggles_manually_at_fixed_right_position_without_overlap() {
         let mut res = db.items("*:*").unwrap();
         res.truncate(100);
         items.set_items(&res, false);
-        items.show(false, false, &[], None, None);
+        items.show(false, false, &[], None, &[], None);
         pump_once();
 
         let menu = named(&items.root, "items-view-menu");
@@ -483,7 +481,7 @@ fn card_tag_icons_follow_size_limits_and_sync_with_favorites() {
         }
         items.set_items(std::slice::from_ref(&item), false);
         items.set_grid_size(CardSize::IconLarge);
-        items.show(false, false, &[], None, None);
+        items.show(false, false, &[], None, &[], None);
         pump_once();
 
         let card = find_card(&items.root, item.id);
@@ -605,7 +603,7 @@ fn thumbnails_load_serially_for_image_text_note_dir_without_upscaling() {
             false,
         );
         items.set_grid_size(CardSize::Thumb6);
-        items.show(false, false, &[], None, None);
+        items.show(false, false, &[], None, &[], None);
 
         let ready = crate::pump_until(Duration::from_secs(2), || {
             let c1 = find_card(&items.root, img_item.id);
@@ -647,7 +645,7 @@ fn thumbnails_load_serially_for_image_text_note_dir_without_upscaling() {
         assert!(upsized, "larger card size must decode higher resolution");
 
         items.set_list_size(CardSize::Thumb4);
-        items.show(true, false, &[], None, None);
+        items.show(true, false, &[], None, &[], None);
         let list_ready = crate::pump_until(Duration::from_secs(2), || {
             let col = named(&items.root, "items-column-view");
             descendants(&col)
@@ -672,7 +670,7 @@ fn list_view_supports_custom_type_columns() {
             "status".into(),
             "size".into(),
         ]);
-        items.show(true, false, &[], None, None);
+        items.show(true, false, &[], None, &[], None);
         pump_once();
 
         let col_view = named(&items.root, "items-column-view")
@@ -755,7 +753,7 @@ fn item_cards_keep_uniform_size_across_long_text_dir_image_and_untagged() {
         ];
         items.set_items(&all, false);
         items.set_grid_size(CardSize::Thumb6);
-        items.show(false, false, &[], None, None);
+        items.show(false, false, &[], None, &[], None);
 
         let ready = crate::pump_until(Duration::from_secs(2), || {
             let c1 = find_card(&items.root, img_item.id);
@@ -810,7 +808,7 @@ fn icon_small_cards_omit_title_and_show_name_tooltip() {
         let _win = crate::test_window(900, 620, &ov);
         items.set_grid_size(CardSize::IconSmall);
         items.set_items(&[short_item.clone(), long_item.clone()], false);
-        items.show(false, false, &[], None, None);
+        items.show(false, false, &[], None, &[], None);
         assert!(crate::pump_until(Duration::from_secs(2), || {
             find_card(&items.root, short_item.id).width() > 0
                 && find_card(&items.root, long_item.id).width() > 0
@@ -843,7 +841,7 @@ fn ctrl_wheel_steps_item_size_continuously_and_inverts_in_list_mode() {
     crate::on_gtk_thread(|| {
         let (items, ov, seen, _) = setup_items();
         let _win = crate::test_window(900, 620, &ov);
-        items.show(false, false, &[], None, None);
+        items.show(false, false, &[], None, &[], None);
         pump_once();
 
         let stack = named(&items.root, "items-view-stack");
@@ -951,20 +949,25 @@ fn text_thumbnail_increases_visible_lines_when_card_grows() {
         let _win = crate::test_window(900, 620, &ov);
         items.set_items(std::slice::from_ref(&txt_item), false);
         items.set_grid_size(CardSize::Thumb6);
-        items.show(false, false, &[], None, None);
+        items.show(false, false, &[], None, &[], None);
 
         assert!(crate::pump_until(Duration::from_secs(2), || {
             let card = find_card(&items.root, txt_item.id);
             !find_class(&card, "thumb-text-line").is_empty()
         }));
-        let small_lines =
-            find_class(&find_card(&items.root, txt_item.id), "thumb-text-line")
-                .len();
+        let text_line_count = |root: &gtk::Widget| -> usize {
+            find_class(root, "thumb-text-line")
+                .first()
+                .and_then(|w| w.downcast_ref::<gtk::Label>())
+                .map(|lbl| lbl.text().lines().count())
+                .unwrap_or(0)
+        };
+        let small_lines = text_line_count(&find_card(&items.root, txt_item.id));
 
         items.set_grid_size(CardSize::Thumb1);
         assert!(crate::pump_until(Duration::from_secs(2), || {
             let card = find_card(&items.root, txt_item.id);
-            find_class(&card, "thumb-text-line").len() > small_lines
+            text_line_count(&card) > small_lines
         }));
     });
 }
@@ -1002,7 +1005,7 @@ fn item_card_context_menu_switches_icon_mode_with_left_indicator() {
             false,
         );
         items.set_grid_size(CardSize::IconLarge);
-        items.show(false, false, &[], None, None);
+        items.show(false, false, &[], None, &[], None);
         pump_once();
 
         // Normal item right-click menu omits "削除" and shows icon actions.
@@ -1191,7 +1194,7 @@ fn item_card_context_menu_switches_icon_mode_with_left_indicator() {
             Some("text-x-generic-symbolic")
         );
 
-        items.show(true, false, &[], None, None);
+        items.show(true, false, &[], None, &[], None);
         let has_list_icons = crate::pump_until(Duration::from_secs(2), || {
             let col_view = named(&items.root, "items-column-view");
             let labels: Vec<String> = find_class(&col_view, "item-main-icon")
@@ -1221,8 +1224,8 @@ fn thumb_size_context_menu_switches_per_kind_display_type_between_thumb_and_icon
 
         let img_item = file_item(501, &dir.to_string_lossy(), "cat.png", false);
         let txt_item = file_item(502, &dir.to_string_lossy(), "main.rs", false);
-        let tag_item = crate::model::tags::virtual_tag_item(
-            &crate::model::tags::parse_tag("status:todo").unwrap(),
+        let tag_item = crate::focus::model::virtual_tag_item(
+            &crate::domain::tags::parse_tag("status:todo").unwrap(),
         );
 
         let (items, ov, seen, _) = setup_items();
@@ -1232,7 +1235,7 @@ fn thumb_size_context_menu_switches_per_kind_display_type_between_thumb_and_icon
             false,
         );
         items.set_grid_size(CardSize::IconLarge);
-        items.show(false, false, &[], None, None);
+        items.show(false, false, &[], None, &[], None);
         pump_layout();
 
         // Non-thumbnail size must omit display-type submenu.
@@ -1325,7 +1328,7 @@ fn thumb_size_context_menu_switches_per_kind_display_type_between_thumb_and_icon
 
         // List view at thumbnail size also shows display-type menu.
         items.set_list_size(CardSize::Thumb4);
-        items.show(true, false, &[], None, None);
+        items.show(true, false, &[], None, &[], None);
         assert!(crate::pump_until(Duration::from_secs(2), || {
             descendants(&named(&items.root, "items-column-view"))
                 .into_iter()
@@ -1365,7 +1368,7 @@ fn item_card_id_tab_shows_all_sizes_copies_and_omits_prefix() {
             file_item(Origin::File.block_lo() + 42, "/tmp", "doc.txt", false);
         items.set_items(std::slice::from_ref(&item), false);
         items.set_grid_size(CardSize::IconLarge);
-        items.show(false, false, &[], None, None);
+        items.show(false, false, &[], None, &[], None);
         pump_once();
 
         let card = find_card(&items.root, item.id);
@@ -1534,24 +1537,6 @@ fn item_card_id_tab_shows_all_sizes_copies_and_omits_prefix() {
     });
 }
 
-fn label_abs_font_px(lbl: &gtk::Label) -> Option<i32> {
-    let attrs = lbl.attributes()?;
-    let mut found = None;
-    let mut iter = attrs.iterator();
-    loop {
-        if let Some(attr) = iter.get(gtk::pango::AttrType::AbsoluteSize) {
-            if let Some(size) = attr.downcast_ref::<gtk::pango::AttrSize>() {
-                found = Some(size.size() / gtk::pango::SCALE);
-                break;
-            }
-        }
-        if !iter.next_style_change() {
-            break;
-        }
-    }
-    found
-}
-
 #[test]
 fn view_menu_thumb_text_font_controls_visibility_persist_and_render() {
     crate::on_gtk_thread(|| {
@@ -1561,7 +1546,9 @@ fn view_menu_thumb_text_font_controls_visibility_persist_and_render() {
             .map(|i| format!("line {i}: text thumbnail font check\n"))
             .collect();
         fs::write(dir.join("notes.txt"), body).unwrap();
+        write_solid_png(&dir.join("pic.png"), 64, 64);
         let txt = file_item(501, &dir_str, "notes.txt", false);
+        let img = file_item(502, &dir_str, "pic.png", false);
 
         let mut prefs = UiPrefsStore::load(dir.to_path_buf()).unwrap();
         assert_eq!(prefs.data.thumb_text_font_size, 12);
@@ -1576,8 +1563,8 @@ fn view_menu_thumb_text_font_controls_visibility_persist_and_render() {
         let _css = super::helpers::ScopedCss::load();
         let (items, ov, seen, _) = setup_items();
         let _win = crate::test_window(900, 620, &ov);
-        items.set_items(&[txt.clone()], false);
-        items.show(false, false, &[], None, None);
+        items.set_items(&[txt.clone(), img.clone()], false);
+        items.show(false, false, &[], None, &[], None);
         pump_once();
 
         let font_box = named(&items.root, "items-thumb-font-box");
@@ -1590,13 +1577,13 @@ fn view_menu_thumb_text_font_controls_visibility_persist_and_render() {
 
         // Hidden in icon sizes (grid and list).
         assert!(!font_box.is_visible());
-        items.show(true, false, &[], None, None);
+        items.show(true, false, &[], None, &[], None);
         assert!(!font_box.is_visible());
 
         // Visible in thumbnail sizes (list and grid).
         items.set_list_size(CardSize::Thumb4);
         assert!(font_box.is_visible());
-        items.show(false, false, &[], None, None);
+        items.show(false, false, &[], None, &[], None);
         items.set_grid_size(CardSize::Thumb4);
         assert!(font_box.is_visible());
         assert!(dec.is_sensitive());
@@ -1605,7 +1592,16 @@ fn view_menu_thumb_text_font_controls_visibility_persist_and_render() {
         assert!(crate::pump_until(Duration::from_secs(2), || {
             !find_class(&find_card(&items.root, txt.id), "thumb-text-line")
                 .is_empty()
+                && descendants(&find_card(&items.root, img.id))
+                    .into_iter()
+                    .any(|w| w.downcast::<gtk::Picture>().is_ok())
         }));
+        let pic_before = descendants(&find_card(&items.root, img.id))
+            .into_iter()
+            .find_map(|w| w.downcast::<gtk::Picture>().ok())
+            .expect("image card must render a Picture");
+        let paintable_before = pic_before.paintable();
+        assert!(paintable_before.is_some());
 
         drain(&seen);
         inc.emit_clicked();
@@ -1621,19 +1617,25 @@ fn view_menu_thumb_text_font_controls_visibility_persist_and_render() {
             .iter()
             .any(|m| matches!(m, Msg::SetThumbTextFontSize(11))));
 
+        let text_line_count = |root: &gtk::Widget| -> usize {
+            find_class(root, "thumb-text-line")
+                .first()
+                .and_then(|w| w.downcast_ref::<gtk::Label>())
+                .map(|lbl| lbl.text().lines().count())
+                .unwrap_or(0)
+        };
+
         // Boundary sensitivity at 6px and 24px.
         items.set_thumb_text_font_size(6);
         assert!(!dec.is_sensitive());
         assert!(inc.is_sensitive());
         assert!(crate::pump_until(Duration::from_secs(2), || {
-            find_class(&find_card(&items.root, txt.id), "thumb-text-line")
+            find_class(&find_card(&items.root, txt.id), "thumb-text-preview")
                 .first()
-                .and_then(|w| w.downcast_ref::<gtk::Label>())
-                .and_then(label_abs_font_px)
-                == Some(6)
+                .is_some_and(|w| w.has_css_class("thumb-font-6"))
         }));
         let card_small = find_card(&items.root, txt.id);
-        let lines_small = find_class(&card_small, "thumb-text-line").len();
+        let lines_small = text_line_count(&card_small);
         let frame_small = find_class(&card_small, "thumb-frame").pop().unwrap();
         let h_small = frame_small.measure(gtk::Orientation::Vertical, -1).1;
 
@@ -1641,16 +1643,20 @@ fn view_menu_thumb_text_font_controls_visibility_persist_and_render() {
         assert!(dec.is_sensitive());
         assert!(!inc.is_sensitive());
         assert!(crate::pump_until(Duration::from_secs(2), || {
-            find_class(&find_card(&items.root, txt.id), "thumb-text-line")
+            find_class(&find_card(&items.root, txt.id), "thumb-text-preview")
                 .first()
-                .and_then(|w| w.downcast_ref::<gtk::Label>())
-                .and_then(label_abs_font_px)
-                == Some(24)
+                .is_some_and(|w| w.has_css_class("thumb-font-24"))
         }));
         let card_large = find_card(&items.root, txt.id);
-        let lines_large = find_class(&card_large, "thumb-text-line").len();
+        let lines_large = text_line_count(&card_large);
         let frame_large = find_class(&card_large, "thumb-frame").pop().unwrap();
         let h_large = frame_large.measure(gtk::Orientation::Vertical, -1).1;
+
+        let pic_after = descendants(&find_card(&items.root, img.id))
+            .into_iter()
+            .find_map(|w| w.downcast::<gtk::Picture>().ok())
+            .expect("image card must keep its Picture");
+        assert_eq!(paintable_before, pic_after.paintable());
 
         assert!(
             lines_small > lines_large,
@@ -1671,7 +1677,7 @@ fn list_view_name_column_does_not_expand_and_supports_thumb2() {
         items.set_items(&rows, false);
         items.set_list_size(CardSize::IconSmall);
         items.set_view_menu_collapsed(true);
-        items.show(true, false, &[], None, None);
+        items.show(true, false, &[], None, &[], None);
         assert!(crate::pump_until(Duration::from_secs(2), || {
             !find_class(&items.root, "item-row").is_empty()
         }));
@@ -1688,10 +1694,20 @@ fn list_view_name_column_does_not_expand_and_supports_thumb2() {
             .unwrap();
         let cols = col_view.columns();
         let n_cols = cols.n_items();
-        assert!(n_cols >= 2);
+        assert!(n_cols >= 3);
+        let media_col = cols
+            .item(0)
+            .and_downcast::<gtk::ColumnViewColumn>()
+            .unwrap();
+        assert!(media_col.id().is_none());
+        assert_eq!(media_col.title().as_deref(), Some("❖"));
+        assert!(!media_col.expands());
+        assert!(!media_col.is_resizable());
+        assert!(media_col.sorter().is_none());
+        assert!(media_col.fixed_width() > 0);
         let mut name_fixed = None;
         let mut parentdir_fixed = None;
-        for idx in 0..n_cols - 1 {
+        for idx in 1..n_cols - 1 {
             let col = cols
                 .item(idx)
                 .and_downcast::<gtk::ColumnViewColumn>()
@@ -1743,6 +1759,46 @@ fn list_view_name_column_does_not_expand_and_supports_thumb2() {
             btn_bounds.y() <= 16.0,
             "cols_btn should sit on header row: {btn_bounds:?}"
         );
+        let mut header_h = 0.0_f32;
+        let mut child = col_view.first_child();
+        while let Some(w) = child {
+            if w.css_name() == "header" {
+                header_h = w.height() as f32;
+                break;
+            }
+            child = w.next_sibling();
+        }
+        if header_h > 0.0 {
+            assert!(
+                btn_bounds.y() + btn_bounds.height() <= header_h - 0.5,
+                "cols_btn must not overlap bottom border: btn={btn_bounds:?} header_h={header_h}"
+            );
+        }
+
+        // Opening the columns menu aligns its right edge to the button (leftward).
+        cols_btn
+            .clone()
+            .downcast::<gtk::Button>()
+            .unwrap()
+            .emit_clicked();
+        pump_once();
+        let panel_box = find_class(&ov, "list-columns-panel")
+            .into_iter()
+            .next()
+            .expect("columns panel must open");
+        let btn_in_ov = cols_btn.compute_bounds(&ov).unwrap();
+        let panel_in_ov = panel_box.compute_bounds(&ov).unwrap();
+        assert!(
+            panel_in_ov.x() + panel_in_ov.width()
+                <= btn_in_ov.x() + btn_in_ov.width() + 2.0,
+            "columns menu must open leftward: panel={panel_in_ov:?} btn={btn_in_ov:?}"
+        );
+        cols_btn
+            .clone()
+            .downcast::<gtk::Button>()
+            .unwrap()
+            .emit_clicked();
+        pump_once();
 
         items.set_list_size(CardSize::Thumb3);
         assert!(crate::pump_until(Duration::from_secs(2), || {
@@ -1820,7 +1876,7 @@ fn list_view_column_width_persistence_and_reset_menus() {
 
         let rows = db.items("name:README.md | name:cat.png").unwrap();
         items.set_items(&rows, false);
-        items.show(true, false, &[], None, None);
+        items.show(true, false, &[], None, &[], None);
         pump_once();
 
         let col_view = named(&items.root, "items-column-view")
@@ -1837,13 +1893,18 @@ fn list_view_column_width_persistence_and_reset_menus() {
         assert_eq!(column_fixed_width(&col_view, "parentdir"), 320);
         assert_eq!(column_fixed_width(&col_view, "name"), auto_name);
 
-        // Right-click trailing spacer (index 4): no reset menu.
-        right_click_column_header(&col_view, 4);
+        // Right-click leading ❖ column (index 0): no reset menu.
+        right_click_column_header(&col_view, 0);
         pump_once();
         assert!(!has_named(&ov, "col-reset-width-btn"));
 
-        // Right-click parentdir (index 3): reset button sensitive.
-        right_click_column_header(&col_view, 3);
+        // Right-click trailing spacer (index 5): no reset menu.
+        right_click_column_header(&col_view, 5);
+        pump_once();
+        assert!(!has_named(&ov, "col-reset-width-btn"));
+
+        // Right-click parentdir (index 4): reset button sensitive.
+        right_click_column_header(&col_view, 4);
         pump_once();
         let reset_btn = named(&ov, "col-reset-width-btn")
             .downcast::<gtk::Button>()
@@ -1855,8 +1916,8 @@ fn list_view_column_width_persistence_and_reset_menus() {
             matches!(m, Msg::SetListColumnWidth(id, None) if id == "parentdir")
         }));
 
-        // Right-click name (index 0): reset button insensitive.
-        right_click_column_header(&col_view, 0);
+        // Right-click name (index 1): reset button insensitive.
+        right_click_column_header(&col_view, 1);
         pump_once();
         let reset_btn = named(&ov, "col-reset-width-btn")
             .downcast::<gtk::Button>()
@@ -1911,7 +1972,7 @@ fn list_view_auto_expands_caps_wraps_and_clicks_non_thumb_name_area() {
 
         items.set_list_size(CardSize::IconSmall);
         items.set_items(&[item.clone()], false);
-        items.show(true, false, &[], None, None);
+        items.show(true, false, &[], None, &[], None);
         pump_layout();
 
         let col_view = named(&items.root, "items-column-view")
@@ -1920,14 +1981,31 @@ fn list_view_auto_expands_caps_wraps_and_clicks_non_thumb_name_area() {
         let parentdir_w = column_fixed_width(&col_view, "parentdir");
         assert_eq!(
             parentdir_w,
-            20 + crate::model::view_prefs::OTHER_AUTO_COL_MAX_PX + 4,
+            20 + crate::browser::prefs::OTHER_AUTO_COL_MAX_PX + 4,
             "long parentdir must auto-expand up to cap"
         );
 
+        let media_row = find_class(&col_view, "item-media-row")
+            .into_iter()
+            .find(|w| w.widget_name() == item.id.to_string())
+            .expect("media row must exist");
+        assert!(
+            descendants(&media_row)
+                .into_iter()
+                .any(|w| w.widget_name() == "item-main-icon"),
+            "media cell must contain icon"
+        );
         let name_row = find_class(&col_view, "item-row")
             .into_iter()
             .find(|w| w.widget_name() == item.id.to_string())
             .expect("name row must exist");
+        assert!(
+            !descendants(&name_row)
+                .into_iter()
+                .any(|w| w.widget_name() == "item-main-icon"
+                    || w.has_css_class("thumb-frame")),
+            "name cell must not contain icon or thumbnail"
+        );
         let name_lbl = descendants(&name_row)
             .into_iter()
             .find_map(|w| w.downcast::<gtk::Label>().ok())
@@ -1937,10 +2015,26 @@ fn list_view_auto_expands_caps_wraps_and_clicks_non_thumb_name_area() {
 
         items.set_list_size(CardSize::Thumb6);
         pump_layout();
+        let media_row = find_class(&col_view, "item-media-row")
+            .into_iter()
+            .find(|w| w.widget_name() == item.id.to_string())
+            .expect("media row must exist after Thumb6");
+        assert!(
+            descendants(&media_row)
+                .into_iter()
+                .any(|w| w.has_css_class("thumb-frame")),
+            "media cell must contain thumb-frame at Thumb6"
+        );
         let name_row = find_class(&col_view, "item-row")
             .into_iter()
             .find(|w| w.widget_name() == item.id.to_string())
             .expect("name row must exist after Thumb6");
+        assert!(
+            !descendants(&name_row)
+                .into_iter()
+                .any(|w| w.has_css_class("thumb-frame")),
+            "name cell must not contain thumb-frame at Thumb6"
+        );
         let name_lbl = descendants(&name_row)
             .into_iter()
             .find_map(|w| w.downcast::<gtk::Label>().ok())
@@ -1948,17 +2042,36 @@ fn list_view_auto_expands_caps_wraps_and_clicks_non_thumb_name_area() {
         assert!(name_lbl.wraps());
         assert!(name_lbl.lines() >= 2);
 
-        // Click the right-side non-thumbnail area of the name column cell.
+        // Click the media column cell.
         let stack = named(&items.root, "items-view-stack");
-        let nb = name_row.compute_bounds(&stack).unwrap();
-        let click_x = f64::from(nb.x() + nb.width() - 6.0);
-        let click_y = f64::from(nb.y() + nb.height() * 0.5);
+        let mb = media_row.compute_bounds(&stack).unwrap();
+        let mx = f64::from(mb.x() + mb.width() * 0.5);
+        let my = f64::from(mb.y() + mb.height() * 0.5);
         let ctrls = stack.observe_controllers();
         let click = (0..ctrls.n_items())
             .filter_map(|i| ctrls.item(i))
             .filter_map(|o| o.downcast::<gtk::GestureClick>().ok())
             .find(|g| g.button() == gdk::BUTTON_PRIMARY)
             .expect("primary GestureClick on stack");
+        click.emit_by_name::<()>("pressed", &[&1i32, &mx, &my]);
+        click.emit_by_name::<()>("released", &[&1i32, &mx, &my]);
+        let msgs = drain(&seen);
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                Msg::ClickItem {
+                    id,
+                    ctrl: false,
+                    shift: false
+                } if *id == item.id
+            )),
+            "clicking media cell must emit ClickItem: {msgs:?}"
+        );
+
+        // Click the right-side area of the name column cell.
+        let nb = name_row.compute_bounds(&stack).unwrap();
+        let click_x = f64::from(nb.x() + nb.width() - 6.0);
+        let click_y = f64::from(nb.y() + nb.height() * 0.5);
         click.emit_by_name::<()>("pressed", &[&1i32, &click_x, &click_y]);
         click.emit_by_name::<()>("released", &[&1i32, &click_x, &click_y]);
         let msgs = drain(&seen);
@@ -1996,5 +2109,55 @@ fn list_view_auto_expands_caps_wraps_and_clicks_non_thumb_name_area() {
             !msgs.iter().any(|m| matches!(m, Msg::ClickItem { .. })),
             "clicking parentdir cell must not emit ClickItem: {msgs:?}"
         );
+    });
+}
+
+#[test]
+fn icon_cards_use_typedtag_icons_for_tag_type_and_volatile_defs() {
+    crate::on_gtk_thread(|| {
+        let (items, overlay, _seen, _db) = setup_items();
+        let _win = crate::test_window(960, 640, &overlay);
+        let tag_def = Item::new_empty(ItemId::Stored(51), ItemKind::Tag);
+        let type_def = Item::new_empty(ItemId::Stored(52), ItemKind::Type);
+        let mut vol_tag =
+            Item::new_empty(ItemId::Volatile(53), ItemKind::Volatile);
+        vol_tag
+            .tags
+            .push(TypedTag::new(SType::Type, "tag"), Origin::Builtin);
+        let mut vol_type =
+            Item::new_empty(ItemId::Volatile(54), ItemKind::Volatile);
+        vol_type
+            .tags
+            .push(TypedTag::new(SType::Type, "type"), Origin::Builtin);
+
+        items.set_items(
+            &[
+                tag_def.clone(),
+                type_def.clone(),
+                vol_tag.clone(),
+                vol_type.clone(),
+            ],
+            false,
+        );
+        items.set_grid_size(CardSize::IconLarge);
+        pump_once();
+
+        for (item, expected) in [
+            (&tag_def, "typedtag-symbolic"),
+            (&type_def, "typedtag-type-symbolic"),
+            (&vol_tag, "typedtag-symbolic"),
+            (&vol_type, "typedtag-type-symbolic"),
+        ] {
+            let card = find_card(&items.root, item.id);
+            let main = named(&card, "item-main-icon")
+                .downcast::<gtk::Image>()
+                .expect("item-main-icon must be GtkImage");
+            assert_eq!(
+                main.icon_name().as_deref(),
+                Some(expected),
+                "id={:?}",
+                item.id
+            );
+        }
     });
 }

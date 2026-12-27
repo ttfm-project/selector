@@ -5,6 +5,8 @@ use std::rc::Rc;
 use ttfm::types::ItemId;
 use ttfm::Item;
 
+use crate::stage::StagedItem;
+
 pub type Outcome = Result<(), String>;
 
 #[derive(Clone, Default)]
@@ -38,7 +40,7 @@ pub(crate) struct AllSelection {
     pub(crate) excluded: HashSet<ItemId>,
     pub(crate) query: String,
     pub(crate) db_epoch: u64,
-    pub(crate) all_items: Option<Vec<(ItemId, String)>>,
+    pub(crate) all_items: Option<Vec<StagedItem>>,
 }
 
 impl AllSelection {
@@ -52,7 +54,7 @@ impl AllSelection {
         query: String,
         db_epoch: u64,
         total: usize,
-        all_items: Option<Vec<(ItemId, String)>>,
+        all_items: Option<Vec<StagedItem>>,
     ) {
         self.active = total > 0;
         self.total = total;
@@ -70,17 +72,17 @@ impl AllSelection {
         self.all_items.as_ref().map(|items| {
             items
                 .iter()
-                .filter(|(id, _)| !self.excluded.contains(id))
-                .map(|(id, _)| *id)
+                .filter(|item| !self.excluded.contains(&item.id))
+                .map(|item| item.id)
                 .collect()
         })
     }
 
-    pub(crate) fn resolved_items(&self) -> Option<Vec<(ItemId, String)>> {
+    pub(crate) fn resolved_items(&self) -> Option<Vec<StagedItem>> {
         self.all_items.as_ref().map(|items| {
             items
                 .iter()
-                .filter(|(id, _)| !self.excluded.contains(id))
+                .filter(|item| !self.excluded.contains(&item.id))
                 .cloned()
                 .collect()
         })

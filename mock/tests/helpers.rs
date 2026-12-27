@@ -16,7 +16,7 @@ use ttfm::types::{ItemId, Label};
 use ttfm::TagType;
 
 use crate::app::Msg;
-use crate::ui::style::MOCK_CSS;
+use crate::kit::style::MOCK_CSS;
 
 pub(super) fn pump(duration: Duration) {
     let main = glib::MainContext::default();

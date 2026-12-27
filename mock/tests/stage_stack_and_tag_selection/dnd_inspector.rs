@@ -18,7 +18,7 @@ fn run_system_expander_arrow_and_rubberband() {
     }
 
     let (ctx, overlay, seen) = setup();
-    let side = Side::new(&ctx);
+    let side = Side::new(&ctx.shell(), ctx.db.clone(), ctx.db.clone());
     let center = gtk::Box::new(gtk::Orientation::Vertical, 0);
     center.set_hexpand(true);
     let paned = gtk::Paned::new(gtk::Orientation::Horizontal);
@@ -30,70 +30,42 @@ fn run_system_expander_arrow_and_rubberband() {
     overlay.set_child(Some(&paned));
     let _win = crate::test_window(960, 620, &overlay);
 
+    side.show_tags_tab();
     side.show_inspector(0, Vec::new(), 1);
     pump_layout();
 
-    // 1. Expander arrow (including left edge) clears Paned separator,
-    // and "システム" starts expanded by default.
-    let exp = named_widget(&side.inspector, "system-tags-expander")
-        .downcast::<gtk::Expander>()
-        .expect("system expander must exist");
-    assert!(exp.is_expanded(), "システム section must expand by default");
-    let exp_w = exp.upcast_ref::<gtk::Widget>();
-    let arrow = descendants(exp_w)
+    // 1. System expander is abolished; no "system-tags-expander" exists.
+    assert!(descendants(side.inspector.upcast_ref())
         .into_iter()
-        .find(|w| w.css_name() == "expander")
-        .expect("expander arrow widget must exist");
-    assert!(arrow.is_mapped() && arrow.width() > 0 && arrow.height() > 0);
-    let h = arrow.height() as f32;
-    let w = arrow.width() as f32;
-    for (ax, ay) in [(1.0_f32, h / 2.0), (w / 2.0, h / 2.0)] {
-        let pt = arrow
-            .compute_point(&paned, &gtk::graphene::Point::new(ax, ay))
-            .expect("arrow point maps to paned");
-        let picked = paned
-            .pick(pt.x() as f64, pt.y() as f64, gtk::PickFlags::DEFAULT)
-            .expect("paned.pick at arrow must hit widget");
-        assert_ne!(
-            picked.css_name(),
-            "separator",
-            "arrow point ({ax},{ay}) was swallowed by Paned separator"
-        );
-        assert!(
-            picked == *exp_w || picked.is_ancestor(exp_w),
-            "expected expander hit, got {:?}",
-            picked.css_name()
-        );
-    }
+        .all(|w| w.widget_name() != "system-tags-expander"));
 
-    // 2. Default-expanded "システム" lets gap drag select system tags.
+    // 2. Unified Tags flow lets gap drag select tags.
     pump_layout();
 
-    let sys_box = exp.child().expect("system expander child must exist");
-    let sys_flow = descendants(&sys_box)
+    let tags_flow = descendants(side.inspector.upcast_ref())
         .into_iter()
-        .find(|w| w.has_css_class("chip-wrap"))
-        .expect("system WrapBox must exist");
-    let sys_chips: Vec<gtk::Widget> = descendants(&sys_flow)
+        .filter(|w| w.has_css_class("chip-wrap") && w.is_visible())
+        .last()
+        .expect("tags WrapBox must exist");
+    let sys_chips: Vec<gtk::Widget> = descendants(&tags_flow)
         .into_iter()
         .filter(|w| w.is_visible() && w.has_css_class("tag-chip"))
         .take(2)
         .collect();
-    assert!(sys_chips.len() >= 2, "need >= 2 system chips");
+    assert!(sys_chips.len() >= 2, "need >= 2 tag chips");
 
     let tags_scroll = descendants(side.inspector.upcast_ref())
         .into_iter()
         .filter_map(|w| w.downcast::<gtk::ScrolledWindow>().ok())
-        .find(|sc| exp.is_ancestor(sc.upcast_ref::<gtk::Widget>()))
-        .expect("tags ScrolledWindow must contain system expander");
+        .find(|sc| tags_flow.is_ancestor(sc.upcast_ref::<gtk::Widget>()))
+        .expect("tags ScrolledWindow must contain tags flow");
     let sc_w = tags_scroll.upcast_ref::<gtk::Widget>();
 
-    // Ensure first 2 system chips are visible inside tags_scroll.
-    let flow_pt = sys_flow
+    let flow_pt = tags_flow
         .compute_point(sc_w, &gtk::graphene::Point::zero())
         .unwrap();
     let vadj = tags_scroll.vadjustment();
-    if flow_pt.y() + (sys_flow.height() as f32) > sc_w.height() as f32 {
+    if flow_pt.y() + (tags_flow.height() as f32) > sc_w.height() as f32 {
         let target = (vadj.value() + f64::from(flow_pt.y()) - 40.0)
             .clamp(vadj.lower(), (vadj.upper() - vadj.page_size()).max(0.0));
         vadj.set_value(target);
@@ -102,7 +74,7 @@ fn run_system_expander_arrow_and_rubberband() {
 
     let b0 = sys_chips[0].compute_bounds(sc_w).unwrap();
     let b1 = sys_chips[1].compute_bounds(sc_w).unwrap();
-    let flow_b = sys_flow.compute_bounds(sc_w).unwrap();
+    let flow_b = tags_flow.compute_bounds(sc_w).unwrap();
     let gap_x = (flow_b.x() + flow_b.width() - 2.0) as f64;
     let gap_y = (flow_b.y() + flow_b.height() + 3.0) as f64;
     let end_x = (b0.x().min(b1.x()) + 2.0) as f64;
@@ -149,25 +121,25 @@ fn selected_frames_and_system_default_expanded_and_collapsible() {
 
 fn run_selected_frames_and_system_collapse() {
     let (ctx, overlay, _seen) = setup();
-    let side = Side::new(&ctx);
+    let side = Side::new(&ctx.shell(), ctx.db.clone(), ctx.db.clone());
     overlay.set_child(Some(&side.inspector));
     let _win = crate::test_window(360, 680, &overlay);
 
     side.show_inspector(0, Vec::new(), 1);
     pump_layout();
 
-    // 1. System section starts expanded with system chips loaded.
-    let sys_exp = named_widget(&side.inspector, "system-tags-expander")
-        .downcast::<gtk::Expander>()
-        .expect("system expander must exist");
-    assert!(sys_exp.is_expanded());
-    let sys_box = sys_exp.child().expect("system child must exist");
-    let sys_chips: Vec<_> = descendants(&sys_box)
+    // 1. System section is abolished; grouped box starts visible with frames.
+    assert!(descendants(side.inspector.upcast_ref())
+        .into_iter()
+        .all(|w| w.widget_name() != "system-tags-expander"));
+    let grouped_frames = named_widget(&side.inspector, "side-grouped-frames");
+    assert!(grouped_frames.is_mapped());
+    let group_chips: Vec<_> = descendants(&grouped_frames)
         .into_iter()
         .filter(|w| w.has_css_class("tag-chip"))
         .collect();
-    assert!(!sys_chips.is_empty(), "system tags must load on start");
-    assert!(sys_chips[0].is_mapped());
+    assert!(!group_chips.is_empty(), "grouped chips must load on start");
+    assert!(group_chips[0].is_mapped());
 
     // 2. Focus mode shows expanded selected-tags expander with counts.
     let album = parse_tag("album:holiday").unwrap();
@@ -283,7 +255,7 @@ fn run_right_pane_dnd_selected_unselected() {
     use relm4::gtk::glib::translate::ToGlibPtr;
 
     let emit_drop = |widget: &gtk::Widget, payload: Payload| {
-        let provider = crate::ui::dnd::provider(payload, &[]);
+        let provider = crate::kit::dnd::provider(payload, &[]);
         let ty = *provider
             .formats()
             .types()
@@ -312,7 +284,7 @@ fn run_right_pane_dnd_selected_unselected() {
     };
 
     let (ctx, overlay, seen) = setup();
-    let side = Side::new(&ctx);
+    let side = Side::new(&ctx.shell(), ctx.db.clone(), ctx.db.clone());
     overlay.set_child(Some(&side.inspector));
     let _win = crate::test_window(360, 680, &overlay);
 
@@ -434,7 +406,7 @@ fn drop_targets_reject_disallowed_payloads_before_drop() {
 
 fn run_drop_targets_pre_accept() {
     let (ctx, overlay, _seen) = setup();
-    let side = Side::new(&ctx);
+    let side = Side::new(&ctx.shell(), ctx.db.clone(), ctx.db.clone());
     overlay.set_child(Some(&side.inspector));
     let _win = crate::test_window(360, 680, &overlay);
 
@@ -539,7 +511,7 @@ fn run_type_chips_and_tab_finder_dnd(db: Db, todo_extra: ttfm::TypedTag) {
     use relm4::gtk::glib::translate::ToGlibPtr;
 
     let emit_drop = |widget: &gtk::Widget, payload: Payload| {
-        let provider = crate::ui::dnd::provider(payload, &[]);
+        let provider = crate::kit::dnd::provider(payload, &[]);
         let ty = *provider
             .formats()
             .types()
@@ -568,7 +540,7 @@ fn run_type_chips_and_tab_finder_dnd(db: Db, todo_extra: ttfm::TypedTag) {
     };
 
     let (ctx, overlay, seen) = setup_with_db(db);
-    let side = Side::new(&ctx);
+    let side = Side::new(&ctx.shell(), ctx.db.clone(), ctx.db.clone());
     overlay.set_child(Some(&side.inspector));
     let _win = crate::test_window(360, 680, &overlay);
 
@@ -831,7 +803,7 @@ fn type_tab_scissors_icon_and_badge_preview_follow_tag_drags() {
 
 fn run_type_tab_scissors_and_preview() {
     let (ctx, overlay, _seen) = setup();
-    let side = Side::new(&ctx);
+    let side = Side::new(&ctx.shell(), ctx.db.clone(), ctx.db.clone());
     overlay.set_child(Some(&side.inspector));
     let _win = crate::test_window(360, 680, &overlay);
     pump_once();
@@ -841,7 +813,7 @@ fn run_type_tab_scissors_and_preview() {
         .into_iter()
         .find_map(|w| w.downcast::<gtk::Stack>().ok())
         .expect("type toggle stack must exist");
-    assert_eq!(stack.visible_child_name().as_deref(), Some("icon-off"));
+    assert_eq!(stack.visible_child_name().as_deref(), Some("grouped"));
     assert!(!type_toggle.has_css_class("side-type-scissors"));
 
     let before = type_toggle.compute_bounds(&side.inspector).unwrap();
@@ -895,28 +867,28 @@ fn run_type_tab_scissors_and_preview() {
         TagType::from("status"),
         Origin::Library,
     )));
-    assert_eq!(stack.visible_child_name().as_deref(), Some("icon-off"));
+    assert_eq!(stack.visible_child_name().as_deref(), Some("grouped"));
     assert!(!type_toggle.has_css_class("side-type-scissors"));
 
     set_active_drag(Some(Payload::Items(vec![ItemId::Stored(1)])));
-    assert_eq!(stack.visible_child_name().as_deref(), Some("icon-off"));
+    assert_eq!(stack.visible_child_name().as_deref(), Some("grouped"));
 
     set_active_drag(None);
-    assert_eq!(stack.visible_child_name().as_deref(), Some("icon-off"));
+    assert_eq!(stack.visible_child_name().as_deref(), Some("grouped"));
 
     let toggle_btn = type_toggle
         .clone()
-        .downcast::<gtk::ToggleButton>()
-        .expect("side-type-toggle must be ToggleButton");
-    toggle_btn.set_active(true);
-    assert_eq!(stack.visible_child_name().as_deref(), Some("icon-on"));
+        .downcast::<gtk::Button>()
+        .expect("side-type-toggle must be Button");
+    toggle_btn.emit_clicked();
+    assert_eq!(stack.visible_child_name().as_deref(), Some("types"));
     set_active_drag(Some(Payload::Tag(
         parse_tag("status:todo").unwrap(),
         Origin::Library,
     )));
     assert_eq!(stack.visible_child_name().as_deref(), Some("scissors"));
     set_active_drag(None);
-    assert_eq!(stack.visible_child_name().as_deref(), Some("icon-on"));
+    assert_eq!(stack.visible_child_name().as_deref(), Some("types"));
 }
 
 #[test]
@@ -926,8 +898,8 @@ fn stage_pinned_items_auto_demote_on_drop_and_query_apply() {
 
 fn run_stage_pinned_auto_demote() {
     let (ctx, overlay, seen) = setup();
-    let side = Side::new(&ctx);
-    overlay.set_child(Some(&side.stage));
+    let stage = crate::stage::StagePane::new(&ctx.shell());
+    overlay.set_child(Some(&stage.root));
     let _win = crate::test_window(900, 220, &overlay);
 
     let mut shelf = StageShelf::default();
@@ -936,10 +908,10 @@ fn run_stage_pinned_auto_demote() {
         .push_explicit(Staged::single_tag(tag.clone()))
         .unwrap();
     shelf.record_temp(Staged::single_type(TagType::from("status")));
-    side.show_stage(&shelf, false);
+    stage.show(&shelf);
     pump_once();
 
-    let chips = stage_chip_buttons(&side.stage);
+    let chips = stage_chip_buttons(&stage.root);
     assert_eq!(chips.len(), 2);
 
     // Pinned chip "アイテムとして表示" emits SetQuery + DemoteStage.

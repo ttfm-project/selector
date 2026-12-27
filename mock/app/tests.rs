@@ -5,15 +5,13 @@ use relm4::gtk::gdk;
 use ttfm::types::ItemId;
 use ttfm::TagType;
 
-use super::focus::{
-    copy_image_to_clipboard, inspector_targets_for, refresh_focus_items_from,
-    resolve_focused_items,
+use super::msg::{
+    blocked_by_delete_preview, blocked_by_focus, focus_key_action, key_action,
+    should_auto_clear_finder, KeyAction,
 };
 use super::query::commit_draft_into;
-use super::routing::{
-    blocked_by_delete_preview, blocked_by_focus, focus_key_action,
-    is_click_inside_preview_area, is_click_inside_side, key_action,
-    should_auto_clear_finder, KeyAction,
+use super::selection::{
+    copy_image_to_clipboard, inspector_targets_for, resolve_focused_items,
 };
 use super::startup::startup_in;
 use super::{
@@ -21,16 +19,19 @@ use super::{
     delete_preview_query, AllSelection, ChipTarget, DeleteTargetKind,
     LeftPaneMsg, Msg, QueryApplyMode, SingleChip,
 };
-use crate::model::db::{Db, DeleteSummary, PAGE_SIZE};
-use crate::model::favorites::{FavoritesStore, FAVORITES_FILE};
-use crate::model::history::HISTORY_FILE;
-use crate::model::pane_layout::{PaneArea, PaneSplit};
-use crate::model::query::{ChipQueryRole, QueryBar, QueryFunc, STAR_QUERY};
-use crate::model::tags::{parse_tag, virtual_type_item};
-use crate::model::ui_prefs::{ClickMode, UiPrefsStore, UI_PREFS_FILE};
+use crate::browser::DeleteBannerIcon;
+use crate::domain::db::refresh_focus_items_from;
+use crate::domain::db::{Db, DeleteSummary, PAGE_SIZE};
+use crate::domain::prefs::{ClickMode, UiPrefsStore, UI_PREFS_FILE};
+use crate::domain::tags::parse_tag;
+use crate::focus::model::virtual_type_item;
+use crate::kit::dnd::{Payload, Zone};
+use crate::kit::window::{is_click_inside_preview_area, is_click_inside_side};
+use crate::navigation::favorites::{FavoritesStore, FAVORITES_FILE};
+use crate::navigation::history::HISTORY_FILE;
+use crate::navigation::layout::{PaneArea, PaneSplit};
+use crate::query_bar::{ChipQueryRole, QueryBar, QueryFunc, STAR_QUERY};
 use crate::test_support::TempHome;
-use crate::ui::dnd::{Payload, Zone};
-use crate::ui::items::DeleteBannerIcon;
 
 #[test]
 fn invalid_home_keeps_history_persistence() {
@@ -397,16 +398,16 @@ fn blocked_by_focus_guards_only_query_bar_edits_and_drops() {
         Msg::ClearUnpinnedFinder,
         Msg::ToggleView,
         Msg::SetViewMenuCollapsed(true),
-        Msg::SetGridCardSize(crate::model::view_prefs::CardSize::Thumb4),
-        Msg::SetListCardSize(crate::model::view_prefs::CardSize::Thumb3),
+        Msg::SetGridCardSize(crate::browser::prefs::CardSize::Thumb4),
+        Msg::SetListCardSize(crate::browser::prefs::CardSize::Thumb3),
         Msg::SetThumbTextFontSize(14),
-        Msg::SetItemIconMode(crate::model::view_prefs::ItemIconMode::Top),
+        Msg::SetItemIconMode(crate::browser::prefs::ItemIconMode::Top),
         Msg::SetDefaultItemIcon(
-            crate::model::view_prefs::DefaultItemKind::Folder,
+            crate::browser::prefs::DefaultItemKind::Folder,
             Some("folder-open-symbolic".into()),
         ),
         Msg::SetDefaultItemSymbol(
-            crate::model::view_prefs::DefaultItemKind::File,
+            crate::browser::prefs::DefaultItemKind::File,
             "📄".into(),
         ),
         Msg::SetListColumns(vec!["name".into(), "status".into()]),
@@ -438,13 +439,13 @@ fn should_auto_clear_finder_classifies_outside_and_inside_msgs() {
         Msg::LeftPane(LeftPaneMsg::SetLeftPaneSplit(PaneSplit::default())),
         Msg::SetViewMenuCollapsed(true),
         Msg::SetThumbTextFontSize(14),
-        Msg::SetItemIconMode(crate::model::view_prefs::ItemIconMode::Top),
+        Msg::SetItemIconMode(crate::browser::prefs::ItemIconMode::Top),
         Msg::SetDefaultItemIcon(
-            crate::model::view_prefs::DefaultItemKind::Folder,
+            crate::browser::prefs::DefaultItemKind::Folder,
             None,
         ),
         Msg::SetDefaultItemSymbol(
-            crate::model::view_prefs::DefaultItemKind::File,
+            crate::browser::prefs::DefaultItemKind::File,
             "📄".into(),
         ),
         Msg::SetListColumnWidth("parentdir".into(), Some(320)),
@@ -457,7 +458,7 @@ fn should_auto_clear_finder_classifies_outside_and_inside_msgs() {
     let keep = [
         Msg::SelectionChanged,
         Msg::Refresh,
-        Msg::MoreTags(crate::ui::side::TagList::User),
+        Msg::MoreTags(crate::inspector::TagList::User),
         Msg::ApplyChipQuery {
             mode: QueryApplyMode::Replace,
             target: ChipTarget::Tags(Vec::new()),
@@ -559,7 +560,7 @@ fn click_inside_side_checks_inspector_and_anchored_panel() {
         use relm4::gtk;
         use relm4::gtk::prelude::*;
 
-        use crate::ui::overlay::Panel;
+        use crate::kit::overlay::Panel;
 
         let overlay = gtk::Overlay::new();
         let root = gtk::Box::new(gtk::Orientation::Horizontal, 0);
@@ -747,11 +748,11 @@ fn delete_preview_helpers_format_queries_banners_blocks_and_area() {
         true
     ));
     assert!(!blocked_by_delete_preview(
-        &Msg::SetGridCardSize(crate::model::view_prefs::CardSize::Thumb2),
+        &Msg::SetGridCardSize(crate::browser::prefs::CardSize::Thumb2),
         true
     ));
     assert!(!blocked_by_delete_preview(
-        &Msg::SetListCardSize(crate::model::view_prefs::CardSize::Thumb4),
+        &Msg::SetListCardSize(crate::browser::prefs::CardSize::Thumb4),
         true
     ));
     assert!(!blocked_by_delete_preview(
@@ -771,19 +772,19 @@ fn delete_preview_helpers_format_queries_banners_blocks_and_area() {
         true
     ));
     assert!(!blocked_by_delete_preview(
-        &Msg::SetItemIconMode(crate::model::view_prefs::ItemIconMode::Top),
+        &Msg::SetItemIconMode(crate::browser::prefs::ItemIconMode::Top),
         true
     ));
     assert!(!blocked_by_delete_preview(
         &Msg::SetDefaultItemIcon(
-            crate::model::view_prefs::DefaultItemKind::Folder,
+            crate::browser::prefs::DefaultItemKind::Folder,
             None,
         ),
         true
     ));
     assert!(!blocked_by_delete_preview(
         &Msg::SetDefaultItemSymbol(
-            crate::model::view_prefs::DefaultItemKind::File,
+            crate::browser::prefs::DefaultItemKind::File,
             "📄".into(),
         ),
         true
@@ -800,7 +801,7 @@ fn delete_preview_helpers_format_queries_banners_blocks_and_area() {
         use relm4::gtk;
         use relm4::gtk::prelude::*;
 
-        use crate::ui::overlay::Panel;
+        use crate::kit::overlay::Panel;
 
         let root = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         let left = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -893,7 +894,7 @@ fn fetch_items_by_ids_skips_volatile_and_chunks_stored_ids() {
 
     // Volatile-only input returns empty without issuing an invalid TTQL query.
     let vol_only =
-        super::focus::fetch_items_by_ids(&db, &[ItemId::Volatile(734)])
+        crate::domain::db::fetch_items_by_ids(&db, &[ItemId::Volatile(734)])
             .expect("volatile-only fetch must not fail");
     assert!(vol_only.is_empty());
 
@@ -911,7 +912,7 @@ fn fetch_items_by_ids_skips_volatile_and_chunks_stored_ids() {
     mixed.insert(0, ItemId::Volatile(734));
     mixed.push(ItemId::Volatile(735));
     let mut found_ids: Vec<ItemId> =
-        super::focus::fetch_items_by_ids(&db, &mixed)
+        crate::domain::db::fetch_items_by_ids(&db, &mixed)
             .expect("mixed stored+volatile fetch must succeed")
             .into_iter()
             .map(|i| i.id)
@@ -922,7 +923,7 @@ fn fetch_items_by_ids_skips_volatile_and_chunks_stored_ids() {
 
 #[test]
 fn refresh_focus_items_reloads_stored_definition_from_db() {
-    use crate::model::tags::item_title;
+    use crate::domain::tags::item_title;
 
     let db = Db::with_samples().unwrap();
     let tag = parse_tag("project:focus_tag").unwrap();
@@ -962,8 +963,8 @@ fn focus_dimmer_visible(app: &super::App) -> bool {
 
 #[test]
 fn app_focus_open_draft_and_delete_preview_state_transitions() {
-    use crate::model::drafts::content_hash;
-    use crate::model::open_apps::ResolvedOpenApp;
+    use crate::focus::drafts::content_hash;
+    use crate::focus::open_apps::ResolvedOpenApp;
 
     crate::on_gtk_thread(|| {
         let dir = TempHome::new("app-shared-lifecycle");
@@ -1078,13 +1079,13 @@ fn app_focus_open_draft_and_delete_preview_state_transitions() {
         app.refresh();
         assert!(app.list.active_editor_text().is_none());
 
-        let before = crate::model::tags::item_title(&design);
+        let before = crate::domain::tags::item_title(&design);
         app.focus_on(vec![design.id]);
         app.refresh();
         app.handle(Msg::RenameFocusedItem(readme.id, "WrongName".into()))
             .unwrap();
         let after = app.db.items("name:design.md").unwrap();
-        assert_eq!(crate::model::tags::item_title(&after[0]), before);
+        assert_eq!(crate::domain::tags::item_title(&after[0]), before);
         app.drafts.remove(readme.id).unwrap();
         app.clear_focus();
         app.refresh();
@@ -1116,9 +1117,9 @@ fn loaded_query_matches_requires_same_query_order_and_epoch() {
 
 #[test]
 fn app_selection_query_and_delete_preview_lifecycle() {
-    use super::edit::{DeletePreview, DeleteTargetKind};
-    use crate::model::db::DeleteSummary;
-    use crate::ui::dnd::{Payload, Zone};
+    use super::delete_preview::{DeletePreview, DeleteTargetKind};
+    use crate::domain::db::DeleteSummary;
+    use crate::kit::dnd::{Payload, Zone};
 
     let db = Db::with_samples().unwrap();
     crate::on_gtk_thread(move || {
@@ -1218,7 +1219,7 @@ fn app_selection_query_and_delete_preview_lifecycle() {
         let refreshed = app.focused_items();
         assert_eq!(refreshed.len(), 1);
         assert_eq!(
-            crate::model::tags::item_title(&refreshed[0]),
+            crate::domain::tags::item_title(&refreshed[0]),
             "Renamed Tag"
         );
 
@@ -1285,8 +1286,10 @@ fn app_selection_query_and_delete_preview_lifecycle() {
 fn set_query_succeeds_even_when_history_file_is_unwritable() {
     crate::on_gtk_thread(|| {
         let dir = TempHome::new("app-history-write-fail");
-        std::fs::create_dir_all(dir.join(crate::model::history::HISTORY_FILE))
-            .unwrap();
+        std::fs::create_dir_all(
+            dir.join(crate::navigation::history::HISTORY_FILE),
+        )
+        .unwrap();
         let mut app = test_app_shared(&dir);
         app.handle(Msg::SetQuery("status:todo".into())).unwrap();
         assert_eq!(app.query.committed, "status:todo");
@@ -1393,10 +1396,10 @@ fn app_inline_editor_drafts_and_regressions_lifecycle() {
     use ttfm::edit::QueryType;
     use ttfm::TypedTag;
 
-    use super::edit::{delete_preview_query, DeleteTargetKind};
-    use crate::model::drafts::content_hash;
-    use crate::model::preview::{FocusPreviewMode, PreviewKind};
-    use crate::ui::dnd::{Payload, Zone};
+    use super::delete_preview::{delete_preview_query, DeleteTargetKind};
+    use crate::focus::drafts::content_hash;
+    use crate::focus::preview::FocusPreviewMode;
+    use crate::kit::dnd::{Payload, Zone};
 
     let db = Db::with_samples().unwrap();
     crate::on_gtk_thread(move || {
@@ -1423,7 +1426,7 @@ fn app_inline_editor_drafts_and_regressions_lifecycle() {
         match &explicit[0].staged {
             super::Staged::Items(items) => {
                 let ids: Vec<ItemId> =
-                    items.iter().map(|(id, _)| *id).collect();
+                    items.iter().map(|item| item.id).collect();
                 assert_eq!(ids, vec![first_id]);
             }
             other => panic!("expected staged items, got {other:?}"),
@@ -1510,11 +1513,8 @@ fn app_inline_editor_drafts_and_regressions_lifecycle() {
 
         app.handle(Msg::ToggleFocusedStagePin).unwrap();
         app.refresh();
-        app.handle(Msg::SetFocusPreviewMode(
-            PreviewKind::Text,
-            FocusPreviewMode::Large,
-        ))
-        .unwrap();
+        app.handle(Msg::SetFocusPreviewMode(FocusPreviewMode::Large))
+            .unwrap();
         app.refresh();
         let (_, hash_after, text_after) = app
             .list
@@ -1581,14 +1581,21 @@ fn app_inline_editor_drafts_and_regressions_lifecycle() {
             .expect("stored survivor item must exist")
             .id;
         app.staged.push_explicit(super::Staged::Items(vec![
-            (survivor_id, "keep".into()),
-            (del_id, "del".into()),
-            (ItemId::Volatile(734), "vol".into()),
+            crate::stage::StagedItem::new(survivor_id, "keep".into(), false),
+            crate::stage::StagedItem::new(del_id, "del".into(), false),
+            crate::stage::StagedItem::new(
+                ItemId::Volatile(734),
+                "vol".into(),
+                false,
+            ),
         ]));
-        app.staged.push_explicit(super::Staged::Items(vec![(
-            ItemId::Volatile(735),
-            "vol_only".into(),
-        )]));
+        app.staged.push_explicit(super::Staged::Items(vec![
+            crate::stage::StagedItem::new(
+                ItemId::Volatile(735),
+                "vol_only".into(),
+                false,
+            ),
+        ]));
         app.drafts
             .save(del_id, content_hash("bye\n"), "stale draft", None)
             .unwrap();
@@ -1611,7 +1618,7 @@ fn app_inline_editor_drafts_and_regressions_lifecycle() {
         app.delete(&[del_id]).unwrap();
         assert!(
             app.db
-                .items(&crate::model::tags::id_query(&[del_id]))
+                .items(&crate::domain::tags::id_query(&[del_id]))
                 .unwrap()
                 .is_empty(),
             "test setup must actually delete the item"
@@ -1622,5 +1629,73 @@ fn app_inline_editor_drafts_and_regressions_lifecycle() {
         );
         assert_eq!(app.staged.staged_item_ids(), vec![survivor_id]);
         app.window.close();
+    });
+}
+
+#[test]
+fn update_refresh_strategy_skips_redundant_full_refresh() {
+    use super::{classify_refresh, RefreshPlan};
+
+    assert_eq!(
+        classify_refresh(&Msg::StageTempItems(vec![ItemId::Stored(1)])),
+        RefreshPlan::StageOnly
+    );
+    assert_eq!(
+        classify_refresh(&Msg::StageTempTags(vec![])),
+        RefreshPlan::StageOnly
+    );
+    assert_eq!(
+        classify_refresh(&Msg::StageTempTypes(vec![])),
+        RefreshPlan::StageOnly
+    );
+    assert_eq!(
+        classify_refresh(&Msg::ClickItem {
+            id: ItemId::Stored(1),
+            ctrl: false,
+            shift: false,
+        }),
+        RefreshPlan::Full
+    );
+    assert_eq!(
+        classify_refresh(&Msg::ClearUnpinnedFinder),
+        RefreshPlan::None
+    );
+
+    crate::on_gtk_thread(|| {
+        let dir = TempHome::new("app-refresh-plan");
+        let db = Db::shared_samples();
+        let mut app = super::App::new_for_test(db.clone(), &dir);
+        let main_rs = db.items("name:main.rs").unwrap()[0].clone();
+
+        // No active finder filter -> no refresh.
+        assert_eq!(
+            app.apply_update(Msg::ClearUnpinnedFinder),
+            RefreshPlan::None
+        );
+
+        // Active unpinned finder filter -> clears and refreshes.
+        app.side.apply_finder_filter("status");
+        assert!(app.side.has_finder_filter());
+        assert_eq!(
+            app.apply_update(Msg::ClearUnpinnedFinder),
+            RefreshPlan::Full
+        );
+        assert!(!app.side.has_finder_filter());
+
+        // StageTempItems updates only the stage shelf without altering focus.
+        let before_items = app.items.clone();
+        assert!(!app.has_focus());
+        assert_eq!(
+            app.apply_update(Msg::StageTempItems(vec![main_rs.id])),
+            RefreshPlan::StageOnly
+        );
+        assert!(!app.has_focus());
+        assert_eq!(app.items, before_items);
+        assert!(app
+            .staged
+            .temp()
+            .iter()
+            .any(|e| matches!(&e.staged, super::Staged::Items(pairs)
+                if pairs.iter().any(|item| item.id == main_rs.id))));
     });
 }

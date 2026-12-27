@@ -1,19 +1,19 @@
 use ttfm::types::SType;
 use ttfm::{ItemKind, SearchOptions, SearchResponse, TagType, TypedTag};
 
-use super::focus::refresh_focus_items_from;
 use super::{
     App, ChipTarget, LoadedQuery, Outcome, QueryApplyMode, SingleChip,
 };
-use crate::model::db::PAGE_SIZE;
-use crate::model::query::{
+use crate::domain::db::refresh_focus_items_from;
+use crate::domain::db::PAGE_SIZE;
+use crate::domain::prefs::ClickMode;
+use crate::domain::tags::{definition_key, is_droppable, parse_tag};
+use crate::query_bar::{
     analyze_query_chips, blocks, delete_block, is_operator, normalized,
     remove_and_tag, remove_and_type, remove_diff_tag, remove_diff_type,
     remove_func_tag, remove_func_type, remove_nest_type, remove_or_tag,
     remove_or_type, ChipQueryRole, QueryBar, QueryFunc, STAR_QUERY,
 };
-use crate::model::tags::{definition_key, is_droppable, parse_tag};
-use crate::model::ui_prefs::ClickMode;
 
 pub(super) fn commit_draft_into(bar: &mut QueryBar) -> Option<String> {
     let draft = bar.draft.clone();
@@ -199,14 +199,14 @@ impl App {
             QueryApplyMode::Replace => {
                 let query = match target {
                     ChipTarget::Tags(tags) => {
-                        let q = crate::model::stage::tags_or_query(&tags);
+                        let q = crate::stage::tags_or_query(&tags);
                         let stack =
                             if tags.len() > 1 { tags } else { Vec::new() };
                         self.staged.sync_selected_tags(stack);
                         q
                     }
                     ChipTarget::Types(types) => {
-                        let q = crate::model::stage::types_or_query(&types);
+                        let q = crate::stage::types_or_query(&types);
                         let stack =
                             if types.len() > 1 { types } else { Vec::new() };
                         self.staged.sync_selected_types(stack);
@@ -310,28 +310,40 @@ impl App {
             .filter_map(|token| tag_in_query(token))
             .find(|tag| !is_known(tag))
     }
-
-    pub(super) fn create_type(&mut self, tag_type: TagType) -> Outcome {
-        let created = self.db.create_type(&tag_type);
-        let created = created
-            .map_err(|error| format!("Type を登録できません: {error}"))?;
-        if !created {
-            self.note(format!("Type は既に存在します: {tag_type}"));
+    fn finish_history_step(&mut self, changed: bool) -> Outcome {
+        if !changed {
             return Ok(());
         }
-        self.note(format!("Type を登録しました: {tag_type}"));
-        self.reload()
+        self.leave();
+        self.clear_selection();
+        self.note(format!("クエリ実行: {}", self.query.committed));
+        self.search(PAGE_SIZE)
     }
 
-    pub(super) fn create_tag(&mut self, tag: TypedTag) -> Outcome {
-        let created = self.db.create_tag(&tag);
-        let created = created
-            .map_err(|error| format!("タグ定義を登録できません: {error}"))?;
-        if !created {
-            self.note(format!("タグ定義は既に存在します: {tag}"));
+    pub(super) fn select_history(&mut self, age: usize) -> Outcome {
+        let changed = self.query.select_history(age)?;
+        if !changed {
+            self.clear_focus();
             return Ok(());
         }
-        self.note(format!("タグ定義を登録しました: {tag}"));
-        self.reload()
+        self.finish_history_step(true)
+    }
+
+    pub(super) fn undo_history(&mut self) -> Outcome {
+        let changed = self.query.undo_history()?;
+        self.finish_history_step(changed)
+    }
+
+    pub(super) fn redo_history(&mut self) -> Outcome {
+        let changed = self.query.redo_history()?;
+        self.finish_history_step(changed)
+    }
+
+    pub(super) fn scroll_history(
+        &mut self,
+        delta: isize,
+        visible_rows: usize,
+    ) -> Outcome {
+        self.query.scroll_history(delta, visible_rows)
     }
 }

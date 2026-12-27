@@ -1,12 +1,11 @@
 use std::path::PathBuf;
 
-use super::{App, Outcome, HISTORY_TAIL};
-use crate::model::drafts::DraftStore;
-use crate::model::favorites::FavoritesStore;
-use crate::model::history::HistoryStore;
-use crate::model::query::{validate, QueryBar, STAR_QUERY};
-use crate::model::ui_prefs::UiPrefsStore;
-use crate::ui::dialogs::{edit_settings, first_run};
+use super::HISTORY_TAIL;
+use crate::domain::prefs::UiPrefsStore;
+use crate::focus::drafts::DraftStore;
+use crate::navigation::favorites::FavoritesStore;
+use crate::navigation::history::HistoryStore;
+use crate::query_bar::{validate, QueryBar, STAR_QUERY};
 
 pub(super) struct Startup {
     pub(super) favorites: FavoritesStore,
@@ -101,60 +100,5 @@ pub(super) fn startup_in(home: Result<PathBuf, String>) -> Startup {
         ui_prefs,
         drafts: stores.drafts,
         problems,
-    }
-}
-
-impl App {
-    pub(super) fn open_settings(&mut self) -> Outcome {
-        let fixed = [STAR_QUERY, "item_kind:file", &self.query.committed]
-            .map(String::from);
-        let entries = self.favorites.entries.iter();
-        let favorites = entries.map(|entry| entry.query.clone());
-        let mut queries: Vec<String> = Vec::new();
-        for query in fixed.into_iter().chain(favorites) {
-            if !queries.contains(&query) {
-                queries.push(query);
-            }
-        }
-        if edit_settings(&self.modal, &mut self.settings, &queries)? {
-            let show = self.settings.show_left_pane_headers;
-            if let Err(error) = self.ui_prefs.set_show_headers(show) {
-                let prev = self.ui_prefs.data.show_headers;
-                self.settings.show_left_pane_headers = prev;
-                return Err(error);
-            }
-            let keep = self.settings.keep_zero_rank_stage;
-            if let Err(error) = self.ui_prefs.set_keep_zero_rank_stage(keep) {
-                let prev = self.ui_prefs.data.keep_zero_rank_stage;
-                self.settings.keep_zero_rank_stage = prev;
-                return Err(error);
-            }
-            let preview = self.settings.focus_preview_enabled.clone();
-            if let Err(error) = self.ui_prefs.set_focus_preview_enabled(preview)
-            {
-                let prev = self.ui_prefs.data.focus_preview_enabled.clone();
-                self.settings.focus_preview_enabled = prev;
-                return Err(error);
-            }
-            self.left_pane.set_show_headers(show);
-            self.staged.set_keep_zero_rank(keep);
-            self.note("設定を保存しました");
-        }
-        Ok(())
-    }
-
-    pub(super) fn open_first_run(&mut self) -> Outcome {
-        let Some(dirs) = first_run(&self.modal) else {
-            return Ok(());
-        };
-        if dirs.is_empty() {
-            return Err("インデックス対象を選択してください".into());
-        }
-        self.note(format!(
-            "初回インデックスを作成します ({} 箇所)",
-            dirs.len()
-        ));
-        self.settings.index_dirs = dirs;
-        Ok(())
     }
 }

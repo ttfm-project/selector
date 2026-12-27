@@ -1,7 +1,6 @@
 use super::{App, LeftPaneMsg, Outcome};
-use crate::model::db::PAGE_SIZE;
-use crate::model::pane_layout::PaneSplit;
-use crate::model::query::normalized;
+use crate::navigation::layout::PaneSplit;
+use crate::query_bar::normalized;
 
 impl App {
     fn registered(&self, index: usize) {
@@ -44,39 +43,6 @@ impl App {
         let home = self.favorites.home_query();
         self.note(format!("ホームを設定: {home}"));
         Ok(())
-    }
-
-    fn finish_history_step(&mut self, changed: bool) -> Outcome {
-        if !changed {
-            return Ok(());
-        }
-        self.leave();
-        self.clear_selection();
-        self.note(format!("クエリ実行: {}", self.query.committed));
-        self.search(PAGE_SIZE)
-    }
-
-    fn select_history(&mut self, age: usize) -> Outcome {
-        let changed = self.query.select_history(age)?;
-        if !changed {
-            self.clear_focus();
-            return Ok(());
-        }
-        self.finish_history_step(true)
-    }
-
-    pub(super) fn undo_history(&mut self) -> Outcome {
-        let changed = self.query.undo_history()?;
-        self.finish_history_step(changed)
-    }
-
-    pub(super) fn redo_history(&mut self) -> Outcome {
-        let changed = self.query.redo_history()?;
-        self.finish_history_step(changed)
-    }
-
-    fn scroll_history(&mut self, delta: isize, visible_rows: usize) -> Outcome {
-        self.query.scroll_history(delta, visible_rows)
     }
 
     fn start_rename(&self, index: usize) -> Outcome {

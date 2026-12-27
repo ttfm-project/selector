@@ -10,25 +10,27 @@ use ttfm::types::{ItemId, SType};
 use ttfm::{Item, ItemKind, Origin, TypedTag};
 
 use super::helpers::{
-    descendants, drain, has_named as find_named, listen, named, pump_once,
+    descendants, drain, has_named as find_named, listen, named, pump_layout,
+    pump_once,
 };
 use crate::app::{
     blocked_by_delete_preview, copy_image_to_clipboard, focus_key_action,
     KeyAction, Msg,
 };
-use crate::model::db::Db;
-use crate::model::preview::{
+use crate::browser::Items;
+use crate::domain::db::Db;
+use crate::domain::prefs::{
+    focus_preview_enabled_in, UiPrefsStore, UI_PREFS_FILE,
+};
+use crate::domain::tags::item_path;
+use crate::focus::model::{focus_compact_card_width, focus_medium_card_size};
+use crate::focus::preview::{
     fit_image_scale, step_focus_id, FocusNav, FocusPreviewMode, PreviewKind,
     TEXT_INITIAL_BYTES,
 };
-use crate::model::tags::item_path;
-use crate::model::ui_prefs::{
-    focus_preview_enabled_in, UiPrefsStore, UI_PREFS_FILE,
-};
+use crate::kit::overlay::Panel;
+use crate::kit::UiShell;
 use crate::test_support::TempHome;
-use crate::ui::items::Items;
-use crate::ui::overlay::Panel;
-use crate::ui::Ctx;
 
 fn mode_button_names(card: &gtk::Widget) -> Vec<String> {
     let box_w = named(card, "focus-preview-modes");
@@ -62,12 +64,11 @@ fn setup_items() -> (Items, gtk::Overlay, Rc<RefCell<Vec<Msg>>>, Rc<Db>) {
     let db = Db::shared_samples();
     let (tx, rx) = relm4::channel::<Msg>();
     let overlay = gtk::Overlay::new();
-    let ctx = Ctx {
+    let shell = UiShell {
         tx,
-        db: db.clone(),
         panel: Panel::new(&overlay),
     };
-    let items = Items::new(&ctx);
+    let items = Items::new(&shell, db.clone());
     overlay.set_child(Some(&items.root));
     (items, overlay, listen(rx), db)
 }
@@ -81,13 +82,21 @@ fn focus_card_image_and_large_viewer_zoom_end_to_end() {
         let sea = db.items("name:sea.jpg").unwrap()[0].clone();
         let cat_path = item_path(&cat).unwrap();
 
-        items.show(false, false, &[cat.clone()], Some(false), None);
+        items.show(false, false, &[cat.clone()], Some(false), &[], None);
         let card = descendants(items.root.upcast_ref())
             .into_iter()
             .find(|w| w.has_css_class("focus-card"))
             .expect("focus card must exist");
         assert!(card.has_css_class("focus-card-medium"));
-        assert_eq!(card.size_request(), (560, 440));
+        assert_eq!(card.size_request(), (-1, -1));
+        let dimmer = descendants(items.root.upcast_ref())
+            .into_iter()
+            .find(|w| w.has_css_class("focus-dimmer"))
+            .expect("focus dimmer");
+        pump_layout();
+        let (exp_w, exp_h) =
+            focus_medium_card_size(dimmer.width(), dimmer.height());
+        assert_eq!((card.width(), card.height()), (exp_w, exp_h));
         assert_eq!(mode_button_names(&card), vec!["focus-mode-large"]);
         assert!(find_named(&card, "focus-close-btn"));
 
@@ -106,13 +115,8 @@ fn focus_card_image_and_large_viewer_zoom_end_to_end() {
             .any(|c| c.is::<gtk::DragSource>()));
         assert!(!find_named(&card, "focus-fallback-icon"));
 
-        let mut modes = BTreeMap::new();
-        modes.insert(
-            PreviewKind::Image.key().to_string(),
-            FocusPreviewMode::Large,
-        );
-        items.set_focus_preview_modes(&modes);
-        items.show(false, false, &[cat.clone()], Some(false), None);
+        items.set_focus_preview_mode(FocusPreviewMode::Large);
+        items.show(false, false, &[cat.clone()], Some(false), &[], None);
         assert!(card.has_css_class("focus-card-large"));
         assert!(card.has_css_class("focus-card-viewer"));
         assert!(find_named(&card, "focus-image-canvas"));
@@ -151,18 +155,18 @@ fn focus_card_image_and_large_viewer_zoom_end_to_end() {
         }
         assert_eq!(lbl.text(), "6400%");
 
-        items.show(false, false, &[sea], Some(false), None);
+        items.show(false, false, &[sea], Some(false), &[], None);
         assert!(find_named(&card, "focus-image-canvas"));
 
         let mut disabled = BTreeMap::new();
         disabled.insert(PreviewKind::Image.key().to_string(), false);
         items.set_focus_preview_enabled(&disabled);
-        items.show(false, false, &[cat.clone()], Some(false), None);
+        items.show(false, false, &[cat.clone()], Some(false), &[], None);
         assert!(find_named(&card, "focus-fallback-icon"));
         assert!(!find_named(&card, "focus-preview-modes"));
 
         items.set_focus_preview_enabled(&BTreeMap::new());
-        items.show(false, false, &[cat], Some(false), None);
+        items.show(false, false, &[cat], Some(false), &[], None);
         named(&card, "focus-mode-medium")
             .downcast::<gtk::Button>()
             .unwrap()
@@ -173,13 +177,7 @@ fn focus_card_image_and_large_viewer_zoom_end_to_end() {
             .emit_clicked();
         let msgs = drain(&seen);
         assert!(msgs.iter().any(|m| {
-            matches!(
-                m,
-                Msg::SetFocusPreviewMode(
-                    PreviewKind::Image,
-                    FocusPreviewMode::Medium
-                )
-            )
+            matches!(m, Msg::SetFocusPreviewMode(FocusPreviewMode::Medium))
         }));
         assert!(msgs.iter().any(|m| matches!(m, Msg::ClickBackground)));
 
@@ -198,7 +196,7 @@ fn focus_card_text_note_directory_and_fallback_end_to_end() {
         let (items, overlay, _seen, db) = setup_items();
         let _win = crate::test_window(960, 700, &overlay);
         let readme = db.items("name:README.md").unwrap()[0].clone();
-        items.show(false, false, &[readme], Some(false), None);
+        items.show(false, false, &[readme], Some(false), &[], None);
 
         let card = descendants(items.root.upcast_ref())
             .into_iter()
@@ -230,7 +228,7 @@ fn focus_card_text_note_directory_and_fallback_end_to_end() {
         );
         note.tags
             .push(TypedTag::new(SType::ItemfileType, "gztext"), Origin::User);
-        items.show(false, false, &[note], Some(false), None);
+        items.show(false, false, &[note], Some(false), &[], None);
         let note_tv = named(&card, "focus-preview-text")
             .downcast::<gtk::TextView>()
             .unwrap();
@@ -250,15 +248,10 @@ fn focus_card_text_note_directory_and_fallback_end_to_end() {
         assert!(big.len() > TEXT_INITIAL_BYTES);
         fs::write(&big_path, &big).unwrap();
 
-        let mut modes = BTreeMap::new();
-        modes.insert(
-            PreviewKind::Text.key().to_string(),
-            FocusPreviewMode::Large,
-        );
-        items.set_focus_preview_modes(&modes);
+        items.set_focus_preview_mode(FocusPreviewMode::Large);
         let dir_str = temp.to_string_lossy().to_string();
         let big_item = file_item(9002, &dir_str, "big.txt", false);
-        items.show(false, false, &[big_item], Some(false), None);
+        items.show(false, false, &[big_item], Some(false), &[], None);
 
         assert!(find_named(&card, "focus-text-gutter"));
         let wrap = named(&card, "focus-text-wrap")
@@ -288,7 +281,7 @@ fn focus_card_text_note_directory_and_fallback_end_to_end() {
             &temp.file_name().unwrap().to_string_lossy(),
             true,
         );
-        items.show(false, false, &[dir_named], Some(false), None);
+        items.show(false, false, &[dir_named], Some(false), &[], None);
         let dir_box = named(&card, "focus-preview-dir");
         let mut labels = Vec::new();
         let mut row = dir_box.first_child();
@@ -306,7 +299,7 @@ fn focus_card_text_note_directory_and_fallback_end_to_end() {
 
         fs::write(temp.join("bin.dat"), [0u8, 159, 146, 150]).unwrap();
         let bin_item = file_item(9004, &dir_str, "bin.dat", false);
-        items.show(false, false, &[bin_item], Some(false), None);
+        items.show(false, false, &[bin_item], Some(false), &[], None);
         assert!(!find_named(&card, "focus-preview-text"));
         assert!(find_named(&card, "focus-fallback-icon"));
     });
@@ -316,25 +309,13 @@ fn focus_card_text_note_directory_and_fallback_end_to_end() {
 fn focus_preview_persistence_and_prev_next_navigation() {
     let dir = TempHome::new("focus-preview-prefs");
     let mut store = UiPrefsStore::load(dir.to_path_buf()).unwrap();
-    store
-        .set_focus_preview_mode(PreviewKind::Image, FocusPreviewMode::Large)
-        .unwrap();
-    store
-        .set_focus_preview_mode(PreviewKind::Text, FocusPreviewMode::Medium)
-        .unwrap();
     let mut enabled = BTreeMap::new();
     enabled.insert(PreviewKind::Directory.key().to_string(), false);
     store.set_focus_preview_enabled(enabled).unwrap();
+    let raw = fs::read_to_string(dir.join(UI_PREFS_FILE)).unwrap();
+    assert!(!raw.contains("focus_preview_modes"), "{raw}");
 
     let reloaded = UiPrefsStore::load(dir.to_path_buf()).unwrap();
-    assert_eq!(
-        reloaded.data.focus_preview_mode(PreviewKind::Image),
-        FocusPreviewMode::Large
-    );
-    assert_eq!(
-        reloaded.data.focus_preview_mode(PreviewKind::Text),
-        FocusPreviewMode::Medium
-    );
     assert!(focus_preview_enabled_in(
         &reloaded.data.focus_preview_enabled,
         PreviewKind::Image
@@ -350,10 +331,7 @@ fn focus_preview_persistence_and_prev_next_navigation() {
     )
     .unwrap();
     let legacy = UiPrefsStore::load(dir.to_path_buf()).unwrap();
-    assert_eq!(
-        legacy.data.focus_preview_mode(PreviewKind::Image),
-        FocusPreviewMode::Medium
-    );
+    assert_eq!(legacy.data.focus_text_font_size, 13);
 
     let a = file_item(10, "/tmp", "a.txt", false);
     let b = file_item(20, "/tmp", "b.txt", false);
@@ -394,7 +372,7 @@ fn focus_preview_persistence_and_prev_next_navigation() {
         focus_key_action(gdk::Key::c, ctrl, true, true, false, false).is_none()
     );
     assert!(!blocked_by_delete_preview(
-        &Msg::SetFocusPreviewMode(PreviewKind::Image, FocusPreviewMode::Large),
+        &Msg::SetFocusPreviewMode(FocusPreviewMode::Large),
         true
     ));
     assert!(!blocked_by_delete_preview(&Msg::StepFocus(1), true));
@@ -408,7 +386,14 @@ fn focus_preview_persistence_and_prev_next_navigation() {
             total: 60,
             has_more: true,
         }));
-        items.show(false, false, std::slice::from_ref(&cat), Some(false), None);
+        items.show(
+            false,
+            false,
+            std::slice::from_ref(&cat),
+            Some(false),
+            &[],
+            None,
+        );
 
         let prev = named(&items.root, "focus-nav-prev")
             .downcast::<gtk::Button>()
@@ -440,7 +425,14 @@ fn focus_preview_persistence_and_prev_next_navigation() {
             total: 60,
             has_more: true,
         }));
-        items.show(false, false, std::slice::from_ref(&cat), Some(false), None);
+        items.show(
+            false,
+            false,
+            std::slice::from_ref(&cat),
+            Some(false),
+            &[],
+            None,
+        );
         assert!(!prev.is_sensitive());
         assert!(next.is_sensitive());
         assert_eq!(pos_text(), "1 / 60+");
@@ -450,7 +442,7 @@ fn focus_preview_persistence_and_prev_next_navigation() {
             total: 3,
             has_more: false,
         }));
-        items.show(false, false, &[cat], Some(false), None);
+        items.show(false, false, &[cat], Some(false), &[], None);
         assert!(prev.is_sensitive());
         assert!(next.is_sensitive());
         assert_eq!(pos_text(), "1 / 3");
@@ -475,7 +467,7 @@ fn focus_preview_persistence_and_prev_next_navigation() {
             .expect("focus dimmer");
         pump_once();
         let dim_h = dimmer.height();
-        let expected_h = crate::model::preview::side_nav_height(dim_h) as f32;
+        let expected_h = crate::focus::preview::side_nav_height(dim_h) as f32;
         assert!(dim_h > 0);
         let prev_bounds = prev.compute_bounds(&dimmer).expect("prev bounds");
         let next_bounds = next.compute_bounds(&dimmer).expect("next bounds");
@@ -521,20 +513,11 @@ fn focus_card_large_sample_images_and_text_highlight_font_prefs() {
     crate::on_gtk_thread(|| {
         let (items, overlay, seen, db) = setup_items();
         let _win = crate::test_window(960, 700, &overlay);
-        let mut modes = BTreeMap::new();
-        modes.insert(
-            PreviewKind::Image.key().to_string(),
-            FocusPreviewMode::Large,
-        );
-        modes.insert(
-            PreviewKind::Text.key().to_string(),
-            FocusPreviewMode::Large,
-        );
-        items.set_focus_preview_modes(&modes);
+        items.set_focus_preview_mode(FocusPreviewMode::Large);
 
         let pano = db.items("name:panorama.jpg").unwrap()[0].clone();
         let tower = db.items("name:tower.jpg").unwrap()[0].clone();
-        items.show(false, false, &[pano], Some(false), None);
+        items.show(false, false, &[pano], Some(false), &[], None);
         let card = descendants(items.root.upcast_ref())
             .into_iter()
             .find(|w| w.has_css_class("focus-card"))
@@ -542,16 +525,18 @@ fn focus_card_large_sample_images_and_text_highlight_font_prefs() {
         assert!(find_named(&card, "focus-image-canvas"));
         assert!(fit_image_scale(4000.0, 1200.0, 960.0, 700.0, false) < 1.0);
 
-        items.show(false, false, &[tower], Some(false), None);
+        items.show(false, false, &[tower], Some(false), &[], None);
         assert!(find_named(&card, "focus-image-canvas"));
         assert!(fit_image_scale(1200.0, 4000.0, 960.0, 700.0, false) < 1.0);
 
         let rs = db.items("name:main.rs").unwrap()[0].clone();
-        items.show(false, false, &[rs], Some(false), None);
+        items.show(false, false, &[rs], Some(false), &[], None);
         let tv = named(&card, "focus-preview-text")
             .downcast::<gtk::TextView>()
             .unwrap();
-        assert!(tv.buffer().tag_table().size() > 1);
+        assert!(crate::pump_until(std::time::Duration::from_secs(5), || {
+            tv.buffer().tag_table().size() > 1
+        }));
 
         let inc = named(&card, "focus-text-font-inc")
             .downcast::<gtk::Button>()
@@ -569,11 +554,13 @@ fn focus_card_large_sample_images_and_text_highlight_font_prefs() {
 
         let toml = db.items("name:Cargo.toml").unwrap()[0].clone();
         items.set_focus_text_font_size(15);
-        items.show(false, false, &[toml], Some(false), None);
+        items.show(false, false, &[toml], Some(false), &[], None);
         let toml_tv = named(&card, "focus-preview-text")
             .downcast::<gtk::TextView>()
             .unwrap();
-        assert!(toml_tv.buffer().tag_table().size() > 1);
+        assert!(crate::pump_until(std::time::Duration::from_secs(5), || {
+            toml_tv.buffer().tag_table().size() > 1
+        }));
         let reloaded_reset = named(&card, "focus-text-font-reset")
             .downcast::<gtk::Button>()
             .unwrap();
@@ -640,6 +627,7 @@ fn focus_card_id_tab_hud_badge_stack_tooltip_and_copy() {
                 false,
                 std::slice::from_ref(item),
                 Some(false),
+                &[],
                 None,
             );
             let tab = named(&items.root, "focus-id-tab");
@@ -694,7 +682,7 @@ fn focus_card_id_tab_hud_badge_stack_tooltip_and_copy() {
         dir_item
             .tags
             .push(TypedTag::new(SType::IsDir, "true"), Origin::Builtin);
-        items.show(false, false, &[dir_item], None, None);
+        items.show(false, false, &[dir_item], None, &[], None);
         let dir_tab = named(&items.root, "focus-id-tab");
         let dir_img = descendants(&dir_tab)
             .into_iter()
@@ -705,7 +693,7 @@ fn focus_card_id_tab_hud_badge_stack_tooltip_and_copy() {
 
         let tag_item =
             Item::new_empty(origin_stored(Origin::User, 11), ItemKind::Tag);
-        items.show(false, false, &[tag_item], None, None);
+        items.show(false, false, &[tag_item], None, &[], None);
         let tag_tab = named(&items.root, "focus-id-tab");
         let tag_img = descendants(&tag_tab)
             .into_iter()
@@ -716,7 +704,7 @@ fn focus_card_id_tab_hud_badge_stack_tooltip_and_copy() {
 
         let type_item =
             Item::new_empty(origin_stored(Origin::User, 12), ItemKind::Type);
-        items.show(false, false, &[type_item], None, None);
+        items.show(false, false, &[type_item], None, &[], None);
         let type_tab = named(&items.root, "focus-id-tab");
         let type_img = descendants(&type_tab)
             .into_iter()
@@ -727,7 +715,7 @@ fn focus_card_id_tab_hud_badge_stack_tooltip_and_copy() {
 
         // Volatile items show dimmed `~` badge with disabled copy.
         let vol = Item::new_empty(ItemId::Volatile(0), ItemKind::Tag);
-        items.show(false, false, &[vol], None, None);
+        items.show(false, false, &[vol], None, &[], None);
         let vol_tab = named(&items.root, "focus-id-tab");
         assert!(vol_tab.is_visible());
         assert!(vol_tab.has_css_class("focus-id-tab-volatile"));
@@ -764,7 +752,7 @@ fn focus_card_id_tab_hud_badge_stack_tooltip_and_copy() {
         vol_search
             .tags
             .push(TypedTag::new(SType::Type, "tag"), Origin::Builtin);
-        items.show(false, false, &[vol_search], None, None);
+        items.show(false, false, &[vol_search], None, &[], None);
         let vol_search_tab = named(&items.root, "focus-id-tab");
         assert!(vol_search_tab.is_visible());
         let vol_search_img = descendants(&vol_search_tab)
@@ -783,7 +771,7 @@ fn focus_card_id_tab_hud_badge_stack_tooltip_and_copy() {
             Item::new_empty(ItemId::Volatile(2), ItemKind::Tag),
             Item::new_empty(ItemId::Volatile(3), ItemKind::Volatile),
         ];
-        items.show(false, false, &vol_stack, None, None);
+        items.show(false, false, &vol_stack, None, &[], None);
         let vol_stack_tab = named(&items.root, "focus-id-tab");
         assert!(vol_stack_tab.is_visible());
         let vol_stack_num = descendants(&vol_stack_tab)
@@ -814,7 +802,7 @@ fn focus_card_id_tab_hud_badge_stack_tooltip_and_copy() {
                 Item::new_empty(origin_stored(Origin::File, i), ItemKind::File)
             })
             .collect();
-        items.show(false, false, &stack, None, None);
+        items.show(false, false, &stack, None, &[], None);
         let stack_tab = named(&items.root, "focus-id-tab");
         assert!(stack_tab.is_visible());
         assert!(descendants(&stack_tab)
@@ -841,14 +829,16 @@ fn focus_card_id_tab_hud_badge_stack_tooltip_and_copy() {
 
         // Text Large preview places borderless ID cutout inside top-left
         // and offsets viewer bar past it so the title never overlaps.
-        let mut text_modes = BTreeMap::new();
-        text_modes.insert(
-            PreviewKind::Text.key().to_string(),
-            FocusPreviewMode::Large,
-        );
-        items.set_focus_preview_modes(&text_modes);
+        items.set_focus_preview_mode(FocusPreviewMode::Large);
         let readme = db.items("name:README.md").unwrap()[0].clone();
-        items.show(false, false, std::slice::from_ref(&readme), None, None);
+        items.show(
+            false,
+            false,
+            std::slice::from_ref(&readme),
+            None,
+            &[],
+            None,
+        );
         let shell = named(&items.root, "focus-card-shell");
         let text_tab = named(&shell, "focus-id-tab");
         let text_card = descendants(&shell)
@@ -890,14 +880,9 @@ fn focus_card_id_tab_hud_badge_stack_tooltip_and_copy() {
         );
 
         // Image Large Viewer moves ID badge into HUD top bar.
-        let mut modes = BTreeMap::new();
-        modes.insert(
-            PreviewKind::Image.key().to_string(),
-            FocusPreviewMode::Large,
-        );
-        items.set_focus_preview_modes(&modes);
+        items.set_focus_preview_mode(FocusPreviewMode::Large);
         let cat = db.items("name:cat.png").unwrap()[0].clone();
-        items.show(false, false, std::slice::from_ref(&cat), None, None);
+        items.show(false, false, std::slice::from_ref(&cat), None, &[], None);
         assert!(!named(&items.root, "focus-id-tab").is_visible());
         let viewer_bar = named(&items.root, "focus-viewer-bar");
         let hud_id = named(&viewer_bar, "focus-viewer-id");
@@ -910,6 +895,239 @@ fn focus_card_id_tab_hud_badge_stack_tooltip_and_copy() {
             msgs.iter()
                 .any(|m| matches!(m, Msg::CopyText(t) if t == &want_cat)),
             "{msgs:?}"
+        );
+    });
+}
+
+#[test]
+fn focus_click_reuses_side_library_chips_and_keeps_preview_and_exclusions() {
+    use crate::domain::tags::parse_tag;
+
+    crate::on_gtk_thread(|| {
+        let dir = TempHome::new("focus-click-reuse-chips");
+        let db = Db::shared_samples();
+        let mut app = crate::app::App::new_for_test(db.clone(), &dir);
+        let main_rs = db.items("name:main.rs").unwrap()[0].clone();
+        let tag_project = parse_tag("project:selector").unwrap();
+        let tag_status = parse_tag("status:todo").unwrap();
+
+        let initial_lib = app.side.visible_library_tag_order_for_test();
+        assert!(
+            initial_lib.contains(&tag_project)
+                && initial_lib.contains(&tag_status),
+            "initial library must contain sample tags: {initial_lib:?}"
+        );
+        let survivor = initial_lib
+            .iter()
+            .find(|t| **t != tag_project && **t != tag_status)
+            .expect("must have at least one non-attached library tag")
+            .clone();
+        let survivor_ptr = app
+            .side
+            .library_chip_widget_ptr_for_test(&survivor)
+            .expect("survivor chip widget ptr");
+        let project_ptr = app
+            .side
+            .library_chip_widget_ptr_for_test(&tag_project)
+            .expect("project chip widget ptr");
+
+        app.handle(Msg::StageTempItems(vec![main_rs.id])).unwrap();
+        app.handle(Msg::ClearUnpinnedFinder).unwrap();
+        app.handle(Msg::ClickItem {
+            id: main_rs.id,
+            ctrl: false,
+            shift: false,
+        })
+        .unwrap();
+        app.refresh();
+
+        let card = descendants(app.list.root.upcast_ref())
+            .into_iter()
+            .find(|w| w.has_css_class("focus-card"))
+            .expect("focus card");
+        let tv = named(&card, "focus-preview-text")
+            .downcast::<gtk::TextView>()
+            .expect("focus text preview");
+        assert!(
+            crate::pump_until(std::time::Duration::from_secs(5), || {
+                tv.buffer().tag_table().size() > 1
+            }),
+            "focus text preview must apply syntax highlight"
+        );
+
+        let attached = app.side.visible_attached_tag_order_for_test();
+        assert!(attached.contains(&tag_project), "{attached:?}");
+        assert!(attached.contains(&tag_status), "{attached:?}");
+        let focused_lib = app.side.visible_library_tag_order_for_test();
+        assert!(
+            !focused_lib.contains(&tag_project)
+                && !focused_lib.contains(&tag_status),
+            "attached tags must not appear in visible library: {focused_lib:?}"
+        );
+        assert_eq!(
+            app.side.library_chip_widget_ptr_for_test(&survivor),
+            Some(survivor_ptr),
+            "surviving library chip widget must be reused on focus"
+        );
+
+        app.handle(Msg::ClickBackground).unwrap();
+        app.refresh();
+
+        let restored_lib = app.side.visible_library_tag_order_for_test();
+        assert!(
+            restored_lib.contains(&tag_project)
+                && restored_lib.contains(&tag_status),
+            "excluded tags must reappear on unfocus: {restored_lib:?}"
+        );
+        assert_eq!(
+            app.side.library_chip_widget_ptr_for_test(&survivor),
+            Some(survivor_ptr),
+            "surviving library chip widget must be reused on unfocus"
+        );
+        assert_eq!(
+            app.side.library_chip_widget_ptr_for_test(&tag_project),
+            Some(project_ptr),
+            "hidden library chip widget must be reused on unfocus"
+        );
+    });
+}
+
+#[test]
+fn focus_preview_mode_persists_across_step_and_resets_on_close() {
+    crate::on_gtk_thread(|| {
+        let dir = TempHome::new("focus-preview-session");
+        let db = Rc::new(Db::with_samples().unwrap());
+        let mut app = crate::app::App::new_for_test(db.clone(), &dir);
+        let cat = db.items("name:cat.png").unwrap()[0].clone();
+        let readme = db.items("name:README.md").unwrap()[0].clone();
+        app.items = vec![cat.clone(), readme.clone()];
+
+        app.focus_on(vec![cat.id]);
+        app.refresh();
+        assert_eq!(app.focus_preview_mode, FocusPreviewMode::Medium);
+        assert!(app.list.focus.card.has_css_class("focus-card-medium"));
+
+        app.handle(Msg::SetFocusPreviewMode(FocusPreviewMode::Large))
+            .unwrap();
+        app.refresh();
+        assert_eq!(app.focus_preview_mode, FocusPreviewMode::Large);
+        assert!(app.list.focus.card.has_css_class("focus-card-large"));
+
+        // Stepping across preview kinds (image -> text -> image) keeps Large.
+        app.handle(Msg::StepFocus(1)).unwrap();
+        app.refresh();
+        assert_eq!(app.focus_preview_mode, FocusPreviewMode::Large);
+        assert!(app.list.focus.card.has_css_class("focus-card-large"));
+        app.handle(Msg::StepFocus(-1)).unwrap();
+        app.refresh();
+        assert_eq!(app.focus_preview_mode, FocusPreviewMode::Large);
+        assert!(app.list.focus.card.has_css_class("focus-card-large"));
+
+        // Closing resets back to Medium on next open.
+        app.handle(Msg::ClickBackground).unwrap();
+        app.refresh();
+        assert_eq!(app.focus_preview_mode, FocusPreviewMode::Medium);
+        assert_eq!(
+            app.list.focus.focus_preview_mode(),
+            FocusPreviewMode::Medium
+        );
+        app.focus_on(vec![cat.id]);
+        app.refresh();
+        assert_eq!(app.focus_preview_mode, FocusPreviewMode::Medium);
+        assert!(app.list.focus.card.has_css_class("focus-card-medium"));
+        assert!(!app.list.focus.card.has_css_class("focus-card-large"));
+
+        let prefs_path = dir.join(UI_PREFS_FILE);
+        if prefs_path.exists() {
+            let raw = fs::read_to_string(prefs_path).unwrap();
+            assert!(!raw.contains("focus_preview_modes"), "{raw}");
+        }
+    });
+}
+
+#[test]
+fn focus_card_medium_scales_across_large_medium_and_small_windows() {
+    use std::time::Duration;
+
+    crate::on_gtk_thread(|| {
+        let (items, overlay, _seen, db) = setup_items();
+        let readme = db.items("name:README.md").unwrap()[0].clone();
+        let dimmer = descendants(items.root.upcast_ref())
+            .into_iter()
+            .find(|w| w.has_css_class("focus-dimmer"))
+            .expect("focus dimmer");
+        let card = descendants(items.root.upcast_ref())
+            .into_iter()
+            .find(|w| w.has_css_class("focus-card"))
+            .expect("focus card");
+
+        let wait_size = |w: i32, h: i32| {
+            crate::pump_until(Duration::from_secs(2), || {
+                (dimmer.width() - w).abs() <= 4
+                    && (dimmer.height() - h).abs() <= 4
+            });
+            pump_layout();
+        };
+
+        // Large pane: expands proportionally (72%).
+        let guard = crate::test_window(1100, 740, &overlay);
+        items.show(
+            false,
+            false,
+            std::slice::from_ref(&readme),
+            Some(false),
+            &[],
+            None,
+        );
+        wait_size(1100, 740);
+        let (lw, lh) = focus_medium_card_size(dimmer.width(), dimmer.height());
+        assert!(lw > 560 && lh > 440, "expected growth: ({lw}, {lh})");
+        assert_eq!((card.width(), card.height()), (lw, lh));
+        drop(guard);
+
+        // Medium pane: holds base size 560x440.
+        let guard = crate::test_window(700, 550, &overlay);
+        wait_size(700, 550);
+        assert_eq!((card.width(), card.height()), (560, 440));
+        drop(guard);
+
+        // Small pane: shrinks inside frame margin (pane - 32).
+        let guard = crate::test_window(480, 380, &overlay);
+        wait_size(480, 380);
+        let (sw, sh) = focus_medium_card_size(dimmer.width(), dimmer.height());
+        assert!(sw < 560 && sh < 440, "expected shrink: ({sw}, {sh})");
+        assert!(card.width() < 560, "card.width={}", card.width());
+        assert!(card.height() < 440, "card.height={}", card.height());
+        assert!(
+            card.width() <= dimmer.width(),
+            "card={} dimmer={}",
+            card.width(),
+            dimmer.width()
+        );
+        assert!(
+            card.height() <= dimmer.height(),
+            "card={} dimmer={}",
+            card.height(),
+            dimmer.height()
+        );
+        drop(guard);
+
+        // Compact card: shrinks cleanly on narrow pane.
+        let mut short_item =
+            Item::new_empty(ItemId::Stored(109), ItemKind::Item);
+        short_item
+            .tags
+            .push(TypedTag::new(SType::Name, "short"), Origin::User);
+        let _guard = crate::test_window(360, 400, &overlay);
+        items.show(false, false, &[short_item], Some(false), &[], None);
+        wait_size(360, 400);
+        let expected_compact = focus_compact_card_width(dimmer.width(), 0);
+        assert!(expected_compact < 400);
+        assert!(
+            card.width() < 400 && card.width() <= dimmer.width(),
+            "compact card.width={} dimmer.width={}",
+            card.width(),
+            dimmer.width()
         );
     });
 }

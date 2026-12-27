@@ -8,7 +8,7 @@ fn stored_type_and_tag_focus_cache_resolves_and_opens_focus_card() {
 
 fn run_stored_type_and_tag_focus(db: Db) {
     let (ctx, overlay, _seen) = setup_with_db(db);
-    let items_ui = Items::new(&ctx);
+    let items_ui = Items::new(&ctx.shell(), ctx.db.clone());
     overlay.set_child(Some(&items_ui.root));
     let _win = crate::test_window(900, 600, &overlay);
 
@@ -31,7 +31,7 @@ fn run_stored_type_and_tag_focus(db: Db) {
         std::slice::from_ref(&type_item),
     );
     assert_eq!(resolved_type, vec![type_item]);
-    items_ui.show(false, false, &resolved_type, Some(false), None);
+    items_ui.show(false, false, &resolved_type, Some(false), &[], None);
     pump_once();
     let labels: Vec<String> = focus_card_buttons(&items_ui.root)
         .iter()
@@ -49,7 +49,7 @@ fn run_stored_type_and_tag_focus(db: Db) {
         std::slice::from_ref(&tag_item),
     );
     assert_eq!(resolved_tag, vec![tag_item]);
-    items_ui.show(false, false, &resolved_tag, Some(false), None);
+    items_ui.show(false, false, &resolved_tag, Some(false), &[], None);
     pump_once();
     let labels: Vec<String> = focus_card_buttons(&items_ui.root)
         .iter()
@@ -70,7 +70,7 @@ fn query_bar_compacts_same_length_labels_only_when_overflowing() {
 fn run_query_bar_compacts_when_overflowing() {
     let (ctx, overlay, _seen) = setup();
     let long_path = "/workspace/selector/mock/module";
-    let bar_wide = Bar::new(&ctx);
+    let bar_wide = Bar::new(&ctx.shell(), ctx.db.clone());
     let root_wide = gtk::Box::new(gtk::Orientation::Vertical, 0);
     root_wide.append(&bar_wide.header);
     overlay.set_child(Some(&root_wide));
@@ -137,7 +137,7 @@ fn run_query_bar_compacts_when_overflowing() {
     drop(_win);
 
     let (ctx2, overlay2, _seen2) = setup();
-    let bar_narrow = Bar::new(&ctx2);
+    let bar_narrow = Bar::new(&ctx2.shell(), ctx2.db.clone());
     let root_narrow = gtk::Box::new(gtk::Orientation::Vertical, 0);
     root_narrow.append(&bar_narrow.header);
     overlay2.set_child(Some(&root_narrow));
@@ -167,9 +167,9 @@ fn bottom_pane_compacts_same_length_labels_before_hiding_overflow() {
 
 fn run_bottom_pane_label_compaction() {
     let (ctx, overlay, _seen) = setup();
-    let side = Side::new(&ctx);
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    root.append(&side.stage);
+    let stage = crate::stage::StagePane::new(&ctx.shell());
+    root.append(&stage.root);
     overlay.set_child(Some(&root));
     let _win = crate::test_window(700, 400, &overlay);
 
@@ -179,14 +179,14 @@ fn run_bottom_pane_label_compaction() {
         ItemId::Stored(50),
         long_item.into(),
     ));
-    side.show_stage(&single, false);
+    stage.show(&single);
     pump_once();
     assert!(
-        visible_label_identicons(side.stage.upcast_ref()).is_empty(),
+        visible_label_identicons(stage.root.upcast_ref()).is_empty(),
         "single stage item fitting width must not compact"
     );
     assert!(
-        visible_label_texts(side.stage.upcast_ref())
+        visible_label_texts(stage.root.upcast_ref())
             .iter()
             .any(|t| t == long_item),
         "single fitting stage item must display full text"
@@ -194,9 +194,9 @@ fn run_bottom_pane_label_compaction() {
     drop(_win);
 
     let (ctx2, overlay2, _seen2) = setup();
-    let side2 = Side::new(&ctx2);
+    let stage2 = crate::stage::StagePane::new(&ctx2.shell());
     let root2 = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    root2.append(&side2.stage);
+    root2.append(&stage2.root);
     overlay2.set_child(Some(&root2));
     let _win = crate::test_window(620, 400, &overlay2);
 
@@ -209,16 +209,24 @@ fn run_bottom_pane_label_compaction() {
         parse_tag("project:long_bravo_12").unwrap(),
     ));
     shelf.push_explicit(Staged::Items(vec![
-        (ItemId::Stored(51), "staged_stack_doc.txt".into()),
-        (ItemId::Stored(52), "second.txt".into()),
+        crate::stage::StagedItem::new(
+            ItemId::Stored(51),
+            "staged_stack_doc.txt".into(),
+            false,
+        ),
+        crate::stage::StagedItem::new(
+            ItemId::Stored(52),
+            "second.txt".into(),
+            false,
+        ),
     ]));
     shelf.push_explicit(Staged::single_type(TagType::from(
         "very_long_overflow_type_name",
     )));
-    side2.show_stage(&shelf, false);
+    stage2.show(&shelf);
     pump_once();
 
-    let chips = stage_chip_buttons(&side2.stage);
+    let chips = stage_chip_buttons(&stage2.root);
     assert_eq!(chips.len(), 5);
     assert_eq!(
         visible_label_identicons(chips[1].upcast_ref()).len(),
@@ -257,7 +265,7 @@ fn run_right_pane_card_and_focus_tags() {
     let kind_tag = parse_tag("item_kind:file").unwrap();
 
     let (ctx, overlay, _seen) = setup();
-    let side = Side::new(&ctx);
+    let side = Side::new(&ctx.shell(), ctx.db.clone(), ctx.db.clone());
     let mut item = Item::new_empty(ItemId::Stored(901), ttfm::ItemKind::File);
     item.tags.push(short_tag.clone(), ttfm::Origin::User);
     item.tags.push(long_tag.clone(), ttfm::Origin::User);
@@ -287,7 +295,7 @@ fn run_right_pane_card_and_focus_tags() {
 
     // Wide right pane shows full text without identicon.
     let (ctx_w, overlay_w, _) = setup();
-    let side_w = Side::new(&ctx_w);
+    let side_w = Side::new(&ctx_w.shell(), ctx_w.db.clone(), ctx_w.db.clone());
     side_w.inspector.set_hexpand(true);
     overlay_w.set_child(Some(&side_w.inspector));
     let _win = crate::test_window(900, 500, &overlay_w);
@@ -306,15 +314,15 @@ fn run_right_pane_card_and_focus_tags() {
 
     // Center pane card shows tag icons with tooltips; Focus Card keeps chips off.
     let (ctx_i, overlay_i, _) = setup();
-    let items_ui = Items::new(&ctx_i);
+    let items_ui = Items::new(&ctx_i.shell(), ctx_i.db.clone());
     let items_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
     items_box.append(&items_ui.root);
     overlay_i.set_child(Some(&items_box));
     let _win = crate::test_window(900, 600, &overlay_i);
 
     items_ui.set_items(std::slice::from_ref(&item), false);
-    items_ui.set_grid_size(crate::model::view_prefs::CardSize::IconLarge);
-    items_ui.show(false, false, &[], None, None);
+    items_ui.set_grid_size(crate::browser::prefs::CardSize::IconLarge);
+    items_ui.show(false, false, &[], None, &[], None);
     pump_once();
     let card = item_card_widget(&items_ui.root, &item);
     let card_icons: Vec<gtk::Widget> = descendants(&card)
@@ -328,7 +336,14 @@ fn run_right_pane_card_and_focus_tags() {
         Some(long_text.as_str())
     );
 
-    items_ui.show(false, false, std::slice::from_ref(&item), Some(false), None);
+    items_ui.show(
+        false,
+        false,
+        std::slice::from_ref(&item),
+        Some(false),
+        &[],
+        None,
+    );
     pump_once();
     let focus = descendants(items_ui.root.upcast_ref())
         .into_iter()
@@ -394,14 +409,15 @@ fn run_id_tags_and_tag_copy() {
 
     // Wide stage pane uses origin icon for item_id and identicon for file_id.
     let (ctx, overlay, seen) = setup();
-    let side = Side::new(&ctx);
-    let items_ui = Items::new(&ctx);
-    let bar = Bar::new(&ctx);
+    let side = Side::new(&ctx.shell(), ctx.db.clone(), ctx.db.clone());
+    let items_ui = Items::new(&ctx.shell(), ctx.db.clone());
+    let bar = Bar::new(&ctx.shell(), ctx.db.clone());
+    let stage = crate::stage::StagePane::new(&ctx.shell());
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
     root.append(&bar.header);
     root.append(&items_ui.root);
     root.append(&side.inspector);
-    root.append(&side.stage);
+    root.append(&stage.root);
     overlay.set_child(Some(&root));
     let _win = crate::test_window(1100, 760, &overlay);
 
@@ -409,9 +425,9 @@ fn run_id_tags_and_tag_copy() {
     shelf.push_explicit(Staged::single_tag(item_tag.clone()));
     shelf.push_explicit(Staged::single_tag(file_tag.clone()));
     shelf.push_explicit(Staged::single_tag(plain_tag.clone()));
-    side.show_stage(&shelf, false);
+    stage.show(&shelf);
     pump_once();
-    let chips = stage_chip_buttons(&side.stage);
+    let chips = stage_chip_buttons(&stage.root);
     assert!(visible_label_identicons(chips[0].upcast_ref()).is_empty());
     let stage_id_icons = visible_origin_id_icons(chips[0].upcast_ref());
     assert_eq!(stage_id_icons.len(), 1);
@@ -490,7 +506,7 @@ fn run_id_tags_and_tag_copy() {
     item.tags.push(item_tag.clone(), ttfm::Origin::User);
     item.tags.push(file_tag.clone(), ttfm::Origin::User);
     items_ui.set_items(std::slice::from_ref(&item), false);
-    items_ui.show(false, false, &[], None, None);
+    items_ui.show(false, false, &[], None, &[], None);
     pump_once();
     let card = item_card_widget(&items_ui.root, &item);
     let card_icons: Vec<gtk::Widget> = descendants(&card)
@@ -507,7 +523,14 @@ fn run_id_tags_and_tag_copy() {
         Some(file_text.as_str())
     );
 
-    items_ui.show(false, false, std::slice::from_ref(&item), Some(false), None);
+    items_ui.show(
+        false,
+        false,
+        std::slice::from_ref(&item),
+        Some(false),
+        &[],
+        None,
+    );
     pump_once();
     let focus = descendants(items_ui.root.upcast_ref())
         .into_iter()
@@ -520,7 +543,7 @@ fn run_id_tags_and_tag_copy() {
     let focus_labels = visible_label_texts(&focus);
     assert!(!focus_labels.iter().any(|t| t == &item_text));
     assert!(!focus_labels.iter().any(|t| t == &file_text));
-    items_ui.show(false, false, &[], None, None);
+    items_ui.show(false, false, &[], None, &[], None);
 
     // Query-bar tag block right-click offers "コピー" -> Msg::CopyText.
     bar.show(&QueryBar::new(&file_text));
@@ -621,15 +644,16 @@ fn drop_value_on_query_bar(bar: &Bar, value: &glib::Value) {
 
 fn run_type_stack_and_tab_gestures(db: Db) {
     let (ctx, overlay, seen) = setup_with_db(db);
-    let bar = Bar::new(&ctx);
-    let side = Side::new(&ctx);
-    let items_ui = Items::new(&ctx);
+    let bar = Bar::new(&ctx.shell(), ctx.db.clone());
+    let side = Side::new(&ctx.shell(), ctx.db.clone(), ctx.db.clone());
+    let stage = crate::stage::StagePane::new(&ctx.shell());
+    let items_ui = Items::new(&ctx.shell(), ctx.db.clone());
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
     root.append(&bar.header);
     let center = gtk::Box::new(gtk::Orientation::Vertical, 0);
     items_ui.root.set_vexpand(true);
     center.append(&items_ui.root);
-    center.append(&side.stage);
+    center.append(&stage.root);
     let paned = gtk::Paned::new(gtk::Orientation::Horizontal);
     paned.set_position(820);
     paned.set_start_child(Some(&center));
@@ -670,10 +694,10 @@ fn run_type_stack_and_tab_gestures(db: Db) {
     let tag_stack_id = shelf
         .push_explicit(Staged::Tags(vec![tag_a.clone(), tag_b.clone()]))
         .unwrap();
-    side.show_stage(&shelf, false);
+    stage.show(&shelf);
     pump_once();
 
-    let chips = stage_chip_buttons(&side.stage);
+    let chips = stage_chip_buttons(&stage.root);
     assert_eq!(chips.len(), 3);
     assert!(chips[2].has_css_class("stack-chip"));
     assert!(chips[2].has_css_class("stage-temp"));
@@ -740,7 +764,7 @@ fn run_type_stack_and_tab_gestures(db: Db) {
     // 2. Focus card for Type stack shows actions + "アイテムとして表示".
     let type_items =
         vec![virtual_type_item(&t_proj), virtual_type_item(&t_status)];
-    items_ui.show(false, false, &type_items, Some(false), None);
+    items_ui.show(false, false, &type_items, Some(false), &[], None);
     pump_once();
     let focus = descendants(items_ui.root.upcast_ref())
         .into_iter()
@@ -795,7 +819,7 @@ fn run_type_stack_and_tab_gestures(db: Db) {
     assert!(ctx.db.create_type(&mood).unwrap());
     let type_cell_item = ctx.db.find_type_item(&mood).unwrap();
     items_ui.set_items(std::slice::from_ref(&type_cell_item), false);
-    items_ui.show(false, false, &[], None, None);
+    items_ui.show(false, false, &[], None, &[], None);
     pump_once();
     let type_card = item_card_widget(&items_ui.root, &type_cell_item);
     let type_cell = type_card.parent().unwrap();
@@ -866,4 +890,141 @@ fn run_type_stack_and_tab_gestures(db: Db) {
         Msg::Dropped(Payload::Tag(t, Origin::Library), Zone::Query)
             if *t == type_star
     )));
+}
+
+#[test]
+fn file_id_tag_defs_render_identicons_across_center_focus_and_stage() {
+    crate::on_gtk_thread(|| {
+        let (ctx, overlay, seen) = setup();
+        let _win = crate::test_window(900, 640, &overlay);
+        let items_ui = Items::new(&ctx.shell(), ctx.db.clone());
+        let stage = crate::stage::StagePane::new(&ctx.shell());
+        let base = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        base.append(&items_ui.root);
+        base.append(&stage.root);
+        overlay.set_child(Some(&base));
+
+        let mut def_a =
+            Item::new_empty(ItemId::Stored(501), ttfm::ItemKind::Tag);
+        def_a.tags.push(
+            TypedTag::new(SType::Definition, "file_id:deadbeef"),
+            ttfm::Origin::Builtin,
+        );
+        let mut def_b =
+            Item::new_empty(ItemId::Stored(502), ttfm::ItemKind::Tag);
+        def_b.tags.push(
+            TypedTag::new(SType::Definition, "file_id:cafebabe"),
+            ttfm::Origin::Builtin,
+        );
+        let mut file_a =
+            Item::new_empty(ItemId::Stored(503), ttfm::ItemKind::File);
+        file_a.tags.push(
+            TypedTag::new(SType::Name, "sample.txt"),
+            ttfm::Origin::Builtin,
+        );
+        file_a
+            .tags
+            .push(TypedTag::new("file_id", "deadbeef"), ttfm::Origin::Builtin);
+
+        let has_label_icon = |w: &gtk::Widget| {
+            descendants(w)
+                .into_iter()
+                .any(|d| d.has_css_class("label-identicon"))
+        };
+        let label_texts = |w: &gtk::Widget| -> Vec<String> {
+            descendants(w)
+                .into_iter()
+                .filter_map(|d| d.downcast::<gtk::Label>().ok())
+                .map(|l| l.text().to_string())
+                .collect()
+        };
+
+        // 1. Grid card title.
+        items_ui.set_items(std::slice::from_ref(&def_a), false);
+        items_ui.show(false, false, &[], None, &[], None);
+        pump_once();
+        let card = item_card_widget(&items_ui.root, &def_a);
+        let card_title = named_widget(&card, "item-card-title");
+        assert!(has_label_icon(&card_title));
+        assert!(label_texts(&card_title).contains(&"file_id:".to_string()));
+        assert!(!label_texts(&card_title)
+            .iter()
+            .any(|t| t.contains("deadbeef")));
+
+        // 2. List view "name" column and "file_id" column.
+        items_ui.set_list_columns(&["name".into(), "file_id".into()]);
+        items_ui.set_items(&[def_a.clone(), file_a.clone()], false);
+        items_ui.show(true, false, &[], None, &[], None);
+        pump_once();
+        let col_view = named_widget(&items_ui.root, "items-column-view");
+        let name_row = descendants(&col_view)
+            .into_iter()
+            .find(|w| {
+                w.has_css_class("item-row")
+                    && w.widget_name() == def_a.id.to_string()
+            })
+            .expect("file_id def name row");
+        assert!(has_label_icon(&name_row));
+        assert!(label_texts(&name_row).contains(&"file_id:".to_string()));
+        let fid_cell = descendants(&col_view)
+            .into_iter()
+            .find(|w| {
+                w.has_css_class("item-row")
+                    && !w.has_css_class("item-drag-handle")
+                    && w.widget_name() == file_a.id.to_string()
+            })
+            .expect("file_id column cell");
+        assert!(has_label_icon(&fid_cell));
+        assert!(!label_texts(&fid_cell)
+            .iter()
+            .any(|t| t.contains("deadbeef")));
+
+        // 3. Focus card single title and stack member buttons.
+        items_ui.show(
+            false,
+            false,
+            std::slice::from_ref(&def_a),
+            None,
+            &[],
+            None,
+        );
+        pump_once();
+        let focus = descendants(items_ui.root.upcast_ref())
+            .into_iter()
+            .find(|w| w.has_css_class("focus-card"))
+            .unwrap();
+        let ftitle = named_widget(&focus, "focus-title-label");
+        assert!(has_label_icon(&ftitle));
+        assert!(label_texts(&ftitle).contains(&"file_id:".to_string()));
+        assert!(!label_texts(&ftitle).iter().any(|t| t.contains("deadbeef")));
+
+        items_ui.show(false, false, &[def_a.clone(), def_b], None, &[], None);
+        pump_once();
+        let focus = descendants(items_ui.root.upcast_ref())
+            .into_iter()
+            .find(|w| w.has_css_class("focus-card"))
+            .unwrap();
+        let member_btns: Vec<gtk::Button> = descendants(&focus)
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::Button>().ok())
+            .filter(|b| has_label_icon(b.upcast_ref()))
+            .collect();
+        assert_eq!(member_btns.len(), 2);
+
+        // 4. Bottom stage pane chip.
+        let mut shelf = StageShelf::default();
+        shelf.push_explicit(Staged::single_item(
+            def_a.id,
+            "file_id:deadbeef".into(),
+        ));
+        stage.show(&shelf);
+        pump_once();
+        let stage_chips = descendants(stage.root.upcast_ref())
+            .into_iter()
+            .filter(|w| w.has_css_class("label-identicon"))
+            .filter(|w| w.is_visible())
+            .count();
+        assert!(stage_chips >= 1, "stage chip must show visible identicon");
+        let _ = drain(&seen);
+    });
 }

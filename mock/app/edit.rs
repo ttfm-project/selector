@@ -1,22 +1,19 @@
-mod preview;
-
 use ttfm::edit::QueryType;
 use ttfm::types::{ItemId, SType};
-use ttfm::{ItemKind, Origin, TagType, TypedTag};
+use ttfm::{ItemKind, TagType, TypedTag};
 
-pub(crate) use self::preview::{
-    delete_preview_banner_icon, delete_preview_banner_texts,
+use super::delete_preview::{
     delete_preview_query, DeletePreview, DeleteTargetKind,
 };
 use super::{App, Outcome};
-use crate::model::db::{DeleteResult, DeleteSummary, PAGE_SIZE};
-use crate::model::rank_adjust::{apply_edit_rank_boost, now_unix_secs};
-use crate::model::tags::{
-    build_replace_old_query, can_untag, escape_ttql_quoted, id_query,
-    is_editable, item_edit_query, item_title, tag_exact_search_query, tag_text,
+use crate::domain::db::{DeleteResult, DeleteSummary, PAGE_SIZE};
+use crate::domain::rank_adjust::{apply_edit_rank_boost, now_unix_secs};
+use crate::domain::tags::{
+    build_replace_old_query, can_untag, id_query, is_editable, item_edit_query,
+    tag_exact_search_query, tag_text,
 };
-use crate::ui::dialogs::Prompt;
-use crate::ui::dnd::Origin as DndOrigin;
+use crate::kit::dialogs::Prompt;
+use crate::kit::dnd::Origin as DndOrigin;
 
 impl App {
     pub(super) fn search_query_for_targets(
@@ -97,7 +94,7 @@ impl App {
         }
         if deleted > 0 {
             let alive =
-                super::focus::fetch_items_by_ids(&self.db, targets).ok();
+                crate::domain::db::fetch_items_by_ids(&self.db, targets).ok();
             for &id in targets {
                 let kept = alive.as_ref().map(|v| v.iter().any(|i| i.id == id));
                 if !kept.unwrap_or(!deletes_items) {
@@ -119,7 +116,7 @@ impl App {
         if ids.is_empty() {
             return Ok(());
         }
-        let found = super::focus::fetch_items_by_ids(&self.db, &ids)
+        let found = crate::domain::db::fetch_items_by_ids(&self.db, &ids)
             .map_err(|error| error.to_string())?;
         let present: Vec<ItemId> = found.iter().map(|item| item.id).collect();
         self.staged.retain_existing_items(&present);
@@ -292,7 +289,7 @@ impl App {
         &self,
         query: &str,
         stored_only: bool,
-    ) -> Result<Vec<(ItemId, String)>, String> {
+    ) -> Result<Vec<crate::stage::StagedItem>, String> {
         let found = self
             .db
             .items(query)
@@ -300,7 +297,7 @@ impl App {
         Ok(found
             .into_iter()
             .filter(|item| !stored_only || item.id.is_stored())
-            .map(|item| (item.id, item_title(&item)))
+            .map(|item| crate::stage::StagedItem::from_item(&item))
             .collect())
     }
 
@@ -505,68 +502,38 @@ impl App {
         self.drop_missing_staged_items()
     }
 
-    pub(super) fn rename_focused_item(
-        &mut self,
-        target_id: ItemId,
-        raw: String,
-    ) -> Outcome {
-        let focused = self.focused_items();
-        let [only] = focused.as_slice() else {
-            return Ok(());
-        };
-        if !only.id.is_stored() || only.id != target_id {
-            return Ok(());
-        }
-        let Some(search_q) = item_edit_query(only) else {
-            return Ok(());
-        };
-        let is_def = matches!(only.item_kind, ItemKind::Tag | ItemKind::Type);
-        let trimmed = raw.trim();
-        let (query, qtype, ok_note) = if trimmed.is_empty() {
-            if only.item_kind == ItemKind::Item {
-                return Ok(());
-            }
-            let has_user_name = only.tags.entries.iter().any(|e| {
-                e.origin == Origin::User
-                    && e.typed_tag.tag_type() == TagType::Base(SType::Name)
-            });
-            if !has_user_name {
-                return Ok(());
-            }
-            (
-                "name:".to_string(),
-                QueryType::Untag,
-                "名前を既定へ戻しました".to_string(),
-            )
-        } else {
-            if trimmed == item_title(only) {
-                return Ok(());
-            }
-            let escaped = escape_ttql_quoted(trimmed, false);
-            (
-                format!("name:\"{escaped}\""),
-                QueryType::Tag,
-                format!("名前を変更しました: {trimmed}"),
-            )
-        };
-        let resp = self
-            .db
-            .edit_noconfirm(&search_q, Some(&query), qtype)
-            .map_err(|err| format!("名前を変更できません: {err}"))?;
-        if resp.updated + resp.fs_ops + resp.deleted == 0 {
-            return Err("名前を変更できませんでした".into());
-        }
-        if let Err(err) =
-            apply_edit_rank_boost(&self.db, &[target_id], now_unix_secs())
+    pub(super) fn boost_rank_or_note(&self, ids: &[ItemId], ok_note: &str) {
+        if let Err(err) = apply_edit_rank_boost(&self.db, ids, now_unix_secs())
         {
             self.note(format!("{ok_note}（ランク更新に失敗しました: {err}）"));
         } else {
             self.note(ok_note);
         }
-        self.reload()?;
-        if !is_def {
-            self.focus_on(vec![target_id]);
+    }
+
+    pub(super) fn create_type(&mut self, tag_type: TagType) -> Outcome {
+        let created = self
+            .db
+            .create_type(&tag_type)
+            .map_err(|error| format!("Type を登録できません: {error}"))?;
+        if !created {
+            self.note(format!("Type は既に存在します: {tag_type}"));
+            return Ok(());
         }
-        Ok(())
+        self.note(format!("Type を登録しました: {tag_type}"));
+        self.reload()
+    }
+
+    pub(super) fn create_tag(&mut self, tag: TypedTag) -> Outcome {
+        let created = self
+            .db
+            .create_tag(&tag)
+            .map_err(|error| format!("タグ定義を登録できません: {error}"))?;
+        if !created {
+            self.note(format!("タグ定義は既に存在します: {tag}"));
+            return Ok(());
+        }
+        self.note(format!("タグ定義を登録しました: {tag}"));
+        self.reload()
     }
 }

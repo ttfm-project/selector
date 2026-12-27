@@ -10,11 +10,11 @@ use ttfm::{Item, SearchOptions};
 
 use super::helpers::{pump_once, ScopedCss};
 use crate::app::Msg;
-use crate::model::db::{Db, PAGE_SIZE};
-use crate::model::view_prefs::CardSize;
-use crate::ui::items::Items;
-use crate::ui::overlay::Panel;
-use crate::ui::Ctx;
+use crate::browser::prefs::CardSize;
+use crate::browser::Items;
+use crate::domain::db::{Db, PAGE_SIZE};
+use crate::kit::overlay::Panel;
+use crate::kit::UiShell;
 
 #[test]
 fn star_query_pages_to_completion_quickly() {
@@ -127,12 +127,11 @@ fn run_star_grid_scroll_and_small_icon_home() {
 
     let (tx, rx) = relm4::channel::<Msg>();
     let overlay = gtk::Overlay::new();
-    let ctx = Ctx {
+    let shell = UiShell {
         tx,
-        db: db.clone(),
         panel: Panel::new(&overlay),
     };
-    let items_ui = Rc::new(Items::new(&ctx));
+    let items_ui = Rc::new(Items::new(&shell, db.clone()));
     overlay.set_child(Some(&items_ui.root));
     let _win = crate::test_window(1200, 780, &overlay);
 
@@ -170,7 +169,7 @@ fn run_star_grid_scroll_and_small_icon_home() {
 
     // Phase 1: IconSmall repeated home query fills viewport without flooding.
     items_ui.set_grid_size(CardSize::IconSmall);
-    items_ui.show(false, false, &[], None, None);
+    items_ui.show(false, false, &[], None, &[], None);
 
     reset_to_home();
     let baseline =
@@ -207,7 +206,7 @@ fn run_star_grid_scroll_and_small_icon_home() {
     // Phase 2: IconLarge grid scroll reaches the end quickly without flooding.
     items_ui.set_grid_size(CardSize::IconLarge);
     reset_to_home();
-    items_ui.show(false, false, &[], None, None);
+    items_ui.show(false, false, &[], None, &[], None);
     crate::pump_until(Duration::from_millis(300), || {
         vadj.upper() > vadj.page_size()
     });

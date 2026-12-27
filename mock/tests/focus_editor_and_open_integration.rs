@@ -1,5 +1,4 @@
 use std::cell::RefCell;
-use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::rc::Rc;
@@ -13,25 +12,26 @@ use ttfm::types::{ItemId, SType};
 use ttfm::{Item, ItemKind, Origin, TypedTag};
 
 use super::helpers::{
-    descendants, drain, has_named, listen, named, pump_once, AlwaysConfirm,
+    descendants, drain, has_named, listen, named, pump_layout, pump_once,
+    AlwaysConfirm,
 };
 use crate::app::{editor_key_action, EditorKeyAction, Msg};
-use crate::model::db::Db;
-use crate::model::drafts::{content_hash, DraftStore, DRAFTS_SUBDIR};
-use crate::model::open_apps::{
+use crate::browser::Items;
+use crate::domain::db::Db;
+use crate::domain::prefs::{UiPrefsStore, UI_PREFS_FILE};
+use crate::domain::tags::{id_query, tag_value};
+use crate::focus::drafts::{content_hash, DraftStore, DRAFTS_SUBDIR};
+use crate::focus::open_apps::{
     open_app_key_for, resolve_open_app, split_button_label, OpenAppPref,
     ResolvedOpenApp,
 };
-use crate::model::preview::{
+use crate::focus::preview::{
     item_editability, load_full_editable_text, Editability, FocusPreviewMode,
-    PreviewKind, INLINE_EDIT_MAX_BYTES,
+    INLINE_EDIT_MAX_BYTES,
 };
-use crate::model::tags::{id_query, tag_value};
-use crate::model::ui_prefs::{UiPrefsStore, UI_PREFS_FILE};
+use crate::kit::overlay::Panel;
+use crate::kit::UiShell;
 use crate::test_support::TempHome;
-use crate::ui::items::Items;
-use crate::ui::overlay::Panel;
-use crate::ui::Ctx;
 
 struct TestInlineInput {
     bytes: Vec<u8>,
@@ -76,12 +76,11 @@ fn button_icon_name(btn: &gtk::Button) -> Option<String> {
 fn setup_items(db: Rc<Db>) -> (Items, gtk::Overlay, Rc<RefCell<Vec<Msg>>>) {
     let (tx, rx) = relm4::channel::<Msg>();
     let overlay = gtk::Overlay::new();
-    let ctx = Ctx {
+    let shell = UiShell {
         tx,
-        db,
         panel: Panel::new(&overlay),
     };
-    let items = Items::new(&ctx);
+    let items = Items::new(&shell, db.clone());
     overlay.set_child(Some(&items.root));
     (items, overlay, listen(rx))
 }
@@ -123,7 +122,7 @@ fn split_button_label_and_override_persistence_work_for_itemfile_and_files() {
         assert_eq!(split_button_label(&ResolvedOpenApp::BuiltinEditor), "編集");
 
         items.set_open_app_overrides(&prefs.data.open_apps);
-        items.show(false, false, &[readme.clone()], Some(false), None);
+        items.show(false, false, &[readme.clone()], Some(false), &[], None);
         pump_once();
         let open_btn = named(&items.root, "focus-open-btn")
             .downcast::<gtk::Button>()
@@ -155,7 +154,7 @@ fn split_button_label_and_override_persistence_work_for_itemfile_and_files() {
             Some(&OpenAppPref::OsDefault)
         );
         items.set_open_app_overrides(&reloaded.data.open_apps);
-        items.show(false, false, &[readme.clone()], Some(false), None);
+        items.show(false, false, &[readme.clone()], Some(false), &[], None);
         pump_once();
         let os_btn = named(&items.root, "focus-open-btn")
             .downcast::<gtk::Button>()
@@ -346,7 +345,7 @@ fn split_button_label_and_override_persistence_work_for_itemfile_and_files() {
         let mut item = Item::new_empty(ItemId::Stored(99), ItemKind::Item);
         item.tags
             .push(TypedTag::new(SType::Name, "note"), Origin::User);
-        items.show(false, false, &[item], Some(false), None);
+        items.show(false, false, &[item], Some(false), &[], None);
         pump_once();
         let item_btn = named(&items.root, "focus-open-btn")
             .downcast::<gtk::Button>()
@@ -354,7 +353,7 @@ fn split_button_label_and_override_persistence_work_for_itemfile_and_files() {
         assert_eq!(button_text(&item_btn).as_deref(), Some("編集"));
 
         // Real DB `new:::` itemfile loaded via search defaults to 編集 + checked Selector radio.
-        items.show(false, false, &[real_if], Some(false), None);
+        items.show(false, false, &[real_if], Some(false), &[], None);
         pump_once();
         let if_btn = named(&items.root, "focus-open-btn")
             .downcast::<gtk::Button>()
@@ -390,7 +389,7 @@ fn inline_editor_state_icon_undo_redo_draft_and_save_controls_work() {
         let saved = load_full_editable_text(&readme).unwrap();
 
         // Viewing mode: dim pencil icon button, NO undo/redo buttons.
-        items.show(false, false, &[readme.clone()], Some(false), None);
+        items.show(false, false, &[readme.clone()], Some(false), &[], None);
         pump_once();
         let state_btn = named(&items.root, "focus-edit-state-btn")
             .downcast::<gtk::Button>()
@@ -405,18 +404,16 @@ fn inline_editor_state_icon_undo_redo_draft_and_save_controls_work() {
             .any(|m| matches!(m, Msg::StartInlineEdit)));
 
         // Enter inline edit mode with no draft yet.
-        let mut modes = BTreeMap::new();
-        modes.insert(PreviewKind::Text.key().into(), FocusPreviewMode::Large);
-        items.set_focus_preview_modes(&modes);
+        items.set_focus_preview_mode(FocusPreviewMode::Large);
         items.begin_inline_edit(
             readme.id,
             saved.clone(),
-            crate::model::drafts::content_hash(&saved),
+            crate::focus::drafts::content_hash(&saved),
             None,
             None,
             drafts.clone(),
         );
-        items.show(false, false, &[readme.clone()], Some(false), None);
+        items.show(false, false, &[readme.clone()], Some(false), &[], None);
         pump_once();
 
         let tv = named(&items.root, "focus-preview-text")
@@ -525,7 +522,7 @@ fn inline_editor_state_icon_undo_redo_draft_and_save_controls_work() {
         // Closing and re-opening restores draft as one undoable step.
         items.flush_active_draft().unwrap();
         items.end_inline_edit();
-        items.show(false, false, &[], None, None);
+        items.show(false, false, &[], None, &[], None);
         pump_once();
 
         let restored = drafts.load(readme.id).unwrap().unwrap();
@@ -537,7 +534,7 @@ fn inline_editor_state_icon_undo_redo_draft_and_save_controls_work() {
             Some(restored.text),
             drafts.clone(),
         );
-        items.show(false, false, &[readme], Some(false), None);
+        items.show(false, false, &[readme], Some(false), &[], None);
         pump_once();
         let tv2 = named(&items.root, "focus-preview-text")
             .downcast::<gtk::TextView>()
@@ -718,7 +715,7 @@ fn readonly_and_oversized_files_show_lock_icon_and_editor_key_routing() {
         let db = Db::shared_samples();
         let (items, overlay, _seen) = setup_items(db);
         let _win = crate::test_window(960, 700, &overlay);
-        items.show(false, false, &[ro_item], Some(false), None);
+        items.show(false, false, &[ro_item], Some(false), &[], None);
         pump_once();
         assert!(descendants(items.root.upcast_ref())
             .iter()
@@ -743,8 +740,8 @@ fn neutral_actions_more_menu_and_inline_title_rename_work() {
     )
     .unwrap();
     let renamed = db.items(&id_query(&[readme_db.id])).unwrap().pop().unwrap();
-    assert_eq!(crate::model::tags::item_title(&renamed), "Project Guide");
-    assert!(crate::model::tags::item_path(&renamed).unwrap().exists());
+    assert_eq!(crate::domain::tags::item_title(&renamed), "Project Guide");
+    assert!(crate::domain::tags::item_path(&renamed).unwrap().exists());
     db.edit_with_options(
         &id_query(&[readme_db.id]),
         Some("name:"),
@@ -754,7 +751,7 @@ fn neutral_actions_more_menu_and_inline_title_rename_work() {
     )
     .unwrap();
     let restored = db.items(&id_query(&[readme_db.id])).unwrap().pop().unwrap();
-    assert_eq!(crate::model::tags::item_title(&restored), "README.md");
+    assert_eq!(crate::domain::tags::item_title(&restored), "README.md");
 
     crate::on_gtk_thread(|| {
         let db = Db::shared_samples();
@@ -762,7 +759,7 @@ fn neutral_actions_more_menu_and_inline_title_rename_work() {
         let _win = crate::test_window(960, 700, &overlay);
 
         let readme = db.items("name:README.md").unwrap()[0].clone();
-        items.show(false, false, &[readme.clone()], Some(false), None);
+        items.show(false, false, &[readme.clone()], Some(false), &[], None);
         pump_once();
 
         // All action buttons are neutral (no suggested/destructive classes).
@@ -877,7 +874,7 @@ fn assert_title_edit_keeps_bounds(
     dimmer: &gtk::Widget,
     label_name: &str,
 ) {
-    pump_once();
+    pump_layout();
     let before = widget_bounds_in(card, dimmer);
     let slot = named(card, "focus-title-slot")
         .downcast::<gtk::Stack>()
@@ -927,7 +924,7 @@ fn inline_title_edit_keeps_focus_card_bounds_unchanged_across_layouts() {
         short_item
             .tags
             .push(TypedTag::new(SType::Name, "a"), Origin::User);
-        items.show(false, false, &[short_item], Some(false), None);
+        items.show(false, false, &[short_item], Some(false), &[], None);
         assert_title_edit_keeps_bounds(
             &items,
             &overlay,
@@ -943,7 +940,7 @@ fn inline_title_edit_keeps_focus_card_bounds_unchanged_across_layouts() {
         long_item
             .tags
             .push(TypedTag::new(SType::Name, long_name), Origin::User);
-        items.show(false, false, &[long_item], Some(false), None);
+        items.show(false, false, &[long_item], Some(false), &[], None);
         assert_title_edit_keeps_bounds(
             &items,
             &overlay,
@@ -954,7 +951,7 @@ fn inline_title_edit_keeps_focus_card_bounds_unchanged_across_layouts() {
 
         // FixedMedium text preview
         let readme = db.items("name:README.md").unwrap()[0].clone();
-        items.show(false, false, &[readme.clone()], Some(false), None);
+        items.show(false, false, &[readme.clone()], Some(false), &[], None);
         assert_title_edit_keeps_bounds(
             &items,
             &overlay,
@@ -965,7 +962,7 @@ fn inline_title_edit_keeps_focus_card_bounds_unchanged_across_layouts() {
 
         // FixedMedium image preview
         let cat = db.items("name:cat.png").unwrap()[0].clone();
-        items.show(false, false, &[cat], Some(false), None);
+        items.show(false, false, &[cat], Some(false), &[], None);
         assert_title_edit_keeps_bounds(
             &items,
             &overlay,
@@ -975,14 +972,14 @@ fn inline_title_edit_keeps_focus_card_bounds_unchanged_across_layouts() {
         );
 
         // Large text preview: focus-viewer-bar height must not shift.
-        let mut modes = BTreeMap::new();
-        modes.insert(
-            PreviewKind::Text.key().to_string(),
-            FocusPreviewMode::Large,
-        );
-        items.set_focus_preview_modes(&modes);
-        items.show(false, false, &[readme], Some(false), None);
-        pump_once();
+        items.set_focus_preview_mode(FocusPreviewMode::Large);
+        items.show(false, false, &[readme], Some(false), &[], None);
+        assert!(crate::pump_until(
+            std::time::Duration::from_secs(2),
+            || card.width() == dimmer.width()
+                && card.height() == dimmer.height()
+                && dimmer.width() > 0
+        ));
         let bar = named(&card, "focus-viewer-bar");
         let bar_before = widget_bounds_in(&bar, &card);
         assert_title_edit_keeps_bounds(
@@ -994,5 +991,83 @@ fn inline_title_edit_keeps_focus_card_bounds_unchanged_across_layouts() {
         );
         let bar_after = widget_bounds_in(&bar, &card);
         assert_eq!(bar_before.3, bar_after.3, "large-text viewer bar height");
+    });
+}
+
+#[test]
+fn inline_edit_save_updates_text_file_thumbnail_in_grid() {
+    use std::time::Duration;
+
+    use crate::browser::prefs::CardSize;
+
+    let thumb_lines = |root: &gtk::Widget| -> Vec<String> {
+        descendants(root)
+            .into_iter()
+            .filter(|w| w.has_css_class("thumb-text-line"))
+            .filter_map(|w| w.downcast::<gtk::Label>().ok())
+            .map(|l| l.text().to_string())
+            .collect()
+    };
+
+    let db = Db::with_samples().unwrap();
+    crate::on_gtk_thread(move || {
+        let app_db = Rc::new(db);
+        let dir = TempHome::new("inline-edit-thumb-refresh");
+        let path = dir.join("doc_thumb.txt");
+        fs::write(&path, "INITIAL_THUMB_LINE\nsecond\n").unwrap();
+        let file_id = app_db.register(std::slice::from_ref(&path)).unwrap()[0];
+
+        let mut app = crate::app::App::new_for_test(app_db, &dir);
+        app.set_query("name:doc_thumb.txt").unwrap();
+        app.handle(Msg::SetGridCardSize(CardSize::Thumb4)).unwrap();
+        app.refresh();
+        app.window.set_default_size(1000, 700);
+        app.window.present();
+
+        let grid = named(&app.list.root, "items-grid-view");
+        assert!(
+            crate::pump_until(Duration::from_secs(5), || {
+                thumb_lines(&grid)
+                    .iter()
+                    .any(|line| line.contains("INITIAL_THUMB_LINE"))
+            }),
+            "initial thumbnail text must render: {:?}",
+            thumb_lines(&grid)
+        );
+
+        for (next_text, expected, old) in [
+            (
+                "EDITED_THUMB_FIRST_LINE\nsecond",
+                "EDITED_THUMB_FIRST_LINE",
+                "INITIAL_THUMB_LINE",
+            ),
+            (
+                "EDITED_THUMB_SECOND_LINE\n",
+                "EDITED_THUMB_SECOND_LINE",
+                "EDITED_THUMB_FIRST_LINE",
+            ),
+        ] {
+            app.focus_on(vec![file_id]);
+            app.refresh();
+            app.handle(Msg::StartInlineEdit).unwrap();
+            app.refresh();
+            let tv = named(&app.list.root, "focus-preview-text")
+                .downcast::<gtk::TextView>()
+                .unwrap();
+            tv.buffer().set_text(next_text);
+            app.handle(Msg::SaveInlineEdit).unwrap();
+            app.refresh();
+
+            assert!(
+                crate::pump_until(Duration::from_secs(5), || {
+                    let lines = thumb_lines(&grid);
+                    lines.iter().any(|l| l.contains(expected))
+                        && !lines.iter().any(|l| l.contains(old))
+                }),
+                "thumbnail must update to {expected}: {:?}",
+                thumb_lines(&grid)
+            );
+        }
+        app.window.close();
     });
 }

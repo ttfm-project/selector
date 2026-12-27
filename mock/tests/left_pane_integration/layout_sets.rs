@@ -149,7 +149,7 @@ fn left_pane_headers_toggle_focus_keep_empty_pinned_and_hide_via_prefs() {
 fn run_left_pane_headers_and_focus() {
     let _css = ScopedCss::load();
     let (ctx, overlay, _rx) = ctx_with_overlay();
-    let pane = LeftPane::new(&ctx);
+    let pane = LeftPane::new(&ctx.shell(), ctx.db.clone());
     let store = seed_store(8, 8);
     let query = seed_history(12);
     pane.show(&store, &query);
@@ -237,7 +237,7 @@ fn left_pane_middle_click_and_area_menu_toggle_focus_and_reset_split() {
 fn run_middle_click_and_area_menu() {
     let (ctx, overlay, rx) = ctx_with_overlay();
     let seen = listen(rx);
-    let pane = LeftPane::new(&ctx);
+    let pane = LeftPane::new(&ctx.shell(), ctx.db.clone());
     let store = seed_store(8, 8);
     let query = seed_history(12);
     pane.set_show_headers(false);
@@ -264,7 +264,7 @@ fn run_middle_click_and_area_menu() {
     emit_middle_release(&pinned);
     assert_eq!(area_counts(&pane), empty_base);
 
-    let menu = area_menu(&ctx, PaneArea::Favorites, None, true, true);
+    let menu = area_menu(&ctx.shell(), PaneArea::Favorites, None, true, true);
     assert_eq!(
         menu_state(&menu),
         state(&[("お気に入りを広げる", true), ("配分をリセット", true)])
@@ -275,13 +275,15 @@ fn run_middle_click_and_area_menu() {
     assert!(has_focus_msg(&msgs, PaneArea::Favorites), "{msgs:?}");
     assert_eq!(take_split_msg(&msgs), Some(PaneSplit::default()));
 
-    let empty_menu = area_menu(&ctx, PaneArea::Pinned, None, false, false);
+    let empty_menu =
+        area_menu(&ctx.shell(), PaneArea::Pinned, None, false, false);
     assert_eq!(
         menu_state(&empty_menu),
         state(&[("ピン留めを広げる", false), ("配分をリセット", false)])
     );
     let back = Some(PaneArea::History);
-    let focused_menu = area_menu(&ctx, PaneArea::History, back, true, false);
+    let focused_menu =
+        area_menu(&ctx.shell(), PaneArea::History, back, true, false);
     assert_eq!(
         menu_state(&focused_menu),
         state(&[("元の高さに戻す", true), ("配分をリセット", false)])
@@ -360,7 +362,7 @@ fn left_pane_separator_drag_updates_split_clears_focus_and_emits_save() {
 fn run_left_pane_separator_drag() {
     let (ctx, overlay, rx) = ctx_with_overlay();
     let seen = listen(rx);
-    let pane = LeftPane::new(&ctx);
+    let pane = LeftPane::new(&ctx.shell(), ctx.db.clone());
     let store = seed_store(8, 8);
     let query = seed_history(12);
     pane.show(&store, &query);
@@ -618,7 +620,7 @@ fn run_pin_sets_switching() {
     let query = QueryBar::new(STAR_QUERY);
     let (ctx, overlay, rx) = ctx_with_overlay();
     let seen = listen(rx);
-    let pane = LeftPane::new(&ctx);
+    let pane = LeftPane::new(&ctx.shell(), ctx.db.clone());
     pane.show(&store, &query);
 
     let body = gtk::Box::new(gtk::Orientation::Horizontal, 0);
@@ -752,12 +754,13 @@ fn widget_has_default_pin_image(btn: &gtk::Button) -> bool {
 }
 
 fn verify_pin_set_picker_parts(
-    ctx: &Ctx,
+    shell: &crate::kit::UiShell,
     seen: &RefCell<Vec<Msg>>,
     icons: &[String],
 ) {
     let target = IconTarget::PinSet(0);
-    let (content, _filter) = picker_parts_for(ctx, &target, Some("🔥"), icons);
+    let (content, _filter) =
+        picker_parts_for(shell, &target, Some("🔥"), icons);
     let default_btn = named(&content, "icon-default")
         .downcast::<gtk::Button>()
         .unwrap();
@@ -785,7 +788,7 @@ fn run_pin_set_rename_and_icon() {
     let _css = ScopedCss::load();
     let (ctx, overlay, rx) = ctx_with_overlay();
     let seen = listen(rx);
-    let pane = LeftPane::new(&ctx);
+    let pane = LeftPane::new(&ctx.shell(), ctx.db.clone());
     let mut store = FavoritesStore::detached();
     let query = QueryBar::new(STAR_QUERY);
     pane.show(&store, &query);
@@ -838,7 +841,7 @@ fn run_pin_set_rename_and_icon() {
     store.rename_pin_set(0, "仕事").unwrap();
     let icons = collect_symbolic_icons(&pane.root.display());
     let theme_icon = icons[0].clone();
-    verify_pin_set_picker_parts(&ctx, &seen, &icons[..1]);
+    verify_pin_set_picker_parts(&ctx.shell(), &seen, &icons[..1]);
 
     pane.open_pin_set_icon_picker();
     pump_once();

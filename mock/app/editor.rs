@@ -9,16 +9,22 @@ use ttfm::types::{ItemId, SType};
 use ttfm::{Item, ItemKind};
 
 use super::{App, Outcome};
-use crate::model::drafts::content_hash;
-use crate::model::open_apps::{
-    launch_external_app, OpenAppPref, ResolvedOpenApp,
+use crate::domain::tags::{
+    escape_ttql_quoted, id_query, item_edit_query, item_path, item_title,
+    tag_value,
 };
-use crate::model::preview::{
+use crate::focus::drafts::{
+    content_hash, draft_matches_item, item_draft_fingerprint,
+};
+use crate::focus::model::focus_query_operand;
+use crate::focus::open_apps::{
+    launch_external_app, resolve_open_app, OpenAppPref, ResolvedOpenApp,
+};
+use crate::focus::preview::{
     item_editability, load_full_editable_text, Editability,
 };
-use crate::model::rank_adjust::{apply_edit_rank_boost, now_unix_secs};
-use crate::model::tags::{id_query, item_path, tag_value};
-use crate::ui::dialogs::Prompt;
+use crate::kit::dialogs::Prompt;
+use ttfm::{Origin, TagType};
 
 struct InlineSaveInput {
     bytes: Vec<u8>,
@@ -51,24 +57,6 @@ fn resolve_saved_id(old_id: ItemId, resp: &ttfm::edit::EditResponse) -> ItemId {
         .map(|(_, to)| *to)
         .or_else(|| resp.edited_items.first().copied())
         .unwrap_or(old_id)
-}
-
-fn item_draft_fingerprint(item: &Item) -> String {
-    if let Some(path) = item_path(item) {
-        let canon = fs::canonicalize(&path).unwrap_or(path);
-        return format!("path:{}", canon.display());
-    }
-    format!("item_kind:{:?}", item.item_kind)
-}
-
-fn draft_matches_item(
-    draft: &crate::model::drafts::DraftEntry,
-    fp: &str,
-    saved: &str,
-) -> bool {
-    draft.fingerprint.as_deref().is_none_or(|saved_fp| {
-        saved_fp == fp || draft.base_hash == content_hash(saved)
-    })
 }
 
 impl App {
@@ -241,14 +229,13 @@ impl App {
             self.drafts.remove(target_id)?;
         }
         self.list.end_inline_edit();
-        if let Err(err) =
-            apply_edit_rank_boost(&self.db, &[target_id], now_unix_secs())
-        {
-            self.note(format!("保存しましたがランク更新に失敗しました: {err}"));
-        } else {
-            self.note("保存しました");
-        }
+        self.boost_rank_or_note(&[target_id], "保存しました");
         self.reload()?;
+        let mut changed_ids = vec![item_id];
+        if target_id != item_id {
+            changed_ids.push(target_id);
+        }
+        self.list.invalidate_thumbnails(&changed_ids);
         self.focus_on(vec![target_id]);
         Ok(())
     }
@@ -286,6 +273,103 @@ impl App {
             self.note(format!("{key} の既定関連付けを解除しました"));
         } else {
             self.note(format!("{key} の既定関連付けを更新しました"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn open_focused(&mut self) -> Outcome {
+        let items = self.focused_items();
+        if let [item] = items.as_slice() {
+            if let Some(query) = focus_query_operand(item) {
+                self.clear_focus();
+                if self.delete_preview.is_some() {
+                    return Ok(());
+                }
+                return self.set_query(&query);
+            }
+            let can_inline_edit =
+                item_editability(item) == Editability::Editable;
+            let resolved = resolve_open_app(
+                &self.ui_prefs.data.open_apps,
+                item,
+                can_inline_edit,
+            );
+            if resolved == ResolvedOpenApp::BuiltinEditor {
+                if self.delete_preview.is_some() {
+                    return Ok(());
+                }
+                return self.start_inline_edit();
+            }
+            if let Some(path) = item_path(item) {
+                let note = launch_external_app(&path, &resolved)?;
+                self.note(note);
+                return Ok(());
+            }
+        }
+        let paths: Vec<String> = items
+            .iter()
+            .filter_map(item_path)
+            .map(|path| path.display().to_string())
+            .collect();
+        self.note(format!("外部アプリで開く: {}", paths.join(", ")));
+        Ok(())
+    }
+
+    pub(super) fn rename_focused_item(
+        &mut self,
+        target_id: ItemId,
+        raw: String,
+    ) -> Outcome {
+        let focused = self.focused_items();
+        let [only] = focused.as_slice() else {
+            return Ok(());
+        };
+        if !only.id.is_stored() || only.id != target_id {
+            return Ok(());
+        }
+        let Some(search_q) = item_edit_query(only) else {
+            return Ok(());
+        };
+        let is_def = matches!(only.item_kind, ItemKind::Tag | ItemKind::Type);
+        let trimmed = raw.trim();
+        let (query, qtype, ok_note) = if trimmed.is_empty() {
+            if only.item_kind == ItemKind::Item {
+                return Ok(());
+            }
+            let has_user_name = only.tags.entries.iter().any(|e| {
+                e.origin == Origin::User
+                    && e.typed_tag.tag_type() == TagType::Base(SType::Name)
+            });
+            if !has_user_name {
+                return Ok(());
+            }
+            (
+                "name:".to_string(),
+                QueryType::Untag,
+                "名前を既定へ戻しました".to_string(),
+            )
+        } else {
+            if trimmed == item_title(only) {
+                return Ok(());
+            }
+            let escaped = escape_ttql_quoted(trimmed, false);
+            (
+                format!("name:\"{escaped}\""),
+                QueryType::Tag,
+                format!("名前を変更しました: {trimmed}"),
+            )
+        };
+        let resp = self
+            .db
+            .edit_noconfirm(&search_q, Some(&query), qtype)
+            .map_err(|err| format!("名前を変更できません: {err}"))?;
+        if resp.updated + resp.fs_ops + resp.deleted == 0 {
+            return Err("名前を変更できませんでした".into());
+        }
+        self.boost_rank_or_note(&[target_id], &ok_note);
+        self.reload()?;
+        if !is_def {
+            self.focus_on(vec![target_id]);
         }
         Ok(())
     }

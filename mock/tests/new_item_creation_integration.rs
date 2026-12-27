@@ -12,32 +12,31 @@ use ttfm::{ItemKind, TypedTag};
 
 use super::helpers::{descendants, drain, listen, pump_once, AlwaysConfirm};
 use crate::app::{blocked_by_delete_preview, blocked_by_focus, Msg};
-use crate::model::db::Db;
-use crate::model::new_item::{
+use crate::browser::Items;
+use crate::domain::db::Db;
+use crate::domain::tags::{
+    id_query, item_path, tag_definition_query, tag_value, type_definition_query,
+};
+use crate::focus::preview::load_full_editable_text;
+use crate::kit::overlay::Panel;
+use crate::kit::UiShell;
+use crate::operations::new_item::{
     build_create_spec, creation_menu_header, creation_menu_items,
     parse_tag_or_type_input, plan_creation_branches, tag_or_type_mode_for,
     unwritable_file_notice, validate_branch_dirs, CreateChoice, CreateExecPlan,
     ParsedTagOrType, TagOrTypeMode, PROVISIONAL_ITEM_NAME,
 };
-use crate::model::preview::load_full_editable_text;
-use crate::model::tags::{
-    id_query, item_path, tag_definition_query, tag_value, type_definition_query,
-};
-use crate::model::templates::discover_templates_in;
+use crate::operations::templates::discover_templates_in;
 use crate::test_support::TempHome;
-use crate::ui::items::Items;
-use crate::ui::overlay::Panel;
-use crate::ui::Ctx;
 
 fn setup_items(db: Rc<Db>) -> (Items, gtk::Overlay, Rc<RefCell<Vec<Msg>>>) {
     let (tx, rx) = relm4::channel::<Msg>();
     let overlay = gtk::Overlay::new();
-    let ctx = Ctx {
+    let shell = UiShell {
         tx,
-        db,
         panel: Panel::new(&overlay),
     };
-    let items = Items::new(&ctx);
+    let items = Items::new(&shell, db.clone());
     overlay.set_child(Some(&items.root));
     (items, overlay, listen(rx))
 }
@@ -461,7 +460,7 @@ fn blank_area_right_click_respects_cards_trash_and_focus_modes() {
         let _win = crate::test_window(900, 600, &overlay);
         let one = db.items("name:cat.png").unwrap();
         items.set_items(&one, false);
-        items.show(false, false, &[], None, None);
+        items.show(false, false, &[], None, &[], None);
         pump_once();
 
         let stack = descendants(items.root.upcast_ref())
@@ -501,7 +500,7 @@ fn blank_area_right_click_respects_cards_trash_and_focus_modes() {
         );
 
         // Trash / delete preview mode does NOT emit OpenCreateMenu.
-        items.show(false, true, &[], None, None);
+        items.show(false, true, &[], None, &[], None);
         pump_once();
         drain(&seen);
         secondary.emit_by_name::<()>("pressed", &[&1i32, &bx, &by]);

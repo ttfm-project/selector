@@ -7,21 +7,33 @@ fn bottom_pane_stacks_emit_staged_clicked_and_open_stack_focus_card() {
 
 fn run_bottom_pane_stacks() {
     let (ctx, overlay, seen) = setup();
-    let side = Side::new(&ctx);
-    let items_ui = Items::new(&ctx);
+    let stage = crate::stage::StagePane::new(&ctx.shell());
+    let items_ui = Items::new(&ctx.shell(), ctx.db.clone());
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
     items_ui.root.set_vexpand(true);
     root.append(&items_ui.root);
-    root.append(&side.stage);
+    root.append(&stage.root);
     overlay.set_child(Some(&root));
     let _win = crate::test_window(900, 600, &overlay);
 
     let mut shelf = StageShelf::default();
     let id0 = shelf
         .push_explicit(Staged::Items(vec![
-            (ItemId::Stored(10), "alpha.rs".into()),
-            (ItemId::Stored(11), "beta.rs".into()),
-            (ItemId::Stored(12), "gamma.rs".into()),
+            crate::stage::StagedItem::new(
+                ItemId::Stored(10),
+                "alpha.rs".into(),
+                false,
+            ),
+            crate::stage::StagedItem::new(
+                ItemId::Stored(11),
+                "beta.rs".into(),
+                false,
+            ),
+            crate::stage::StagedItem::new(
+                ItemId::Stored(12),
+                "gamma.rs".into(),
+                false,
+            ),
         ]))
         .unwrap();
     let tag_stack = Staged::Tags(vec![
@@ -33,26 +45,34 @@ fn run_bottom_pane_stacks() {
     shelf
         .push_explicit(Staged::single_tag(parse_tag("album:holiday").unwrap()));
     shelf.sync_selected_items(vec![
-        (ItemId::Stored(20), "tmp1.rs".into()),
-        (ItemId::Stored(21), "tmp2.rs".into()),
+        crate::stage::StagedItem::new(
+            ItemId::Stored(20),
+            "tmp1.rs".into(),
+            false,
+        ),
+        crate::stage::StagedItem::new(
+            ItemId::Stored(21),
+            "tmp2.rs".into(),
+            false,
+        ),
     ]);
     let temp_stack_id = shelf.temp()[0].id;
-    side.show_stage(&shelf, false);
+    stage.show(&shelf);
     pump_once();
 
     assert!(
-        !descendants(side.stage.upcast_ref())
+        !descendants(stage.root.upcast_ref())
             .into_iter()
             .filter_map(|w| w.downcast::<gtk::Label>().ok())
             .any(|l| l.label() == "仮置き:"),
         "text label must be replaced by toggle icon button"
     );
-    let toggle = named_widget(&side.stage, "stage-toggle")
+    let toggle = named_widget(&stage.root, "stage-toggle")
         .downcast::<gtk::Button>()
         .unwrap();
     assert_eq!(toggle.icon_name().as_deref(), Some("go-up-symbolic"));
 
-    let chips = stage_chip_buttons(&side.stage);
+    let chips = stage_chip_buttons(&stage.root);
     assert_eq!(chips.len(), 4);
     assert!(chips[0].has_css_class("stack-chip"));
     assert!(chips[1].has_css_class("stack-chip"));
@@ -96,7 +116,14 @@ fn run_bottom_pane_stacks() {
     let f1 = all_files[1].clone();
     let expected_or = format!("item_id:{} | item_id:{}", f0.id, f1.id);
 
-    items_ui.show(false, false, &[f0.clone(), f1.clone()], Some(false), None);
+    items_ui.show(
+        false,
+        false,
+        &[f0.clone(), f1.clone()],
+        Some(false),
+        &[],
+        None,
+    );
     pump_once();
 
     let card = descendants(items_ui.root.upcast_ref())
@@ -152,7 +179,7 @@ fn run_bottom_pane_stacks() {
     let todo = parse_tag("status:todo").unwrap();
     let t0 = virtual_tag_item(&proj);
     let t1 = virtual_tag_item(&todo);
-    items_ui.show(false, false, &[t0, t1], Some(true), None);
+    items_ui.show(false, false, &[t0, t1], Some(true), &[], None);
     pump_once();
 
     let card = descendants(items_ui.root.upcast_ref())
@@ -205,7 +232,7 @@ fn right_pane_tag_click_replaces_or_appends_query_without_floating_pill() {
 
 fn run_right_pane_tag_click() {
     let (ctx, overlay, seen) = setup();
-    let side = Side::new(&ctx);
+    let side = Side::new(&ctx.shell(), ctx.db.clone(), ctx.db.clone());
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     let spacer = gtk::Box::new(gtk::Orientation::Vertical, 0);
     spacer.set_hexpand(true);
@@ -359,8 +386,8 @@ fn focus_card_omits_tags_and_right_pane_click_selects_single_while_focused() {
 
 fn run_focus_omits_tags_and_single_select() {
     let (ctx, overlay, seen) = setup();
-    let side = Side::new(&ctx);
-    let items_ui = Items::new(&ctx);
+    let side = Side::new(&ctx.shell(), ctx.db.clone(), ctx.db.clone());
+    let items_ui = Items::new(&ctx.shell(), ctx.db.clone());
     let root = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     root.append(&items_ui.root);
     root.append(&side.inspector);
@@ -377,6 +404,7 @@ fn run_focus_omits_tags_and_single_select() {
         false,
         std::slice::from_ref(&main_rs),
         Some(false),
+        &[],
         None,
     );
     pump_once();
@@ -626,9 +654,9 @@ fn bottom_pane_hides_overflow_without_shrinking_and_fades_older_temp() {
 
 fn run_bottom_pane_overflow_and_fade() {
     let (ctx, overlay, _seen) = setup();
-    let side = Side::new(&ctx);
+    let stage = crate::stage::StagePane::new(&ctx.shell());
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    root.append(&side.stage);
+    root.append(&stage.root);
     overlay.set_child(Some(&root));
     let _win = crate::test_window(420, 500, &overlay);
 
@@ -651,10 +679,10 @@ fn run_bottom_pane_overflow_and_fade() {
     ] {
         shelf.sync_selected_tags(group);
     }
-    side.show_stage(&shelf, false);
+    stage.show(&shelf);
     pump_once();
 
-    let chips = stage_chip_buttons(&side.stage);
+    let chips = stage_chip_buttons(&stage.root);
     assert_eq!(chips.len(), 5);
     let pin_icon = named_widget(&chips[0], "stage-pin-icon")
         .downcast::<gtk::Image>()
@@ -694,12 +722,12 @@ fn run_bottom_pane_overflow_and_fade() {
         );
     }
 
-    named_widget(&side.stage, "stage-toggle")
+    named_widget(&stage.root, "stage-toggle")
         .downcast::<gtk::Button>()
         .unwrap()
         .emit_clicked();
     pump_once();
-    let expanded = named_widget(&side.stage, "stage-expanded");
+    let expanded = named_widget(&stage.root, "stage-expanded");
     let exp_chips: Vec<gtk::Button> = descendants(&expanded)
         .into_iter()
         .filter_map(|w| w.downcast::<gtk::Button>().ok())
@@ -731,9 +759,9 @@ fn bottom_pane_temp_entries_and_vertical_expand_with_search_filter() {
 
 fn run_bottom_pane_temp_and_expand() {
     let (ctx, overlay, _seen) = setup();
-    let side = Side::new(&ctx);
+    let stage = crate::stage::StagePane::new(&ctx.shell());
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    root.append(&side.stage);
+    root.append(&stage.root);
     overlay.set_child(Some(&root));
     let _win = crate::test_window(900, 600, &overlay);
 
@@ -741,38 +769,50 @@ fn run_bottom_pane_temp_and_expand() {
     shelf
         .push_explicit(Staged::single_tag(parse_tag("album:holiday").unwrap()));
     shelf.sync_selected_items(vec![
-        (ItemId::Stored(1), "alpha.rs".into()),
-        (ItemId::Stored(2), "beta.rs".into()),
-        (ItemId::Stored(3), "gamma.rs".into()),
+        crate::stage::StagedItem::new(
+            ItemId::Stored(1),
+            "alpha.rs".into(),
+            false,
+        ),
+        crate::stage::StagedItem::new(
+            ItemId::Stored(2),
+            "beta.rs".into(),
+            false,
+        ),
+        crate::stage::StagedItem::new(
+            ItemId::Stored(3),
+            "gamma.rs".into(),
+            false,
+        ),
     ]);
     shelf.sync_selected_tags(vec![
         parse_tag("project:selector").unwrap(),
         parse_tag("status:todo").unwrap(),
     ]);
-    side.show_stage(&shelf, false);
+    stage.show(&shelf);
     pump_once();
 
-    let chips = stage_chip_buttons(&side.stage);
+    let chips = stage_chip_buttons(&stage.root);
     assert_eq!(chips.len(), 3);
     assert!(!chips[0].has_css_class("stage-temp"));
     assert!(chips[1].has_css_class("stage-temp"));
     assert!(chips[2].has_css_class("stage-temp"));
 
-    let toggle = named_widget(&side.stage, "stage-toggle")
+    let toggle = named_widget(&stage.root, "stage-toggle")
         .downcast::<gtk::Button>()
         .unwrap();
-    let search = named_widget(&side.stage, "stage-search")
+    let search = named_widget(&stage.root, "stage-search")
         .downcast::<gtk::Entry>()
         .unwrap();
-    let expanded = named_widget(&side.stage, "stage-expanded");
+    let expanded = named_widget(&stage.root, "stage-expanded");
     let is_vis = |w: &gtk::Entry| gtk::prelude::WidgetExt::is_visible(w);
-    assert!(!side.is_stage_expanded());
+    assert!(!stage.is_expanded());
     assert!(!is_vis(&search));
     assert!(!expanded.is_visible());
 
     toggle.emit_clicked();
     pump_once();
-    assert!(side.is_stage_expanded());
+    assert!(stage.is_expanded());
     assert_eq!(toggle.icon_name().as_deref(), Some("go-down-symbolic"));
     assert!(is_vis(&search));
     assert!(expanded.is_visible());
@@ -797,7 +837,7 @@ fn run_bottom_pane_temp_and_expand() {
 
     toggle.emit_clicked();
     pump_once();
-    assert!(!side.is_stage_expanded());
+    assert!(!stage.is_expanded());
     assert_eq!(toggle.icon_name().as_deref(), Some("go-up-symbolic"));
     assert!(!is_vis(&search));
     assert!(!expanded.is_visible());
@@ -810,21 +850,21 @@ fn bottom_pane_uses_box_layout_and_shows_resize_handle_only_when_expanded() {
 
 fn run_bottom_pane_resize_handle_visibility() {
     let (ctx, overlay, _seen) = setup();
-    let side = Side::new(&ctx);
+    let stage = crate::stage::StagePane::new(&ctx.shell());
     let center = gtk::Box::new(gtk::Orientation::Vertical, 0);
     let filler = gtk::Box::new(gtk::Orientation::Vertical, 0);
     filler.set_vexpand(true);
     center.append(&filler);
-    center.append(&side.stage);
-    side.bind_stage_container(&center);
+    center.append(&stage.root);
+    stage.bind_container(&center);
     overlay.set_child(Some(&center));
     let _win = crate::test_window(900, 600, &overlay);
     pump_once();
 
-    let sep = named_widget(&side.stage, "stage-collapsed-separator");
-    let handle = named_widget(&side.stage, "stage-resize-handle");
-    let expanded = named_widget(&side.stage, "stage-expanded");
-    let toggle = named_widget(&side.stage, "stage-toggle")
+    let sep = named_widget(&stage.root, "stage-collapsed-separator");
+    let handle = named_widget(&stage.root, "stage-resize-handle");
+    let expanded = named_widget(&stage.root, "stage-expanded");
+    let toggle = named_widget(&stage.root, "stage-toggle")
         .downcast::<gtk::Button>()
         .unwrap();
 
@@ -834,11 +874,11 @@ fn run_bottom_pane_resize_handle_visibility() {
 
     toggle.emit_clicked();
     pump_once();
-    assert!(side.is_stage_expanded());
+    assert!(stage.is_expanded());
     assert!(!sep.is_visible());
     assert!(handle.is_visible());
     assert!(!handle.compute_expand(gtk::Orientation::Vertical));
-    assert!(!side.stage.compute_expand(gtk::Orientation::Vertical));
+    assert!(!stage.root.compute_expand(gtk::Orientation::Vertical));
     assert_eq!(handle.margin_top(), 3);
     assert_eq!(handle.margin_bottom(), 3);
     assert_eq!(handle.height_request(), 6);
@@ -852,7 +892,7 @@ fn run_bottom_pane_resize_handle_visibility() {
 
     toggle.emit_clicked();
     pump_once();
-    assert!(!side.is_stage_expanded());
+    assert!(!stage.is_expanded());
     assert!(sep.is_visible());
     assert!(!handle.is_visible());
     assert!(!expanded.is_visible());
@@ -867,7 +907,7 @@ fn focus_card_shows_per_kind_actions_and_stage_pin_toggle() {
 
 fn run_focus_card_actions(db: Db) {
     let (ctx, overlay, seen) = setup_with_db(db);
-    let items_ui = Items::new(&ctx);
+    let items_ui = Items::new(&ctx.shell(), ctx.db.clone());
     overlay.set_child(Some(&items_ui.root));
     let _win = crate::test_window(900, 600, &overlay);
 
@@ -876,7 +916,7 @@ fn run_focus_card_actions(db: Db) {
     let tag_item = ctx.db.find_tag_item(&tag).unwrap();
     let slice = std::slice::from_ref(&tag_item);
 
-    items_ui.show(false, false, slice, Some(false), None);
+    items_ui.show(false, false, slice, Some(false), &[], None);
     pump_once();
 
     let buttons = focus_card_buttons(&items_ui.root);
@@ -906,7 +946,7 @@ fn run_focus_card_actions(db: Db) {
     assert!(msgs.iter().any(|m| matches!(m, Msg::ToggleFocusedStagePin)));
 
     // Re-render the SAME item with stage_pin toggled to true.
-    items_ui.show(false, false, slice, Some(true), None);
+    items_ui.show(false, false, slice, Some(true), &[], None);
     pump_once();
     let pin_btn = named_widget(&items_ui.root, "focus-stage-pin")
         .downcast::<gtk::Button>()
@@ -920,6 +960,7 @@ fn run_focus_card_actions(db: Db) {
         false,
         std::slice::from_ref(&type_item),
         Some(false),
+        &[],
         None,
     );
     pump_once();
@@ -945,6 +986,7 @@ fn run_focus_card_actions(db: Db) {
         false,
         std::slice::from_ref(&main_rs),
         Some(false),
+        &[],
         None,
     );
     pump_once();
@@ -963,8 +1005,8 @@ fn mouse_down_temp_stage_and_right_click_menus_on_tags_and_types() {
 
 fn run_mouse_down_stage_and_menus(db: Db) {
     let (ctx, overlay, seen) = setup_with_db(db);
-    let side = Side::new(&ctx);
-    let items_ui = Items::new(&ctx);
+    let side = Side::new(&ctx.shell(), ctx.db.clone(), ctx.db.clone());
+    let items_ui = Items::new(&ctx.shell(), ctx.db.clone());
     let root = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     root.append(&items_ui.root);
     root.append(&side.inspector);
@@ -1088,7 +1130,7 @@ fn run_mouse_down_stage_and_menus(db: Db) {
         .db
         .type_entry_page(
             true,
-            &crate::model::db::TagFilter::default(),
+            &crate::domain::db::TagFilter::default(),
             TagCursor::default(),
         )
         .entries
@@ -1238,6 +1280,7 @@ fn run_mouse_down_stage_and_menus(db: Db) {
         false,
         std::slice::from_ref(&main_rs),
         Some(false),
+        &[],
         None,
     );
     pump_once();

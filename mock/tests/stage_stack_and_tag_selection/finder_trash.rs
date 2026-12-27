@@ -7,7 +7,7 @@ fn right_pane_finder_shows_filter_frame_pin_ghost_and_auto_clears() {
 
 fn run_right_pane_finder_ux() {
     let (ctx, overlay, _seen) = setup();
-    let side = Side::new(&ctx);
+    let side = Side::new(&ctx.shell(), ctx.db.clone(), ctx.db.clone());
     overlay.set_child(Some(&side.inspector));
     let _win = crate::test_window(360, 680, &overlay);
 
@@ -45,7 +45,8 @@ fn run_right_pane_finder_ux() {
         .expect("filter_frame first child must be header row");
     assert_eq!(header_row.first_child().as_ref(), Some(&type_toggle));
     assert_eq!(header_row.last_child().as_ref(), Some(&trash_btn));
-    assert!(!descendants(side.stage.upcast_ref())
+    let stage = crate::stage::StagePane::new(&ctx.shell());
+    assert!(!descendants(stage.root.upcast_ref())
         .into_iter()
         .any(|w| w.widget_name() == "side-trash-button"));
     let cut_frame = named_widget(&side.inspector, "cut-types-frame");
@@ -118,7 +119,7 @@ fn run_right_pane_finder_ux() {
     };
 
     assert!(crate::pump_until(Duration::from_millis(500), || {
-        crate::ui::focused_within(finder_entry)
+        crate::kit::focused_within(finder_entry)
     }));
     assert_eq!(finder_entry.text(), "status:");
     assert_eq!(finder_entry.position(), 7);
@@ -128,15 +129,15 @@ fn run_right_pane_finder_ux() {
 
     click_blank_in_inspector();
     assert!(crate::pump_until(Duration::from_millis(500), || {
-        !crate::ui::focused_within(finder_entry)
+        !crate::kit::focused_within(finder_entry)
     }));
     assert_eq!(finder_entry.text(), "status:");
     assert_eq!(finder_entry.placeholder_text().as_deref(), Some("*"));
 
-    assert!(!crate::ui::focused_within(finder_entry));
+    assert!(!crate::kit::focused_within(finder_entry));
     assert!(finder_entry.grab_focus());
     assert!(crate::pump_until(Duration::from_millis(500), || {
-        crate::ui::focused_within(finder_entry)
+        crate::kit::focused_within(finder_entry)
     }));
     assert_eq!(finder_entry.text(), "");
     assert_eq!(finder_entry.placeholder_text().as_deref(), Some("status:"));
@@ -151,12 +152,12 @@ fn run_right_pane_finder_ux() {
 
     click_blank_in_inspector();
     assert!(crate::pump_until(Duration::from_millis(500), || {
-        !crate::ui::focused_within(finder_entry)
+        !crate::kit::focused_within(finder_entry)
     }));
-    assert!(!crate::ui::focused_within(finder_entry));
+    assert!(!crate::kit::focused_within(finder_entry));
     assert!(finder_entry.grab_focus());
     assert!(crate::pump_until(Duration::from_millis(500), || {
-        crate::ui::focused_within(finder_entry)
+        crate::kit::focused_within(finder_entry)
     }));
     assert!(side.backspace_finder_kind_ghost_for_test());
     side.show_inspector(0, Vec::new(), 1);
@@ -212,7 +213,7 @@ fn trash_checkbox_widgets(root: &gtk::Widget) -> Vec<gtk::Widget> {
 fn run_trash_checkboxes_and_unified_preview(db: Db) {
     let _css = ScopedCss::load();
     let (ctx, overlay, _) = setup_with_db(db);
-    let items = Items::new(&ctx);
+    let items = Items::new(&ctx.shell(), ctx.db.clone());
     overlay.set_child(Some(&items.root));
     let _win = crate::test_window(960, 680, &overlay);
 
@@ -220,7 +221,7 @@ fn run_trash_checkboxes_and_unified_preview(db: Db) {
     assert!(all_files.len() >= 2);
     let two = all_files[..2].to_vec();
     items.set_items(&two, false);
-    items.show(false, false, &[], None, None);
+    items.show(false, false, &[], None, &[], None);
     pump_layout();
 
     // Normal mode: checkboxes exist in grid overlay top-right, hidden.
@@ -248,7 +249,7 @@ fn run_trash_checkboxes_and_unified_preview(db: Db) {
         "削除対象: 0 件",
         false,
     )));
-    items.show(false, true, &[], None, None);
+    items.show(false, true, &[], None, &[], None);
     pump_layout();
 
     let stack = named_widget(&items.root, "items-view-stack");
@@ -299,7 +300,7 @@ fn run_trash_checkboxes_and_unified_preview(db: Db) {
 
     // Select first item -> only first checkbox is checked.
     items.toggle_selected(0);
-    items.show(false, true, &[], None, None);
+    items.show(false, true, &[], None, &[], None);
     pump_layout();
     let checked_grid: Vec<bool> = trash_checkbox_widgets(&grid_widget)
         .into_iter()
@@ -308,7 +309,7 @@ fn run_trash_checkboxes_and_unified_preview(db: Db) {
     assert_eq!(checked_grid, vec![true, false]);
 
     // Switch to list view -> checkbox sits at start of row before icon.
-    items.show(true, true, &[], None, None);
+    items.show(true, true, &[], None, &[], None);
     pump_layout();
     let col_widget = named_widget(&items.root, "items-column-view");
     let list_cbs = trash_checkbox_widgets(&col_widget);
@@ -337,7 +338,7 @@ fn run_trash_checkboxes_and_unified_preview(db: Db) {
              （demo:tag タグは完全に消去されます）",
         true,
     )));
-    items.show(false, true, &[], None, None);
+    items.show(false, true, &[], None, &[], None);
     pump_layout();
     assert!(named_widget(&icon_box, "delete-preview-icon-tags").is_visible());
     assert!(!named_widget(&icon_box, "delete-preview-icon-items").is_visible());
@@ -403,9 +404,10 @@ fn right_pane_variable_width_wrap_fits_more_chips_per_row() {
 fn run_variable_width_wrap_test(db: Db) {
     let (ctx, overlay, _seen) = setup_with_db(db);
 
-    let side = Side::new(&ctx);
+    let side = Side::new(&ctx.shell(), ctx.db.clone(), ctx.db.clone());
     overlay.set_child(Some(&side.inspector));
     let _win = crate::test_window(460, 620, &overlay);
+    side.show_tags_tab();
     side.show_inspector(0, Vec::new(), 1);
     pump_once();
 
@@ -452,7 +454,7 @@ fn right_pane_click_mode_toggle_clear_button_and_modifiers() {
 
 fn run_click_mode_toggle_clear_test() {
     let (ctx, overlay, seen) = setup();
-    let side = Side::new(&ctx);
+    let side = Side::new(&ctx.shell(), ctx.db.clone(), ctx.db.clone());
     overlay.set_child(Some(&side.inspector));
     let _win = crate::test_window(420, 620, &overlay);
     side.show_inspector(0, Vec::new(), 1);
@@ -582,7 +584,7 @@ fn right_pane_compound_query_or_sync_and_shift_range() {
 
 fn run_compound_query_and_shift_test() {
     let (ctx, overlay, seen) = setup();
-    let side = Side::new(&ctx);
+    let side = Side::new(&ctx.shell(), ctx.db.clone(), ctx.db.clone());
     overlay.set_child(Some(&side.inspector));
     let _win = crate::test_window(420, 620, &overlay);
     side.show_inspector(0, Vec::new(), 1);
@@ -749,7 +751,7 @@ fn right_pane_focus_frame_caps_height_and_toggles_show_all() {
 
 fn run_focus_frame_caps_height_test() {
     let (ctx, overlay, _seen) = setup();
-    let side = Side::new(&ctx);
+    let side = Side::new(&ctx.shell(), ctx.db.clone(), ctx.db.clone());
     overlay.set_child(Some(&side.inspector));
     let _win = crate::test_window(360, 600, &overlay);
     side.set_focused(true);

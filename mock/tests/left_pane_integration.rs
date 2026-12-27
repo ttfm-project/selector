@@ -17,28 +17,41 @@ pub(super) use super::helpers::{
     ScopedCss,
 };
 pub(super) use crate::app::{LeftPaneMsg, Msg};
-pub(super) use crate::model::db::Db;
-pub(super) use crate::model::favorites::{
+pub(super) use crate::domain::db::Db;
+pub(super) use crate::domain::identicon::Identicon;
+pub(super) use crate::domain::prefs::UiPrefsStore;
+pub(super) use crate::kit::history_scale::HistoryTick;
+pub(super) use crate::kit::icon_picker::{
+    collect_symbolic_icons, picker_parts, picker_parts_for, IconTarget,
+};
+pub(super) use crate::kit::overlay::Panel;
+pub(super) use crate::navigation::favorites::{
     FavoriteIcon, FavoritesStore, PinSetIcon, DEFAULT_PIN_SET_ICON,
     FAVORITES_FILE,
 };
-pub(super) use crate::model::history::{HistoryStore, HISTORY_FILE};
-pub(super) use crate::model::identicon::Identicon;
-pub(super) use crate::model::pane_layout::{PaneArea, PaneSplit};
-pub(super) use crate::model::query::{QueryBar, STAR_QUERY};
-pub(super) use crate::model::ui_prefs::UiPrefsStore;
-pub(super) use crate::test_support::TempHome;
-pub(super) use crate::ui::bar::Bar;
-pub(super) use crate::ui::history_scale::HistoryTick;
-pub(super) use crate::ui::icon_picker::{
-    collect_symbolic_icons, picker_parts, picker_parts_for, IconTarget,
-};
-pub(super) use crate::ui::left_pane::{
+pub(super) use crate::navigation::history::{HistoryStore, HISTORY_FILE};
+pub(super) use crate::navigation::layout::{PaneArea, PaneSplit};
+pub(super) use crate::navigation::{
     area_menu, favorite_menu, history_menu, home_menu, FavoriteRow, HistoryRow,
     HomeRow, LeftPane,
 };
-pub(super) use crate::ui::overlay::Panel;
-pub(super) use crate::ui::Ctx;
+pub(super) use crate::query_bar::Bar;
+pub(super) use crate::query_bar::{QueryBar, STAR_QUERY};
+pub(super) use crate::test_support::TempHome;
+#[derive(Clone)]
+pub(super) struct Ctx {
+    pub tx: crate::kit::Tx,
+    pub db: std::rc::Rc<Db>,
+    pub panel: Panel,
+}
+impl Ctx {
+    pub fn shell(&self) -> crate::kit::UiShell {
+        crate::kit::UiShell {
+            tx: self.tx.clone(),
+            panel: self.panel.clone(),
+        }
+    }
+}
 
 pub(super) const SAMPLE: &str = r#"home = "status:todo"
 

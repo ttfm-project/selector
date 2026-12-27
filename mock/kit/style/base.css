@@ -1,0 +1,49 @@
+paned.horizontal > separator:dir(ltr) {
+    margin: 0 -4px;
+    padding: 0 4px;
+    background-position: center;
+}
+.origin-id-num-user {
+    font-weight: bold;
+}
+.origin-id-num-plugin {
+    text-decoration: underline;
+}
+.origin-id-num-builtin {
+    opacity: 0.58;
+}
+.origin-id-volatile {
+    opacity: 0.55;
+}
+.drag-badge {
+    padding: 4px 10px;
+    border-radius: 8px;
+    background-color: @accent_color;
+    color: white;
+}
+.dimmed-bg {
+    opacity: 0.30;
+}
+.compact-pill-btn {
+    min-width: 0;
+    min-height: 0;
+    padding: 3px 7px;
+}
+.icon-rotate-replace {
+    -gtk-icon-transform: rotate(-45deg);
+}
+.icon-rotate-down {
+    -gtk-icon-transform: rotate(180deg);
+}
+.icon-rotate-max {
+    -gtk-icon-transform: rotate(180deg);
+}
+.finder-lens {
+    opacity: 0.6;
+    margin: 0 2px;
+}
+.stage-section-label {
+    font-size: 11px;
+    opacity: 0.72;
+    font-weight: bold;
+}

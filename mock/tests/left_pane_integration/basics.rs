@@ -15,7 +15,7 @@ fn run_left_pane_areas() {
     let query = QueryBar::with_history(history, store.home_query());
     let query = query.unwrap();
     let (ctx, _rx) = ctx_with_rx();
-    let pane = LeftPane::new(&ctx);
+    let pane = LeftPane::new(&ctx.shell(), ctx.db.clone());
     pane.show(&store, &query);
 
     let home = named(&pane.root, "left-pane-home");
@@ -67,7 +67,7 @@ fn run_star_toggle() {
     assert!(query.submit("project:selector").unwrap());
     let (ctx, rx) = ctx_with_rx();
     let seen = listen(rx);
-    let pane = LeftPane::new(&ctx);
+    let pane = LeftPane::new(&ctx.shell(), ctx.db.clone());
     pane.show(&store, &query);
     let current = || named(&pane.root, "left-pane-current");
     assert_eq!(icon_text(&current()), "auto");
@@ -110,7 +110,8 @@ fn run_star_toggle() {
     pane.show(&store, &query);
     assert_eq!(icon_text(&current()), "auto");
 
-    let menu = history_menu(&ctx, &history_row(&committed, true, false));
+    let menu =
+        history_menu(&ctx.shell(), &history_row(&committed, true, false));
     let expected = state(&[
         ("お気に入りに登録", false),
         ("ピン留めする", true),
@@ -125,7 +126,7 @@ fn run_star_toggle() {
     assert_eq!(row_icons(&pinned), ["auto"]);
     let favorites = named(&pane.root, "left-pane-favorites");
     assert!(row_icons(&favorites).is_empty());
-    let menu = history_menu(&ctx, &history_row(&committed, true, true));
+    let menu = history_menu(&ctx.shell(), &history_row(&committed, true, true));
     let items = menu_state(&menu);
     assert!(!items[1].1);
     assert!(items[2].1);
@@ -140,7 +141,7 @@ fn run_star_toggle() {
         active: true,
     };
     let labels = |expanded: bool| -> Vec<String> {
-        let menu = favorite_menu(&ctx, &row, expanded);
+        let menu = favorite_menu(&ctx.shell(), &row, expanded);
         menu_state(&menu)
             .into_iter()
             .map(|(label, _)| label)
@@ -161,7 +162,7 @@ fn run_star_toggle() {
     let expected_collapsed =
         state(&[("現在のクエリを設定", true), ("ホームを空に戻す", false)]);
     assert_eq!(
-        menu_state(&home_menu(&ctx, &home, false)),
+        menu_state(&home_menu(&ctx.shell(), &home, false)),
         expected_collapsed
     );
     let expected_expanded = state(&[
@@ -169,7 +170,10 @@ fn run_star_toggle() {
         ("現在のクエリを設定", true),
         ("ホームを空に戻す", false),
     ]);
-    assert_eq!(menu_state(&home_menu(&ctx, &home, true)), expected_expanded);
+    assert_eq!(
+        menu_state(&home_menu(&ctx.shell(), &home, true)),
+        expected_expanded
+    );
 
     assert_eq!(store.toggle_current(&committed).unwrap(), None);
     pane.show(&store, &query);
@@ -198,7 +202,7 @@ fn run_icon_picker() {
     .map(String::from)
     .into();
     let (content, _filter) =
-        picker_parts(&ctx, "extension:rs", Some("♪"), &icons);
+        picker_parts(&ctx.shell(), "extension:rs", Some("♪"), &icons);
     let default_btn = named(&content, "icon-default")
         .downcast::<gtk::Button>()
         .unwrap();
@@ -280,7 +284,7 @@ fn run_emoji_picker() {
     let seen = listen(rx);
     let icons = vec!["folder-symbolic".to_string()];
     let (content, filter) =
-        picker_parts(&ctx, "extension:rs", Some("♪"), &icons);
+        picker_parts(&ctx.shell(), "extension:rs", Some("♪"), &icons);
     let stack = named(&content, "icon-stack")
         .downcast::<gtk::Stack>()
         .unwrap();
@@ -368,8 +372,8 @@ fn left_pane_buttons_keep_raw_focus_off_click_and_sync_jump() {
 fn run_left_pane_buttons_off_focus() {
     let (ctx, overlay, rx) = ctx_with_overlay();
     let seen = listen(rx);
-    let bar = Bar::new(&ctx);
-    let pane = LeftPane::new(&ctx);
+    let bar = Bar::new(&ctx.shell(), ctx.db.clone());
+    let pane = LeftPane::new(&ctx.shell(), ctx.db.clone());
     let store = FavoritesStore::detached();
     let mut query = QueryBar::new("a:1");
     assert!(query.submit("b:2").unwrap());
@@ -430,7 +434,7 @@ fn area_drag_source_survives_clear_and_zero_wheel_ignored() {
 
 fn run_area_drag_source_and_wheel() {
     let (ctx, _rx) = ctx_with_rx();
-    let pane = LeftPane::new(&ctx);
+    let pane = LeftPane::new(&ctx.shell(), ctx.db.clone());
     let mut store = FavoritesStore::detached();
     for i in 0..5 {
         store.add(&format!("a:{i}"), Some(i)).unwrap();
@@ -463,7 +467,7 @@ fn home_editor_preserves_cursor_opens_below_and_cancels_on_collapse() {
 fn run_home_editor_lifecycle() {
     let (ctx, overlay, rx) = ctx_with_overlay();
     let seen = listen(rx);
-    let pane = LeftPane::new(&ctx);
+    let pane = LeftPane::new(&ctx.shell(), ctx.db.clone());
     let mut store = FavoritesStore::detached();
     store.set_home("status:todo").unwrap();
     let query = QueryBar::new("status:todo");
@@ -535,7 +539,7 @@ fn run_home_editor_lifecycle() {
     pump_once();
     assert_eq!(entry.text(), "stxatus:");
     assert_eq!(entry.position(), 2);
-    assert!(crate::ui::focused_within(&entry));
+    assert!(crate::kit::focused_within(&entry));
 
     entry.set_text("a:1 |");
     entry.emit_activate();
@@ -556,7 +560,7 @@ fn separator_peaks_keep_upper_and_lower_in_distinct_halves() {
 
 fn run_separator_peaks_halves() {
     let (ctx, overlay, _rx) = ctx_with_overlay();
-    let pane = LeftPane::new(&ctx);
+    let pane = LeftPane::new(&ctx.shell(), ctx.db.clone());
     let mut store = FavoritesStore::detached();
     for i in 0..8 {
         store.add(&format!("p:{i}"), Some(i)).unwrap();
@@ -601,7 +605,7 @@ fn renamer_edits_and_cancels_favorite_name() {
 fn run_renamer_edits() {
     let (ctx, overlay, rx) = ctx_with_overlay();
     let seen = listen(rx);
-    let pane = LeftPane::new(&ctx);
+    let pane = LeftPane::new(&ctx.shell(), ctx.db.clone());
     let mut store = FavoritesStore::detached();
     store.add("project:selector", None).unwrap();
     let query = QueryBar::new(STAR_QUERY);
@@ -662,7 +666,7 @@ fn left_pane_stays_collapsed_beside_body_with_compact_separators() {
 fn run_left_pane_collapsed_and_separators() {
     let _css = ScopedCss::load();
     let (ctx, overlay, _rx) = ctx_with_overlay();
-    let pane = LeftPane::new(&ctx);
+    let pane = LeftPane::new(&ctx.shell(), ctx.db.clone());
     let store = FavoritesStore::detached();
     let query = QueryBar::new(STAR_QUERY);
     pane.show(&store, &query);
@@ -746,7 +750,7 @@ fn home_editor_settles_when_candidate_panel_closes_after_taking_focus() {
 fn run_home_editor_panel_focus_settle() {
     let (ctx, overlay, rx) = ctx_with_overlay();
     let seen = listen(rx);
-    let pane = LeftPane::new(&ctx);
+    let pane = LeftPane::new(&ctx.shell(), ctx.db.clone());
     let store = FavoritesStore::detached();
     let query = QueryBar::new(STAR_QUERY);
     pane.show(&store, &query);
@@ -809,7 +813,7 @@ fn home_editor_escape_reflects_external_home_update() {
 
 fn run_home_editor_escape_sync() {
     let (ctx, overlay, _rx) = ctx_with_overlay();
-    let pane = LeftPane::new(&ctx);
+    let pane = LeftPane::new(&ctx.shell(), ctx.db.clone());
     let mut store = FavoritesStore::detached();
     store.set_home("status:todo").unwrap();
     let query = QueryBar::new("status:todo");
@@ -838,4 +842,33 @@ fn run_home_editor_escape_sync() {
     pane.show(&store, &query);
     press_key(&entry, gdk::Key::Escape);
     assert_eq!(label.text(), "extension:rs");
+}
+
+#[test]
+fn left_pane_toggle_switches_single_chevron_icon_and_tooltip() {
+    crate::on_gtk_thread(|| {
+        let (ctx, _overlay, _rx) = ctx_with_overlay();
+        let pane = LeftPane::new(&ctx.shell(), ctx.db.clone());
+        let mut store = FavoritesStore::detached();
+        store.set_home("status:todo").unwrap();
+        let query = QueryBar::new("status:todo");
+        pane.show(&store, &query);
+
+        let toggle = named(&pane.root, "left-pane-toggle")
+            .downcast::<gtk::Button>()
+            .unwrap();
+        assert_eq!(toggle.icon_name().as_deref(), Some("go-next-symbolic"));
+        assert_eq!(toggle.tooltip_text().as_deref(), Some("左ペインを広げる"));
+
+        toggle.emit_clicked();
+        assert_eq!(toggle.icon_name().as_deref(), Some("go-previous-symbolic"));
+        assert_eq!(
+            toggle.tooltip_text().as_deref(),
+            Some("左ペインを折りたたむ")
+        );
+
+        toggle.emit_clicked();
+        assert_eq!(toggle.icon_name().as_deref(), Some("go-next-symbolic"));
+        assert_eq!(toggle.tooltip_text().as_deref(), Some("左ペインを広げる"));
+    });
 }

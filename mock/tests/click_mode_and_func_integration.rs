@@ -9,21 +9,21 @@ use ttfm::TagType;
 use super::helpers::{collect, drain, named, pump_once};
 use crate::app::{ChipTarget, Msg, QueryApplyMode, SingleChip};
 use crate::assert_replace_mode_icon;
-use crate::model::db::Db;
-use crate::model::query::{
+use crate::domain::db::Db;
+use crate::domain::prefs::{ClickMode, ClickModePrefs, UiPrefsStore};
+use crate::domain::tags::parse_tag;
+use crate::inspector::{ClickMods, Side, SideTab};
+use crate::kit::dnd::{can_accept_drop, Payload, Zone};
+use crate::kit::overlay::Panel;
+use crate::kit::UiShell;
+use crate::query_bar::Bar;
+use crate::query_bar::{
     analyze_query_chips, apply_func_to_block, blocks, join_diff, join_nest,
     remove_and_tag, remove_diff_tag, remove_diff_type, remove_func_tag,
     remove_func_type, remove_nest_type, remove_or_tag, ChipQueryRole, QueryBar,
     QueryFunc, STAR_QUERY,
 };
-use crate::model::tags::parse_tag;
-use crate::model::ui_prefs::{ClickMode, ClickModePrefs, UiPrefsStore};
 use crate::test_support::TempHome;
-use crate::ui::bar::Bar;
-use crate::ui::dnd::{can_accept_drop, Payload, Zone};
-use crate::ui::overlay::Panel;
-use crate::ui::side::{ClickMods, Side, SideTab};
-use crate::ui::Ctx;
 
 fn find_chip_by_label(root: &impl IsA<gtk::Widget>, text: &str) -> gtk::Widget {
     let mut stack = vec![root.upcast_ref::<gtk::Widget>().clone()];
@@ -78,15 +78,14 @@ fn right_pane_click_modes_diff_and_nest_work_end_to_end() {
         let db = Db::shared_samples();
         let (tx, rx) = relm4::channel::<Msg>();
         let overlay = gtk::Overlay::new();
-        let ctx = Ctx {
+        let shell = UiShell {
             tx,
-            db,
             panel: Panel::new(&overlay),
         };
         let seen = Rc::new(RefCell::new(Vec::new()));
         glib::MainContext::default().spawn_local(collect(rx, seen.clone()));
 
-        let side = Side::new(&ctx);
+        let side = Side::new(&shell, db.clone(), db.clone());
         overlay.set_child(Some(&side.inspector));
         let _win = crate::test_window(420, 620, &overlay);
         side.apply_click_mode_prefs(ClickModePrefs {
@@ -159,12 +158,11 @@ fn type_mode_auto_syncs_and_resets_on_manual_turn_off() {
         let db = Db::shared_samples();
         let (tx, _rx) = relm4::channel::<Msg>();
         let overlay = gtk::Overlay::new();
-        let ctx = Ctx {
+        let shell = UiShell {
             tx,
-            db,
             panel: Panel::new(&overlay),
         };
-        let side = Side::new(&ctx);
+        let side = Side::new(&shell, db.clone(), db.clone());
         overlay.set_child(Some(&side.inspector));
         let _win = crate::test_window(420, 620, &overlay);
         side.apply_click_mode_prefs(ClickModePrefs {
@@ -176,7 +174,7 @@ fn type_mode_auto_syncs_and_resets_on_manual_turn_off() {
         pump_once();
 
         let type_toggle = named(&side.inspector, "side-type-toggle")
-            .downcast::<gtk::ToggleButton>()
+            .downcast::<gtk::Button>()
             .unwrap();
         let mode_btn = named(&side.inspector, "side-click-mode")
             .downcast::<gtk::Button>()
@@ -185,20 +183,20 @@ fn type_mode_auto_syncs_and_resets_on_manual_turn_off() {
             .downcast::<gtk::Button>()
             .unwrap();
 
-        assert_eq!(side.tab(), SideTab::Tags);
+        assert_eq!(side.tab(), SideTab::Grouped);
         mode_btn.emit_clicked();
         assert_eq!(mode_btn.label().as_deref(), Some("&:"));
         assert_eq!(side.tab(), SideTab::Types);
-        assert!(type_toggle.is_active());
+        assert!(type_toggle.has_css_class("side-type-active"));
 
         mode_btn.emit_clicked();
         assert_replace_mode_icon(&mode_btn);
-        assert_eq!(side.tab(), SideTab::Tags);
+        assert_eq!(side.tab(), SideTab::Grouped);
 
         mode_btn.emit_clicked();
         assert_eq!(mode_btn.label().as_deref(), Some("&:"));
         assert_eq!(side.tab(), SideTab::Types);
-        type_toggle.set_active(false);
+        type_toggle.emit_clicked(); // Types -> Tags resets forced Nest
         assert_eq!(side.tab(), SideTab::Tags);
         assert_replace_mode_icon(&mode_btn);
 
@@ -210,12 +208,14 @@ fn type_mode_auto_syncs_and_resets_on_manual_turn_off() {
         assert_eq!(func_btn.label().as_deref(), Some("Σ"));
         assert_eq!(side.tab(), SideTab::Types);
 
-        type_toggle.set_active(false);
+        type_toggle.emit_clicked(); // Types -> Tags resets forced Sum
         assert_eq!(side.tab(), SideTab::Tags);
         assert_eq!(func_btn.label().as_deref(), Some("id"));
 
-        // Manual Types ON is remembered across sum -> id.
-        type_toggle.set_active(true);
+        // Manual Types is remembered across sum -> id.
+        type_toggle.emit_clicked(); // Tags -> Grouped
+        assert_eq!(side.tab(), SideTab::Grouped);
+        type_toggle.emit_clicked(); // Grouped -> Types
         assert_eq!(side.tab(), SideTab::Types);
         func_btn.emit_clicked();
         func_btn.emit_clicked();
@@ -234,18 +234,18 @@ fn func_mode_oneshot_and_query_block_wrap_work() {
         let db = Db::shared_samples();
         let (tx, rx) = relm4::channel::<Msg>();
         let overlay = gtk::Overlay::new();
-        let ctx = Ctx {
+        let shell = UiShell {
             tx,
-            db,
             panel: Panel::new(&overlay),
         };
         let seen = Rc::new(RefCell::new(Vec::new()));
         glib::MainContext::default().spawn_local(collect(rx, seen.clone()));
 
-        let side = Side::new(&ctx);
-        let _bar = Bar::new(&ctx);
+        let side = Side::new(&shell, db.clone(), db.clone());
+        let _bar = Bar::new(&shell, db.clone());
         overlay.set_child(Some(&side.inspector));
         let _win = crate::test_window(420, 620, &overlay);
+        side.show_tags_tab();
         side.show_inspector(0, Vec::new(), 1);
         pump_once();
 
@@ -304,15 +304,14 @@ fn click_deselect_works_for_and_diff_and_nest() {
         let db = Db::shared_samples();
         let (tx, rx) = relm4::channel::<Msg>();
         let overlay = gtk::Overlay::new();
-        let ctx = Ctx {
+        let shell = UiShell {
             tx,
-            db,
             panel: Panel::new(&overlay),
         };
         let seen = Rc::new(RefCell::new(Vec::new()));
         glib::MainContext::default().spawn_local(collect(rx, seen.clone()));
 
-        let side = Side::new(&ctx);
+        let side = Side::new(&shell, db.clone(), db.clone());
         overlay.set_child(Some(&side.inspector));
         let _win = crate::test_window(420, 620, &overlay);
         side.apply_click_mode_prefs(ClickModePrefs {
@@ -459,15 +458,14 @@ fn func_chips_sync_query_highlights_and_click_deselect() {
         let db = Db::shared_samples();
         let (tx, rx) = relm4::channel::<Msg>();
         let overlay = gtk::Overlay::new();
-        let ctx = Ctx {
+        let shell = UiShell {
             tx,
-            db,
             panel: Panel::new(&overlay),
         };
         let seen = Rc::new(RefCell::new(Vec::new()));
         glib::MainContext::default().spawn_local(collect(rx, seen.clone()));
 
-        let side = Side::new(&ctx);
+        let side = Side::new(&shell, db.clone(), db.clone());
         overlay.set_child(Some(&side.inspector));
         let _win = crate::test_window(420, 620, &overlay);
         side.show_inspector(0, Vec::new(), 1);
@@ -617,15 +615,14 @@ fn query_bar_func_block_uses_symbol_and_menus_show_full_names() {
         let (tx, rx) = relm4::channel::<Msg>();
         let overlay = gtk::Overlay::new();
         let panel = Panel::new(&overlay);
-        let ctx = Ctx {
+        let shell = UiShell {
             tx,
-            db,
             panel: panel.clone(),
         };
         let seen = Rc::new(RefCell::new(Vec::new()));
         glib::MainContext::default().spawn_local(collect(rx, seen.clone()));
 
-        let bar = Bar::new(&ctx);
+        let bar = Bar::new(&shell, db.clone());
         overlay.set_child(Some(&bar.header));
         let _win = crate::test_window(640, 120, &overlay);
 

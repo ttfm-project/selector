@@ -26,26 +26,39 @@ pub(super) use crate::app::{
     KeyAction, Msg, QueryApplyMode, SingleChip, StageShelf, Staged,
 };
 pub(super) use crate::assert_replace_mode_icon;
-pub(super) use crate::model::db::{Db, TagCursor};
-pub(super) use crate::model::query::{
-    analyze_query_chips, remove_or_tag, remove_or_type, ChipQueryRole,
-    QueryBar, STAR_QUERY,
+pub(super) use crate::browser::{DeleteBannerIcon, Items};
+pub(super) use crate::domain::db::{Db, TagCursor};
+pub(super) use crate::domain::tags::{
+    format_tag_display, item_title, parse_tag,
 };
-pub(super) use crate::model::tags::{
-    format_tag_display, item_title, parse_tag, virtual_tag_item,
-    virtual_type_item,
-};
-pub(super) use crate::ui::bar::Bar;
-pub(super) use crate::ui::dnd::{
+use crate::focus::model::{virtual_tag_item, virtual_type_item};
+pub(super) use crate::inspector::{ClickMods, Side, SideTab};
+pub(super) use crate::kit::dnd::{
     active_drag, can_accept_drop, extract_cut_types, is_focus_active,
     preview_type_tab_hover, set_active_badge, set_active_drag,
     set_focus_active, Origin, Payload, Zone,
 };
-pub(super) use crate::ui::items::{DeleteBannerIcon, Items};
-pub(super) use crate::ui::overlay::Panel;
-pub(super) use crate::ui::side::{ClickMods, Side, SideTab};
-pub(super) use crate::ui::style::MOCK_CSS;
-pub(super) use crate::ui::Ctx;
+pub(super) use crate::kit::overlay::Panel;
+pub(super) use crate::kit::style::MOCK_CSS;
+pub(super) use crate::query_bar::Bar;
+pub(super) use crate::query_bar::{
+    analyze_query_chips, remove_or_tag, remove_or_type, ChipQueryRole,
+    QueryBar, STAR_QUERY,
+};
+#[derive(Clone)]
+pub(super) struct Ctx {
+    pub tx: crate::kit::Tx,
+    pub db: Rc<Db>,
+    pub panel: Panel,
+}
+impl Ctx {
+    pub fn shell(&self) -> crate::kit::UiShell {
+        crate::kit::UiShell {
+            tx: self.tx.clone(),
+            panel: self.panel.clone(),
+        }
+    }
+}
 
 pub(super) fn setup() -> (Ctx, gtk::Overlay, Rc<RefCell<Vec<Msg>>>) {
     let db = Db::shared_samples();
@@ -135,7 +148,8 @@ pub(super) fn find_tag_chip(inspector: &gtk::Box, text: &str) -> gtk::Widget {
     descendants(inspector.upcast_ref())
         .into_iter()
         .find(|w| {
-            has_chip_text(w, text)
+            w.get_visible()
+                && has_chip_text(w, text)
                 && (w.has_css_class("tag-chip")
                     || w.has_css_class("tag-chip-selected")
                     || w.has_css_class("tag-chip-forbidden"))

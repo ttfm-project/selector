@@ -1,5 +1,3 @@
-mod plan;
-
 use std::path::PathBuf;
 
 use ttfm::config::ConfirmMode;
@@ -7,31 +5,68 @@ use ttfm::edit::{QueryType, WriteOptions};
 use ttfm::types::ItemId;
 use ttfm::Item;
 
-use self::plan::{gtk_label, merge_selection_ids, missing_item_ids};
 use crate::app::{App, Outcome, StageClickOutcome, StageId, Staged};
-use crate::model::decal::collect_decal_entries;
-use crate::model::dir_drop::{
+use crate::domain::dnd::{
+    drop_branches, merge_selection_ids, merged, missing_item_ids, resolve_drop,
+    AttachTarget, DefDragItem, DropAction, DropItemTarget,
+};
+#[cfg(test)]
+pub(crate) use crate::domain::dnd::{
+    should_auto_demote_stage_drop, side_filter_drop_target,
+    side_tag_drop_action, staged_payload_id, SideTagAction,
+};
+use crate::domain::rank_adjust::{apply_edit_rank_boost, now_unix_secs};
+use crate::domain::tags::{id_query, is_editable, tag_text};
+use crate::kit::dialogs::Prompt;
+use crate::kit::dnd::{Payload, Zone};
+use crate::operations::decal::{collect_decal_entries, query_touches_rank};
+use crate::operations::decal_dialog::{
+    build_decal_modal_form, build_decal_side, build_dir_drop_modal_form,
+    gtk_label, DirDropChoice,
+};
+use crate::operations::dir_drop::{
     analyze_dir_drop, build_copy_new_target, build_parentdir_edit,
     build_restore_path_edit, copy_type_query, item_copy_filename,
     DirDropAnalysis,
 };
-use crate::model::dnd::{resolve_drop, DefDragItem, DropAction};
-#[cfg(test)]
-pub(crate) use crate::model::dnd::{
-    should_auto_demote_stage_drop, side_filter_drop_target,
-    side_tag_drop_action, staged_payload_id, SideTagAction,
-};
-use crate::model::drop_plan::{drop_branches, merged};
-use crate::model::query::apply_func_to_block;
-use crate::model::rank_adjust::{apply_edit_rank_boost, now_unix_secs};
-use crate::model::tags::{id_query, is_editable, item_title, tag_text};
-use crate::ui::decal_dialog::{
-    build_decal_modal_form, build_dir_drop_modal_form, DirDropChoice,
-};
-use crate::ui::dialogs::Prompt;
-use crate::ui::dnd::{Payload, Zone};
+use crate::query_bar::apply_func_to_block;
 
 impl App {
+    fn favorite_query(&self, index: usize) -> Option<String> {
+        self.favorites
+            .entries
+            .get(index)
+            .map(|entry| entry.query.clone())
+    }
+
+    fn resolve_attach_target(&self, target: AttachTarget) -> Vec<ItemId> {
+        match target {
+            AttachTarget::Explicit(ids) => ids,
+            AttachTarget::Center => self.targets(),
+            AttachTarget::Drag(id) => self.drag_targets(id),
+            AttachTarget::Inspector => self.inspector_targets(),
+        }
+    }
+
+    fn resolve_def_item(&self, def: &DefDragItem) -> Option<Item> {
+        match def {
+            DefDragItem::Tag { tag, .. } => self.db.find_tag_item(tag),
+            DefDragItem::Type { tag_type, .. } => {
+                self.db.find_type_item(tag_type)
+            }
+        }
+    }
+
+    fn resolve_target_def_item(&self, target: &DropItemTarget) -> Option<Item> {
+        match target {
+            DropItemTarget::TagDef { tag, .. } => self.db.find_tag_item(tag),
+            DropItemTarget::TypeDef { tag_type, .. } => {
+                self.db.find_type_item(tag_type)
+            }
+            DropItemTarget::Normal(_) => None,
+        }
+    }
+
     pub(crate) fn stage(&mut self, entry: Staged) {
         self.staged.push_explicit(entry);
     }
@@ -45,17 +80,17 @@ impl App {
     pub(crate) fn item_titles_by_ids(
         &self,
         ids: &[ItemId],
-    ) -> Vec<(ItemId, String)> {
-        let map: std::collections::HashMap<ItemId, String> = self
-            .found(ids)
-            .into_iter()
-            .map(|it| (it.id, item_title(&it)))
-            .collect();
+    ) -> Vec<crate::stage::StagedItem> {
+        let map: std::collections::HashMap<ItemId, crate::stage::StagedItem> =
+            self.found(ids)
+                .into_iter()
+                .map(|it| (it.id, crate::stage::StagedItem::from_item(&it)))
+                .collect();
         ids.iter()
             .map(|id| {
-                let title =
-                    map.get(id).cloned().unwrap_or_else(|| id.to_string());
-                (*id, title)
+                map.get(id).cloned().unwrap_or_else(|| {
+                    crate::stage::StagedItem::new(*id, id.to_string(), false)
+                })
             })
             .collect()
     }
@@ -122,7 +157,7 @@ impl App {
         match entry {
             Staged::Items(items) => {
                 let ids: Vec<ItemId> =
-                    items.into_iter().map(|(id, _)| id).collect();
+                    items.into_iter().map(|item| item.id).collect();
                 self.focus_on(ids);
             }
             Staged::Tags(tags) => match tags.as_slice() {
@@ -143,7 +178,7 @@ impl App {
         let Some(Staged::Items(items)) = self.staged.get(id).cloned() else {
             return Ok(());
         };
-        let ids: Vec<ItemId> = items.into_iter().map(|(id, _)| id).collect();
+        let ids: Vec<ItemId> = items.into_iter().map(|item| item.id).collect();
         let missing = missing_item_ids(&self.items, &ids);
         if missing.is_empty() {
             let added = self.list.select_ids_add(&ids);
@@ -194,7 +229,7 @@ impl App {
         }
         if boost_normal_targets
             && !to_ids.is_empty()
-            && !Self::query_touches_rank(type_query)
+            && !query_touches_rank(type_query)
         {
             if let Err(err) =
                 apply_edit_rank_boost(&self.db, to_ids, now_unix_secs())
@@ -322,8 +357,12 @@ impl App {
         let form = build_dir_drop_modal_form(
             || {
                 (
-                    self.build_decal_side(from_items),
-                    self.build_decal_side(to_items),
+                    build_decal_side(from_items, |it, sz| {
+                        self.list.item_main_icon_widget(it, sz)
+                    }),
+                    build_decal_side(to_items, |it, sz| {
+                        self.list.item_main_icon_widget(it, sz)
+                    }),
                 )
             },
             &analysis,
@@ -399,8 +438,12 @@ impl App {
             self.note("コピー可能なタグがありません");
             return Ok(());
         }
-        let from_side = self.build_decal_side(from_items);
-        let to_side = self.build_decal_side(to_items);
+        let from_side = build_decal_side(from_items, |it, sz| {
+            self.list.item_main_icon_widget(it, sz)
+        });
+        let to_side = build_decal_side(to_items, |it, sz| {
+            self.list.item_main_icon_widget(it, sz)
+        });
         let form =
             build_decal_modal_form(&from_side, &to_side, &entries, &self.modal);
         let answer = self.modal.ask_inline_actions(

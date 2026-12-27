@@ -9,17 +9,17 @@ use ttfm::{Item, ItemKind, Origin as TagOrigin, TagType, TypedTag};
 use super::helpers::{
     capture_widget_png, descendants, named, pump_once, AlwaysConfirm, ScopedCss,
 };
-use crate::model::db::Db;
-use crate::model::decal::{collect_decal_entries, DecalEntryKind};
-use crate::model::dnd::{
+use crate::domain::db::Db;
+use crate::domain::dnd::{
     can_accept_drop, resolve_drop, AttachTarget, DefDragItem, DropAction,
     DropItemTarget, Origin, Payload, Zone,
 };
-use crate::model::query::QueryFunc;
-use crate::model::tags::parse_tag;
+use crate::domain::tags::parse_tag;
+use crate::kit::overlay::Modal;
+use crate::operations::decal::{collect_decal_entries, DecalEntryKind};
+use crate::operations::decal_dialog::{build_decal_modal_form, DecalSide};
+use crate::query_bar::QueryFunc;
 use crate::test_support::TempHome;
-use crate::ui::decal_dialog::{build_decal_modal_form, DecalSide};
-use crate::ui::overlay::Modal;
 
 fn mk_file_item(id: i64, dir: &str, name: &str) -> Item {
     let file_id = ItemId::Stored(TagOrigin::File.block_lo() + id);
@@ -382,12 +382,14 @@ fn decal_modal_syncs_tag_and_type_modes_query_identicons_and_cta() {
 fn dir_drop_modal_switches_cards_back_move_copy_and_inherit_toggle() {
     use std::path::PathBuf;
 
-    use crate::model::dir_drop::analyze_dir_drop;
-    use crate::ui::decal_dialog::{build_dir_drop_modal_form, DirDropChoice};
-    use crate::ui::overlay::Modal;
+    use crate::kit::overlay::Modal;
+    use crate::operations::decal_dialog::{
+        build_dir_drop_modal_form, DirDropChoice,
+    };
+    use crate::operations::dir_drop::analyze_dir_drop;
 
     crate::on_gtk_thread(|| {
-        crate::ui::install_default_icon_theme();
+        crate::kit::install_default_icon_theme();
         let _css = ScopedCss::load();
         let overlay = gtk::Overlay::new();
         let base = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -414,13 +416,13 @@ fn dir_drop_modal_switches_cards_back_move_copy_and_inherit_toggle() {
                     DecalSide::single_with_kind(
                         "photo.png",
                         "text-x-generic-symbolic",
-                        crate::ui::identicon::item_card_tab_content(&src, 13)
+                        crate::kit::identicon::item_card_tab_content(&src, 13)
                             .upcast(),
                     ),
                     DecalSide::single_with_kind(
                         "dest",
                         "folder-symbolic",
-                        crate::ui::identicon::item_card_tab_content(&dst, 13)
+                        crate::kit::identicon::item_card_tab_content(&dst, 13)
                             .upcast(),
                     ),
                 )
@@ -605,12 +607,14 @@ fn dir_drop_modal_switches_cards_back_move_copy_and_inherit_toggle() {
 
 #[test]
 fn dir_drop_disabled_move_and_empty_decal_show_click_hints_without_resize() {
-    use crate::model::dir_drop::analyze_dir_drop;
-    use crate::ui::decal_dialog::{build_dir_drop_modal_form, DirDropChoice};
-    use crate::ui::overlay::Modal;
+    use crate::kit::overlay::Modal;
+    use crate::operations::decal_dialog::{
+        build_dir_drop_modal_form, DirDropChoice,
+    };
+    use crate::operations::dir_drop::analyze_dir_drop;
 
     crate::on_gtk_thread(|| {
-        crate::ui::install_default_icon_theme();
+        crate::kit::install_default_icon_theme();
         let _css = ScopedCss::load();
         let overlay = gtk::Overlay::new();
         let base = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -656,6 +660,8 @@ fn dir_drop_disabled_move_and_empty_decal_show_click_hints_without_resize() {
             .downcast::<gtk::Button>()
             .unwrap();
         assert!(decal_card.has_css_class("dir-drop-card-disabled"));
+        let decal_col = decal_card.parent().unwrap();
+        assert!(decal_col.has_css_class("dir-drop-choice-disabled"));
         decal_card.emit_clicked();
         assert_eq!(stack.visible_child_name().as_deref(), Some("choose"));
         let empty_hint = named(&choose_page, "dir-drop-decal-empty-hint")
@@ -663,10 +669,21 @@ fn dir_drop_disabled_move_and_empty_decal_show_click_hints_without_resize() {
             .unwrap();
         assert_eq!(empty_hint.text(), "コピー可能なタグがありません");
 
-        named(&choose_page, "dir-drop-choose-file")
+        let file_card = named(&choose_page, "dir-drop-choose-file")
             .downcast::<gtk::Button>()
-            .unwrap()
-            .emit_clicked();
+            .unwrap();
+        let file_col = file_card.parent().unwrap();
+        assert!(!file_col.has_css_class("dir-drop-choice-disabled"));
+        let file_heading = file_col.first_child().unwrap();
+        assert!(file_heading.has_css_class("dir-drop-outer-title"));
+        let title_click = file_heading
+            .observe_controllers()
+            .into_iter()
+            .filter_map(|o| o.ok().and_downcast::<gtk::GestureClick>())
+            .find(|g| g.button() == gtk::gdk::BUTTON_PRIMARY)
+            .expect("primary click gesture on dir-drop outer title");
+        title_click.emit_by_name::<()>("pressed", &[&1i32, &4.0f64, &4.0f64]);
+        assert_eq!(stack.visible_child_name().as_deref(), Some("file"));
         let file_page = stack
             .child_by_name("file")
             .unwrap()
@@ -713,7 +730,7 @@ fn dir_drop_move_and_copy_execute_on_real_temp_db() {
     use ttfm::config::ConfirmMode;
     use ttfm::edit::{QueryType, WriteOptions};
 
-    use crate::model::dir_drop::{
+    use crate::operations::dir_drop::{
         analyze_dir_drop, build_copy_new_target, build_parentdir_edit,
         copy_type_query, item_copy_filename,
     };
@@ -853,31 +870,29 @@ fn dir_drop_move_and_copy_execute_on_real_temp_db() {
 #[test]
 fn stage_item_chip_exposes_item_drop_target_class_and_drop_controller() {
     use crate::app::Msg;
-    use crate::model::stage::{StageShelf, Staged};
-    use crate::ui::overlay::Panel;
-    use crate::ui::side::Side;
-    use crate::ui::Ctx;
+    use crate::kit::overlay::Panel;
+    use crate::kit::UiShell;
+    use crate::stage::{StageShelf, Staged};
 
     crate::on_gtk_thread(|| {
         let db = Db::shared_samples();
         let (tx, _rx) = relm4::channel::<Msg>();
         let overlay = gtk::Overlay::new();
-        let ctx = Ctx {
+        let shell = UiShell {
             tx,
-            db: db.clone(),
             panel: Panel::new(&overlay),
         };
-        let side = Side::new(&ctx);
+        let stage = crate::stage::StagePane::new(&shell);
         let cat = db.items("name:cat.png").unwrap()[0].clone();
         let sea = db.items("name:sea.jpg").unwrap()[0].clone();
         let mut shelf = StageShelf::default();
         shelf.push_explicit(Staged::Items(vec![
-            (cat.id, "cat.png".into()),
-            (sea.id, "sea.jpg".into()),
+            crate::stage::StagedItem::new(cat.id, "cat.png".into(), false),
+            crate::stage::StagedItem::new(sea.id, "sea.jpg".into(), false),
         ]));
-        side.show_stage(&shelf, false);
+        stage.show(&shelf);
 
-        let chips: Vec<_> = descendants(side.stage.upcast_ref())
+        let chips: Vec<_> = descendants(stage.root.upcast_ref())
             .into_iter()
             .filter(|w| w.has_css_class("stage-item-drop-target"))
             .collect();

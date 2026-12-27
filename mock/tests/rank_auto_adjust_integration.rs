@@ -5,20 +5,18 @@ use ttfm::edit::{QueryType, WriteOptions};
 use ttfm::{ItemKind, TagType, TypedTag};
 
 use super::helpers::AlwaysConfirm;
-use crate::model::db::{Db, TagCursor, TagFilter};
-use crate::model::new_item::{
+use crate::browser::prefs::{card_display_tags, select_icon_tag, ItemIconMode};
+use crate::domain::db::{Db, TagCursor, TagFilter};
+use crate::domain::rank_adjust::{
+    apply_edit_rank_boost, decay_rank_boosts, format_utc_timestamp,
+    parse_utc_timestamp, CREATED_ITEM_RANK, CREATED_TYPE_RANK, EDIT_RANK_CAP,
+    SECONDS_PER_DAY, TAG_RANK_BOOST, TAG_RANK_UPDATED_AT,
+};
+use crate::domain::tags::id_query;
+use crate::operations::new_item::{
     build_create_spec, plan_creation_branches, CreateChoice, CreateExecPlan,
 };
-use crate::model::rank_adjust::{
-    apply_edit_rank_boost, decay_rank_boosts, format_utc_timestamp,
-    parse_utc_timestamp, CREATED_ITEM_RANK, EDIT_RANK_CAP, SECONDS_PER_DAY,
-    TAG_RANK_BOOST, TAG_RANK_UPDATED_AT,
-};
-use crate::model::tags::id_query;
-use crate::model::templates::discover_templates_in;
-use crate::model::view_prefs::{
-    card_display_tags, select_icon_tag, ItemIconMode,
-};
+use crate::operations::templates::discover_templates_in;
 use crate::test_support::TempHome;
 
 fn run_plan(db: &Db, plan: &CreateExecPlan) -> Vec<ttfm::types::ItemId> {
@@ -65,7 +63,7 @@ fn run_plan(db: &Db, plan: &CreateExecPlan) -> Vec<ttfm::types::ItemId> {
 }
 
 fn collect_all_pages(
-    mut fetch: impl FnMut(TagCursor) -> crate::model::db::Page<TypedTag>,
+    mut fetch: impl FnMut(TagCursor) -> crate::domain::db::Page<TypedTag>,
 ) -> Vec<TypedTag> {
     let mut out = Vec::new();
     let mut cursor = Some(TagCursor::default());
@@ -142,7 +140,7 @@ fn user_created_items_files_templates_and_defs_get_rank_one_unless_explicit() {
     assert!(db.create_type(&ty).unwrap());
     let ty_item = db.find_type_item(&ty).unwrap();
     assert_eq!(ty_item.item_kind, ItemKind::Type);
-    assert_eq!(ty_item.rank, CREATED_ITEM_RANK);
+    assert_eq!(ty_item.rank, CREATED_TYPE_RANK);
 }
 
 #[test]

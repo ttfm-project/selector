@@ -1,10 +1,18 @@
 #[allow(dead_code)]
 mod app;
 #[allow(dead_code)]
-mod model;
+mod browser;
+mod domain;
+mod focus;
 #[allow(dead_code)]
-mod ui;
-
+mod inspector;
+mod kit;
+mod navigation;
+mod operations;
+mod query_bar;
+#[allow(dead_code)]
+mod stage;
+#[allow(dead_code)]
 #[cfg(test)]
 mod test_support;
 
@@ -14,7 +22,7 @@ type GtkJob = Box<dyn FnOnce() + Send>;
 #[cfg(test)]
 fn run_gtk_loop(rx: std::sync::mpsc::Receiver<GtkJob>) {
     relm4::gtk::init().unwrap();
-    crate::ui::install_default_icon_theme();
+    crate::kit::install_default_icon_theme();
     while let Ok(job) = rx.recv() {
         job();
     }
@@ -89,7 +97,7 @@ pub(crate) fn assert_replace_mode_icon(btn: &relm4::gtk::Button) {
         .and_downcast::<gtk::Image>()
         .expect("replace mode button must show icon");
     assert_eq!(img.widget_name(), "click-replace-icon");
-    assert!(!img.has_css_class("icon-rotate-replace"));
+    assert!(img.has_css_class("icon-rotate-replace"));
     let file_icon = img
         .gicon()
         .and_downcast::<gio::FileIcon>()
@@ -98,7 +106,7 @@ pub(crate) fn assert_replace_mode_icon(btn: &relm4::gtk::Button) {
         .file()
         .basename()
         .and_then(|p| p.to_str().map(str::to_owned));
-    assert_eq!(base.as_deref(), Some("click-replace-symbolic.svg"));
+    assert_eq!(base.as_deref(), Some("arrow-symbolic.svg"));
 }
 
 #[cfg(test)]
