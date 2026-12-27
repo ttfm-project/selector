@@ -104,6 +104,7 @@ pub(crate) fn should_auto_clear_finder(msg: &Msg) -> bool {
         | Msg::Reload
         | Msg::NextPage
         | Msg::SelectionChanged
+        | Msg::ClearAllSelection
         | Msg::ConfirmDeletePreview
         | Msg::CancelDeletePreview
         | Msg::Escape
@@ -135,7 +136,7 @@ pub(crate) fn should_auto_clear_finder(msg: &Msg) -> bool {
         | Msg::StartInlineEdit
         | Msg::SaveInlineEdit
         | Msg::OpenFocusedWith(_)
-        | Msg::RenameFocusedItem(_)
+        | Msg::RenameFocusedItem(_, _)
         | Msg::SetOpenAppOverride { .. }
         | Msg::Dropped(_, _)
         | Msg::OpenSettings
@@ -187,19 +188,41 @@ pub(super) fn route_outside_side_clicks(
     center: &gtk::Box,
     inspector: &gtk::Box,
     ctx: &Ctx,
+    modal: &Modal,
     preview_active: &Rc<Cell<bool>>,
 ) {
     let click = gtk::GestureClick::new();
     click.set_button(0);
     click.set_propagation_phase(gtk::PropagationPhase::Capture);
-    let (win, center, inspector, ctx, preview) = (
-        window.clone(),
-        center.clone(),
-        inspector.clone(),
-        ctx.clone(),
+    let (win, center, inspector, panel, tx, modal, preview) = (
+        window.downgrade(),
+        center.downgrade(),
+        inspector.downgrade(),
+        ctx.panel.downgrade(),
+        ctx.tx.clone(),
+        modal.downgrade(),
         preview_active.clone(),
     );
     click.connect_pressed(move |gesture, _, x, y| {
+        let (
+            Some(win),
+            Some(center),
+            Some(inspector),
+            Some(panel),
+            Some(modal),
+        ) = (
+            win.upgrade(),
+            center.upgrade(),
+            inspector.upgrade(),
+            panel.upgrade(),
+            modal.upgrade(),
+        )
+        else {
+            return;
+        };
+        if modal.is_open() {
+            return;
+        }
         let picked = gesture
             .widget()
             .and_then(|w| w.pick(x, y, gtk::PickFlags::DEFAULT));
@@ -208,21 +231,21 @@ pub(super) fn route_outside_side_clicks(
                 picked.as_ref(),
                 &center,
                 &inspector,
-                &ctx.panel,
+                &panel,
             )
         {
             gesture.set_state(gtk::EventSequenceState::Claimed);
-            ctx.tx.emit(Msg::CancelDeletePreview);
+            tx.emit(Msg::CancelDeletePreview);
             return;
         }
-        if !is_click_inside_side(picked.as_ref(), &inspector, &ctx.panel) {
+        if !is_click_inside_side(picked.as_ref(), &inspector, &panel) {
             if crate::ui::focused_within(&inspector) {
                 gtk::prelude::GtkWindowExt::set_focus(
                     &win,
                     None::<&gtk::Widget>,
                 );
             }
-            ctx.tx.emit(Msg::ClearUnpinnedFinder);
+            tx.emit(Msg::ClearUnpinnedFinder);
         }
     });
     window.add_controller(click);
@@ -242,6 +265,7 @@ pub(crate) fn blocked_by_delete_preview(msg: &Msg, in_preview: bool) -> bool {
         | Msg::ClickBackground
         | Msg::SelectionChanged
         | Msg::SelectAll
+        | Msg::ClearAllSelection
         | Msg::FocusItems(_)
         | Msg::FocusTag(_)
         | Msg::FocusType(_)
@@ -314,7 +338,7 @@ pub(crate) fn blocked_by_delete_preview(msg: &Msg, in_preview: bool) -> bool {
         | Msg::StartInlineEdit
         | Msg::SaveInlineEdit
         | Msg::SetOpenAppOverride { .. }
-        | Msg::RenameFocusedItem(_)
+        | Msg::RenameFocusedItem(_, _)
         | Msg::LeftPane(_) => true,
     }
 }
@@ -356,6 +380,7 @@ pub(crate) fn blocked_by_focus(msg: &Msg, has_focus: bool) -> bool {
         | Msg::ClickBackground
         | Msg::SelectionChanged
         | Msg::SelectAll
+        | Msg::ClearAllSelection
         | Msg::OpenFocused
         | Msg::DeleteFocused
         | Msg::ConfirmDeletePreview
@@ -400,7 +425,7 @@ pub(crate) fn blocked_by_focus(msg: &Msg, has_focus: bool) -> bool {
         | Msg::StartInlineEdit
         | Msg::SaveInlineEdit
         | Msg::OpenFocusedWith(_)
-        | Msg::RenameFocusedItem(_)
+        | Msg::RenameFocusedItem(_, _)
         | Msg::SetOpenAppOverride { .. }
         | Msg::StepFocus(_)
         | Msg::Dropped(_, _)
@@ -528,13 +553,19 @@ pub(super) fn route_keys(
 ) {
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-    let (ctx, modal, focus, focus_flag) = (
-        ctx.clone(),
-        modal.clone(),
-        window.clone(),
+    let (panel, tx, modal, focus, focus_flag) = (
+        ctx.panel.downgrade(),
+        ctx.tx.clone(),
+        modal.downgrade(),
+        window.downgrade(),
         focus_flag.clone(),
     );
     keys.connect_key_pressed(move |_, key, _, state| {
+        let (Some(panel), Some(modal), Some(focus)) =
+            (panel.upgrade(), modal.upgrade(), focus.upgrade())
+        else {
+            return glib::Propagation::Proceed;
+        };
         let widget = gtk::prelude::GtkWindowExt::focus(&focus);
         let typing = widget.as_ref().is_some_and(|w| w.is::<gtk::Text>());
         let editable_tv = widget
@@ -545,13 +576,13 @@ pub(super) fn route_keys(
             .as_ref()
             .and_then(|w| w.downcast_ref::<gtk::TextView>())
             .is_some_and(|tv| tv.buffer().has_selection());
-        let overlaid = modal.is_open() || ctx.panel.is_open();
+        let overlaid = modal.is_open() || panel.is_open();
         match key {
             gdk::Key::Escape if modal.is_open() => {
                 modal.cancel();
                 return glib::Propagation::Stop;
             }
-            gdk::Key::Escape if ctx.panel.cancel_inline_or_close() => {
+            gdk::Key::Escape if panel.cancel_inline_or_close() => {
                 return glib::Propagation::Stop;
             }
             _ => {}
@@ -559,7 +590,7 @@ pub(super) fn route_keys(
         if let Some(tv) = editable_tv {
             return match editor_key_action(key, state, overlaid) {
                 Some(EditorKeyAction::Save) => {
-                    ctx.tx.emit(Msg::SaveInlineEdit);
+                    tx.emit(Msg::SaveInlineEdit);
                     glib::Propagation::Stop
                 }
                 Some(EditorKeyAction::Redo) => {
@@ -567,7 +598,7 @@ pub(super) fn route_keys(
                     glib::Propagation::Stop
                 }
                 Some(EditorKeyAction::Escape) => {
-                    ctx.tx.emit(Msg::Escape);
+                    tx.emit(Msg::Escape);
                     glib::Propagation::Stop
                 }
                 None => glib::Propagation::Proceed,
@@ -582,7 +613,7 @@ pub(super) fn route_keys(
             overlaid,
         ) {
             Some(KeyAction::Emit(msg)) => {
-                ctx.tx.emit(msg);
+                tx.emit(msg);
                 glib::Propagation::Stop
             }
             None => glib::Propagation::Proceed,

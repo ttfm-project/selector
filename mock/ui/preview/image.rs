@@ -76,11 +76,20 @@ fn texture_to_surface(texture: &gdk::Texture) -> Option<cairo::ImageSurface> {
 
 struct HudState {
     active: bool,
-    widgets: Vec<gtk::Widget>,
-    hover_controllers: Vec<gtk::EventControllerMotion>,
-    side_controllers: Vec<(gtk::Widget, gtk::EventControllerMotion)>,
+    widgets: Vec<glib::WeakRef<gtk::Widget>>,
+    hover_controllers: Vec<glib::WeakRef<gtk::EventControllerMotion>>,
+    side_controllers: Vec<(
+        glib::WeakRef<gtk::Widget>,
+        glib::WeakRef<gtk::EventControllerMotion>,
+    )>,
     timer: Option<glib::SourceId>,
     hidden: bool,
+}
+
+impl Drop for HudState {
+    fn drop(&mut self) {
+        self.cancel_timer();
+    }
 }
 
 impl HudState {
@@ -95,13 +104,18 @@ impl HudState {
         exclude: Option<&gtk::EventControllerMotion>,
     ) -> bool {
         self.hover_controllers.iter().any(|ctrl| {
-            exclude.is_none_or(|ex| ex != ctrl) && ctrl.contains_pointer()
+            ctrl.upgrade().is_some_and(|c| {
+                exclude.is_none_or(|ex| ex != &c) && c.contains_pointer()
+            })
         })
     }
 
     fn set_hidden(&mut self, hidden: bool) {
         self.hidden = hidden;
         for widget in &self.widgets {
+            let Some(widget) = widget.upgrade() else {
+                continue;
+            };
             if hidden {
                 widget.add_css_class("focus-hud-hidden");
             } else {
@@ -127,7 +141,9 @@ impl HudState {
         self.cancel_timer();
         self.set_hidden(false);
         for (widget, ctrl) in self.side_controllers.drain(..) {
-            widget.remove_controller(&ctrl);
+            if let (Some(w), Some(c)) = (widget.upgrade(), ctrl.upgrade()) {
+                w.remove_controller(&c);
+            }
         }
         self.hover_controllers.clear();
         self.widgets.clear();
@@ -185,8 +201,11 @@ fn wire_hud_hover(
     detach_on_close: bool,
 ) {
     let motion = gtk::EventControllerMotion::new();
-    let enter_hud = hud.clone();
+    let enter_hud = Rc::downgrade(hud);
     motion.connect_enter(move |_, _, _| {
+        let Some(enter_hud) = enter_hud.upgrade() else {
+            return;
+        };
         let mut state = enter_hud.borrow_mut();
         if !state.active {
             return;
@@ -194,8 +213,11 @@ fn wire_hud_hover(
         state.cancel_timer();
         state.set_hidden(false);
     });
-    let leave_hud = hud.clone();
+    let leave_hud = Rc::downgrade(hud);
     motion.connect_leave(move |ctrl| {
+        let Some(leave_hud) = leave_hud.upgrade() else {
+            return;
+        };
         let should_schedule = {
             let state = leave_hud.borrow();
             state.active && !state.any_hovered(Some(ctrl))
@@ -206,9 +228,11 @@ fn wire_hud_hover(
     });
     widget.add_controller(motion.clone());
     let mut state = hud.borrow_mut();
-    state.hover_controllers.push(motion.clone());
+    state.hover_controllers.push(motion.downgrade());
     if detach_on_close {
-        state.side_controllers.push((widget.clone(), motion));
+        state
+            .side_controllers
+            .push((widget.downgrade(), motion.downgrade()));
     }
 }
 
@@ -483,15 +507,20 @@ impl PreparedImageViewer {
             s_u.pan.set((sx + dx, sy + dy));
             c_u.queue_draw();
         });
-        let (c_e, s_e, h_end) =
-            (self.canvas.downgrade(), self.state.clone(), hud.clone());
+        let (c_e, s_e, h_end) = (
+            self.canvas.downgrade(),
+            self.state.clone(),
+            Rc::downgrade(hud),
+        );
         drag.connect_drag_end(move |_, _, _| {
             s_e.dragging.set(false);
             if let Some(c) = c_e.upgrade() {
                 sync_canvas_cursor(&c, &s_e);
             }
             if !moved.get() {
-                toggle_hud(&h_end);
+                if let Some(h_end) = h_end.upgrade() {
+                    toggle_hud(&h_end);
+                }
             }
         });
         let (c_c, s_c) = (self.canvas.downgrade(), self.state.clone());
@@ -525,9 +554,10 @@ impl PreparedImageViewer {
 
         let inner_bars: [gtk::Widget; 2] =
             [top_bar.clone().upcast(), actions_bar.clone().upcast()];
-        let mut widgets = inner_bars.to_vec();
+        let mut widgets: Vec<glib::WeakRef<gtk::Widget>> =
+            inner_bars.iter().map(|w| w.downgrade()).collect();
         for btn in side_navs {
-            widgets.push((*btn).clone().upcast());
+            widgets.push(btn.upcast_ref::<gtk::Widget>().downgrade());
         }
         let hud = Rc::new(std::cell::RefCell::new(HudState {
             active: true,

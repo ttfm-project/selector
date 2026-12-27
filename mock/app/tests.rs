@@ -888,6 +888,39 @@ fn all_selection_tracks_total_and_excluded_across_partial_unloads() {
 }
 
 #[test]
+fn fetch_items_by_ids_skips_volatile_and_chunks_stored_ids() {
+    let db = Db::shared_samples();
+
+    // Volatile-only input returns empty without issuing an invalid TTQL query.
+    let vol_only =
+        super::focus::fetch_items_by_ids(&db, &[ItemId::Volatile(734)])
+            .expect("volatile-only fetch must not fail");
+    assert!(vol_only.is_empty());
+
+    // Mix > 50 stored file IDs with volatile IDs across chunks.
+    let mut stored_ids: Vec<ItemId> = db
+        .items("item_kind:file")
+        .unwrap()
+        .into_iter()
+        .map(|i| i.id)
+        .collect();
+    assert!(stored_ids.len() > 50);
+    stored_ids.sort_by_key(|id| id.as_i64());
+
+    let mut mixed = stored_ids.clone();
+    mixed.insert(0, ItemId::Volatile(734));
+    mixed.push(ItemId::Volatile(735));
+    let mut found_ids: Vec<ItemId> =
+        super::focus::fetch_items_by_ids(&db, &mixed)
+            .expect("mixed stored+volatile fetch must succeed")
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
+    found_ids.sort_by_key(|id| id.as_i64());
+    assert_eq!(found_ids, stored_ids);
+}
+
+#[test]
 fn refresh_focus_items_reloads_stored_definition_from_db() {
     use crate::model::tags::item_title;
 
@@ -909,78 +942,12 @@ fn refresh_focus_items_reloads_stored_definition_from_db() {
     assert_eq!(item_title(&refreshed[0]), "FocusDisplay");
 }
 
-fn test_app(dir: &std::path::Path) -> super::App {
-    use std::rc::Rc;
+fn test_app_with_db(db: Db, dir: &std::path::Path) -> super::App {
+    super::App::new_for_test(std::rc::Rc::new(db), dir)
+}
 
-    use relm4::gtk;
-    use relm4::gtk::prelude::*;
-
-    use super::routing::layout;
-    use super::AppMode;
-    use crate::model::stage::StageShelf;
-    use crate::ui::bar::Bar;
-    use crate::ui::dialogs::Settings;
-    use crate::ui::items::Items;
-    use crate::ui::left_pane::LeftPane;
-    use crate::ui::overlay::{Modal, Panel};
-    use crate::ui::side::Side;
-    use crate::ui::Ctx;
-
-    let db = Rc::new(Db::with_samples().unwrap());
-    let (tx, _rx) = relm4::channel::<Msg>();
-    let window = gtk::ApplicationWindow::builder().build();
-    let status = gtk::Label::new(Some("準備完了"));
-    let overlay = gtk::Overlay::new();
-    let panel = Panel::new(&overlay);
-    let ctx = Ctx {
-        tx: tx.clone(),
-        db: db.clone(),
-        panel: panel.clone(),
-    };
-    let list = Items::new(&ctx);
-    let side = Side::new(&ctx);
-    let bar = Bar::new(&ctx);
-    let left_pane = LeftPane::new(&ctx);
-    let content = layout(&list, &side, &left_pane, &status);
-    overlay.set_child(Some(&content));
-    window.set_child(Some(&overlay));
-    let modal = Modal::new(&overlay, &bar.controls);
-    let started = startup_in(Ok(dir.to_path_buf()));
-    let list_view = started.ui_prefs.data.list_view;
-    let mut app = super::App {
-        db,
-        window,
-        bar,
-        list,
-        side,
-        left_pane,
-        modal,
-        panel,
-        tx,
-        status,
-        query: started.query,
-        items: Vec::new(),
-        has_more: false,
-        loaded_query: None,
-        focus: Vec::new(),
-        focus_items: Vec::new(),
-        selected_tags: Vec::new(),
-        list_view,
-        staged: StageShelf::default(),
-        favorites: started.favorites,
-        ui_prefs: started.ui_prefs,
-        drafts: started.drafts,
-        missing: None,
-        tags_epoch: 0,
-        settings: Settings::default(),
-        delete_preview: None,
-        all_selection: AllSelection::default(),
-        mode: AppMode::default(),
-        templates_dir_override: None,
-    };
-    app.reload().unwrap();
-    app.refresh();
-    app
+fn test_app_shared(dir: &std::path::Path) -> super::App {
+    super::App::new_for_test(Db::shared_samples(), dir)
 }
 
 fn focus_dimmer_visible(app: &super::App) -> bool {
@@ -994,14 +961,18 @@ fn focus_dimmer_visible(app: &super::App) -> bool {
 }
 
 #[test]
-fn open_focused_with_external_app_keeps_focus_card_open() {
+fn app_focus_open_draft_and_delete_preview_state_transitions() {
+    use crate::model::drafts::content_hash;
     use crate::model::open_apps::ResolvedOpenApp;
 
     crate::on_gtk_thread(|| {
-        let dir = TempHome::new("open-focused-with-keeps-focus");
-        let mut app = test_app(&dir);
+        let dir = TempHome::new("app-shared-lifecycle");
+        let mut app = test_app_shared(&dir);
         let readme = app.db.items("name:README.md").unwrap().remove(0);
+        let cat = app.db.items("name:cat.png").unwrap().remove(0);
+        let design = app.db.items("name:design.md").unwrap().remove(0);
 
+        // Phase 1: open_focused_with_external_app_keeps_focus_card_open
         app.focus_on(vec![readme.id]);
         app.refresh();
         assert!(app.has_focus());
@@ -1031,18 +1002,10 @@ fn open_focused_with_external_app_keeps_focus_card_open() {
         let focused_ids: Vec<ItemId> =
             app.focused_items().iter().map(|i| i.id).collect();
         assert_eq!(focused_ids, vec![readme.id]);
-    });
-}
+        app.clear_focus();
+        app.refresh();
 
-#[test]
-fn open_focused_external_and_stack_keep_focus_while_tag_query_closes() {
-    crate::on_gtk_thread(|| {
-        let dir = TempHome::new("open-focused-keeps-focus");
-        let mut app = test_app(&dir);
-        let cat = app.db.items("name:cat.png").unwrap().remove(0);
-        let readme = app.db.items("name:README.md").unwrap().remove(0);
-
-        // Single external-default file (cat.png) stays focused.
+        // Phase 2: open_focused_external_and_stack_keep_focus_while_tag_query_closes
         app.focus_on(vec![cat.id]);
         app.refresh();
         assert!(app.has_focus());
@@ -1061,7 +1024,6 @@ fn open_focused_external_and_stack_keep_focus_while_tag_query_closes() {
             app.status.text()
         );
 
-        // Multi-item stack stays focused.
         app.focus_on(vec![readme.id, cat.id]);
         app.refresh();
         app.handle(Msg::OpenFocused).unwrap();
@@ -1077,7 +1039,6 @@ fn open_focused_external_and_stack_keep_focus_while_tag_query_closes() {
             app.status.text()
         );
 
-        // Tag definition query replacement still closes the focus card.
         let tag = parse_tag("project:selector").unwrap();
         app.focus_tag(&tag);
         app.refresh();
@@ -1086,6 +1047,54 @@ fn open_focused_external_and_stack_keep_focus_while_tag_query_closes() {
         app.refresh();
         assert!(!app.has_focus(), "tag query replace must close focus");
         assert!(!focus_dimmer_visible(&app));
+        app.clear_focus();
+        app.clear_selection();
+
+        // Phase 3: delete_preview_blocks_inline_edit_and_draft_restore_without_panic
+        app.drafts
+            .save(readme.id, content_hash("old"), "draft text", None)
+            .unwrap();
+
+        app.handle(Msg::ToggleTrash).unwrap();
+        app.refresh();
+        app.focus_on(vec![readme.id]);
+        app.refresh();
+        app.handle(Msg::OpenFocused).unwrap();
+        app.handle(Msg::OpenFocusedWith(ResolvedOpenApp::BuiltinEditor))
+            .unwrap();
+        app.handle(Msg::StartInlineEdit).unwrap();
+        app.refresh();
+        assert!(app.list.active_editor_text().is_none());
+        app.handle(Msg::CancelDeletePreview).unwrap();
+        app.clear_focus();
+        app.drafts.remove(readme.id).unwrap();
+        app.refresh();
+
+        // Phase 4: draft_restore_ignores_mismatched_fingerprint_and_rename_checks_id
+        app.drafts
+            .save(readme.id, 123, "foreign draft", Some("path:/other/file"))
+            .unwrap();
+        app.focus_on(vec![readme.id]);
+        app.refresh();
+        assert!(app.list.active_editor_text().is_none());
+
+        let before = crate::model::tags::item_title(&design);
+        app.focus_on(vec![design.id]);
+        app.refresh();
+        app.handle(Msg::RenameFocusedItem(readme.id, "WrongName".into()))
+            .unwrap();
+        let after = app.db.items("name:design.md").unwrap();
+        assert_eq!(crate::model::tags::item_title(&after[0]), before);
+        app.drafts.remove(readme.id).unwrap();
+        app.clear_focus();
+        app.refresh();
+
+        // Phase 5: confirm_delete_preview_clears_mode_flag_synchronously
+        app.handle(Msg::ToggleTrash).unwrap();
+        app.refresh();
+        assert!(app.mode.delete_preview.get());
+        app.handle(Msg::CancelDeletePreview).unwrap();
+        assert!(!app.mode.delete_preview.get());
     });
 }
 
@@ -1106,12 +1115,18 @@ fn loaded_query_matches_requires_same_query_order_and_epoch() {
 }
 
 #[test]
-fn same_query_keeps_loaded_items_while_tidying_ui_and_refreshes_on_db_edit() {
-    crate::on_gtk_thread(|| {
-        let dir = TempHome::new("same-query-keep-items");
-        let mut app = test_app(&dir);
-        assert_eq!(app.items.len(), PAGE_SIZE);
+fn app_selection_query_and_delete_preview_lifecycle() {
+    use super::edit::{DeletePreview, DeleteTargetKind};
+    use crate::model::db::DeleteSummary;
+    use crate::ui::dnd::{Payload, Zone};
 
+    let db = Db::with_samples().unwrap();
+    crate::on_gtk_thread(move || {
+        let dir = TempHome::new("app-selection-lifecycle");
+        let mut app = test_app_with_db(db, &dir);
+
+        // Phase 1: same_query_keeps_loaded_items_while_tidying_ui_and_refreshes_on_db_edit
+        assert_eq!(app.items.len(), PAGE_SIZE);
         app.next_page().unwrap();
         assert_eq!(app.items.len(), PAGE_SIZE * 2);
 
@@ -1137,5 +1152,475 @@ fn same_query_keeps_loaded_items_while_tidying_ui_and_refreshes_on_db_edit() {
 
         app.handle(Msg::SetQuery("status:todo".into())).unwrap();
         assert!(app.items.len() < PAGE_SIZE);
+
+        // Phase 2: all_selection_clears_on_history_stage_and_db_edit_and_covers_drops
+        app.handle(Msg::SetQuery("*:*".into())).unwrap();
+        app.clear_focus();
+        app.clear_selection();
+        let total = app.db.items("*:*").unwrap().len();
+        assert!(total > PAGE_SIZE);
+
+        app.handle(Msg::SelectAll).unwrap();
+        assert_eq!(app.effective_selected_count(), total);
+
+        let loaded_sel = app.list.selected();
+        assert!(loaded_sel.len() < total);
+        app.handle(Msg::Dropped(Payload::Items(loaded_sel), Zone::Stage))
+            .unwrap();
+        assert!(!app.all_selection.active);
+        assert_eq!(app.staged.staged_item_ids().len(), total);
+
+        app.handle(Msg::SetQuery("status:todo".into())).unwrap();
+        app.handle(Msg::SetQuery("*:*".into())).unwrap();
+        app.handle(Msg::SelectAll).unwrap();
+        assert!(app.all_selection.active);
+        app.focus_on(vec![app.items[0].id]);
+        app.handle(Msg::UndoQuery).unwrap();
+        assert!(!app.all_selection.active);
+
+        app.handle(Msg::SetQuery("*:*".into())).unwrap();
+        app.handle(Msg::SelectAll).unwrap();
+        app.db
+            .create_tag(&parse_tag("selcheck:new").unwrap())
+            .unwrap();
+        app.reload().unwrap();
+        assert!(!app.all_selection.active);
+
+        app.handle(Msg::SelectAll).unwrap();
+        assert!(app.all_selection.active);
+        app.handle(Msg::ClearAllSelection).unwrap();
+        assert!(!app.all_selection.active);
+        app.staged = super::StageShelf::default();
+
+        // Phase 3: bulk_focus_over_page_size + tag rename + unfocused definition query
+        app.handle(Msg::SetQuery("*:*".into())).unwrap();
+        app.clear_focus();
+        app.clear_selection();
+        let all_ids: Vec<ItemId> = app
+            .db
+            .items("item_kind:file")
+            .unwrap()
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
+        assert!(all_ids.len() > PAGE_SIZE);
+
+        app.focus_on(all_ids.clone());
+        app.reload().unwrap();
+        assert_eq!(app.focused_items().len(), all_ids.len());
+
+        let tag = parse_tag("project:rename_me").unwrap();
+        app.db.create_tag(&tag).unwrap();
+        app.focus_tag(&tag);
+        let tag_item = app.focused_items().remove(0);
+        app.handle(Msg::RenameFocusedItem(tag_item.id, "Renamed Tag".into()))
+            .unwrap();
+        let refreshed = app.focused_items();
+        assert_eq!(refreshed.len(), 1);
+        assert_eq!(
+            crate::model::tags::item_title(&refreshed[0]),
+            "Renamed Tag"
+        );
+
+        let def_tag = parse_tag("defcheck:item").unwrap();
+        assert!(app.db.create_tag(&def_tag).unwrap());
+        app.clear_focus();
+        app.handle(Msg::SetQuery("item_kind:tag".into())).unwrap();
+        assert!(app.focus_items.is_empty());
+        let created_tag_item = app
+            .items
+            .iter()
+            .find(|i| i.item_kind == ttfm::ItemKind::Tag)
+            .expect("created Tag definition must appear in app.items");
+        let query = app.search_query_for_targets(&[created_tag_item.id]);
+        assert!(
+            !query.contains("item_id:"),
+            "expected definition query instead of item_id:, got: {query}"
+        );
+
+        // Phase 4: failed_confirm_delete_preview_clears_loaded_and_all_selection
+        app.handle(Msg::SetQuery("*:*".into())).unwrap();
+        app.clear_focus();
+        app.clear_selection();
+        app.handle(Msg::SelectAll).unwrap();
+        assert!(app.all_selection.active);
+        assert!(!app.list.selected().is_empty());
+
+        app.delete_preview = Some(DeletePreview {
+            target: DeleteTargetKind::Types(vec![TagType::Base(
+                ttfm::types::SType::Name,
+            )]),
+            summary: DeleteSummary {
+                affected_items: 1,
+                stored_tag_defs: 0,
+                stored_type_defs: 0,
+            },
+            preview_query: None,
+        });
+        assert!(app.handle(Msg::ConfirmDeletePreview).is_err());
+        assert!(!app.all_selection.active);
+        assert!(app.list.selected().is_empty());
+
+        app.handle(Msg::SelectAll).unwrap();
+        let before_tags_epoch = app.tags_epoch;
+        app.delete_preview = Some(DeletePreview {
+            target: DeleteTargetKind::Types(vec![TagType::Base(
+                ttfm::types::SType::Name,
+            )]),
+            summary: DeleteSummary {
+                affected_items: 1,
+                stored_tag_defs: 0,
+                stored_type_defs: 0,
+            },
+            preview_query: Some("name:*".into()),
+        });
+        assert!(app.handle(Msg::ConfirmDeletePreview).is_err());
+        assert!(app.tags_epoch > before_tags_epoch);
+        assert!(!app.has_focus());
+        assert!(!app.side.has_tag_selection());
+    });
+}
+
+#[test]
+fn set_query_succeeds_even_when_history_file_is_unwritable() {
+    crate::on_gtk_thread(|| {
+        let dir = TempHome::new("app-history-write-fail");
+        std::fs::create_dir_all(dir.join(crate::model::history::HISTORY_FILE))
+            .unwrap();
+        let mut app = test_app_shared(&dir);
+        app.handle(Msg::SetQuery("status:todo".into())).unwrap();
+        assert_eq!(app.query.committed, "status:todo");
+        assert!(!app.items.is_empty());
+        assert!(app.items.len() < PAGE_SIZE);
+    });
+}
+
+#[test]
+fn canceling_confirm_dialog_keeps_db_epoch_and_all_selection() {
+    use std::path::{Path, PathBuf};
+
+    use ttfm::edit::confirm::{
+        ConfirmPrompt, ConfirmSummary, ConflictChoice, HardlinkChoice,
+        IncludeDirChoice, NonEmptyDirChoice, ReplaceChoice, TargetConflict,
+    };
+    use ttfm::edit::{FsMove, QueryType, WriteOptions};
+    use ttfm::itemfile::PlannedVilla;
+    use ttfm::types::Label;
+
+    struct CancelPrompt;
+    impl ConfirmPrompt for CancelPrompt {
+        fn ask_confirmation(
+            &mut self,
+            _: &ConfirmSummary,
+        ) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+        fn ask_replace_resolution(
+            &mut self,
+            _: &ItemId,
+            _: &TagType,
+            c: &[Label],
+        ) -> anyhow::Result<ReplaceChoice> {
+            Ok(ReplaceChoice {
+                label: c[0].clone(),
+                for_all: true,
+            })
+        }
+        fn ask_conflict_resolution(
+            &mut self,
+            _: &ItemId,
+            _: &Path,
+            _: TargetConflict,
+        ) -> anyhow::Result<ConflictChoice> {
+            Ok(ConflictChoice::Skip)
+        }
+        fn ask_hardlink_resolution(
+            &mut self,
+            _: &ItemId,
+            _: &[FsMove],
+        ) -> anyhow::Result<HardlinkChoice> {
+            Ok(HardlinkChoice::All)
+        }
+        fn ask_mkdir_confirmation(&mut self, _: &Path) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+        fn ask_index_confirmation(&mut self, _: &Path) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+        fn ask_villa_confirmation(
+            &mut self,
+            _: &PlannedVilla,
+        ) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+        fn ask_non_empty_dir_delete(
+            &mut self,
+            _: &ItemId,
+            _: &Path,
+            _: usize,
+        ) -> anyhow::Result<NonEmptyDirChoice> {
+            Ok(NonEmptyDirChoice::Cancel)
+        }
+        fn ask_include_dir(
+            &mut self,
+            _: &[PathBuf],
+        ) -> anyhow::Result<IncludeDirChoice> {
+            Ok(IncludeDirChoice::Cancel)
+        }
+    }
+
+    let db = Db::with_samples().unwrap();
+    let before = db.epoch();
+    let mut cancel = CancelPrompt;
+    let res = db
+        .edit_with_options(
+            "name:README.md",
+            Some("epochcancel:nope"),
+            QueryType::Tag,
+            WriteOptions::interactive(),
+            &mut cancel,
+        )
+        .unwrap();
+    assert_eq!(res.updated, 0);
+    assert_eq!(db.epoch(), before);
+}
+
+#[test]
+fn app_inline_editor_drafts_and_regressions_lifecycle() {
+    use relm4::gtk;
+    use relm4::gtk::glib;
+    use relm4::gtk::prelude::*;
+    use ttfm::edit::QueryType;
+    use ttfm::TypedTag;
+
+    use super::edit::{delete_preview_query, DeleteTargetKind};
+    use crate::model::drafts::content_hash;
+    use crate::model::preview::{FocusPreviewMode, PreviewKind};
+    use crate::ui::dnd::{Payload, Zone};
+
+    let db = Db::with_samples().unwrap();
+    crate::on_gtk_thread(move || {
+        let dir = TempHome::new("app-editor-lifecycle");
+        let mut app = test_app_with_db(db, &dir);
+        let flush = app.list.draft_flusher();
+
+        // Phase 1: post_fix_review_regressions_hold_end_to_end
+        let bracket = TypedTag::new("project", "a[1]");
+        assert_eq!(
+            delete_preview_query(&DeleteTargetKind::Tags(vec![bracket])),
+            Some("project:\"a\\[1\\]\"".into())
+        );
+
+        app.handle(Msg::SelectAll).unwrap();
+        assert!(app.all_selection.active);
+        assert!(app.all_selection.resolved_items().is_some());
+        let first_id = app.items[0].id;
+        app.focus_on(vec![first_id]);
+        app.handle(Msg::Dropped(Payload::Items(vec![first_id]), Zone::Stage))
+            .unwrap();
+        let explicit = app.staged.explicit();
+        assert_eq!(explicit.len(), 1);
+        match &explicit[0].staged {
+            super::Staged::Items(items) => {
+                let ids: Vec<ItemId> =
+                    items.iter().map(|(id, _)| *id).collect();
+                assert_eq!(ids, vec![first_id]);
+            }
+            other => panic!("expected staged items, got {other:?}"),
+        }
+        app.clear_focus();
+        app.clear_selection();
+
+        let resp = app
+            .db
+            .edit_noconfirm("new::", Some("name:InitialNote"), QueryType::Tag)
+            .unwrap();
+        let note_id = resp.edited_items[0];
+        app.focus_on(vec![note_id]);
+        app.refresh();
+        app.handle(Msg::StartInlineEdit).unwrap();
+        app.refresh();
+        let tv = crate::widget_descendants(app.list.root.upcast_ref())
+            .into_iter()
+            .find(|w| w.widget_name() == "focus-preview-text")
+            .and_then(|w| w.downcast::<gtk::TextView>().ok())
+            .expect("editor text view must exist");
+        tv.buffer().set_text("unsaved note body");
+        app.handle(Msg::RenameFocusedItem(note_id, "RenamedNote".into()))
+            .unwrap();
+        app.refresh();
+        let (_, _, restored) = app
+            .list
+            .active_editor_text()
+            .expect("draft must restore after renaming Item");
+        assert_eq!(restored, "unsaved note body");
+
+        let moved_path = dir.join("moved_doc.txt");
+        let body = "stable body content\n";
+        std::fs::write(&moved_path, body).unwrap();
+        let moved_id =
+            app.db.register(std::slice::from_ref(&moved_path)).unwrap()[0];
+        app.drafts
+            .save(
+                moved_id,
+                content_hash(body),
+                "edited after move",
+                Some("path:/old/location/moved_doc.txt"),
+            )
+            .unwrap();
+        app.focus_on(vec![moved_id]);
+        app.refresh();
+        let (_, _, rescued) = app
+            .list
+            .active_editor_text()
+            .expect("moved file draft with matching base_hash must restore");
+        assert_eq!(rescued, "edited after move");
+
+        let tag = parse_tag("project:selector").unwrap();
+        app.clear_focus();
+        app.start_delete_library_tags(&[tag]).unwrap();
+        assert!(app.all_selection.active);
+        assert!(app.all_selection.resolved_items().is_some());
+        app.handle(Msg::CancelDeletePreview).unwrap();
+        app.list.end_inline_edit();
+        app.clear_focus();
+        app.clear_selection();
+        app.staged = super::StageShelf::default();
+        app.refresh();
+
+        // Phase 2: inline_editor_preserves_text_and_base_hash_across_card_rebuilds
+        let doc_path = dir.join("isolated_edit.txt");
+        let orig = "initial isolated text\n";
+        std::fs::write(&doc_path, orig).unwrap();
+        let orig_hash = content_hash(orig);
+        let doc_id =
+            app.db.register(std::slice::from_ref(&doc_path)).unwrap()[0];
+
+        app.focus_on(vec![doc_id]);
+        app.refresh();
+        app.handle(Msg::StartInlineEdit).unwrap();
+        app.refresh();
+
+        let tv = crate::widget_descendants(app.list.root.upcast_ref())
+            .into_iter()
+            .find(|w| w.widget_name() == "focus-preview-text")
+            .and_then(|w| w.downcast::<gtk::TextView>().ok())
+            .expect("editor text view must exist");
+        tv.buffer().set_text("unsaved live edit");
+
+        app.handle(Msg::ToggleFocusedStagePin).unwrap();
+        app.refresh();
+        app.handle(Msg::SetFocusPreviewMode(
+            PreviewKind::Text,
+            FocusPreviewMode::Large,
+        ))
+        .unwrap();
+        app.refresh();
+        let (_, hash_after, text_after) = app
+            .list
+            .active_editor_text()
+            .expect("editor must stay active");
+        assert_eq!(text_after, "unsaved live edit");
+        assert_eq!(hash_after, orig_hash);
+
+        std::fs::write(&doc_path, "external modification").unwrap();
+        let (_, hash_before_save, _) = app
+            .list
+            .active_editor_text()
+            .expect("editor must stay active");
+        assert_eq!(hash_before_save, orig_hash);
+        assert_ne!(content_hash("external modification"), hash_before_save);
+        app.list.end_inline_edit();
+        app.clear_focus();
+        app.refresh();
+
+        // Phase 3: draft_flusher_saves_editor_started_after_flusher_creation
+        let flush_path = dir.join("flush_me.txt");
+        std::fs::write(&flush_path, "original\n").unwrap();
+        let flush_id =
+            app.db.register(std::slice::from_ref(&flush_path)).unwrap()[0];
+        app.focus_on(vec![flush_id]);
+        app.refresh();
+        app.handle(Msg::StartInlineEdit).unwrap();
+        app.refresh();
+
+        let tv = crate::widget_descendants(app.list.root.upcast_ref())
+            .into_iter()
+            .find(|w| w.widget_name() == "focus-preview-text")
+            .and_then(|w| w.downcast::<gtk::TextView>().ok())
+            .expect("editor text view must exist");
+        tv.buffer().set_text("flushed on close");
+        flush();
+
+        let draft = app
+            .drafts
+            .load(flush_id)
+            .expect("draft load must succeed")
+            .expect("draft flusher must persist edits started after creation");
+        assert_eq!(draft.text, "flushed on close");
+        app.list.end_inline_edit();
+        app.clear_focus();
+        app.staged = super::StageShelf::default();
+        app.refresh();
+
+        // Phase 4: deleting_item_removes_its_saved_draft
+        app.window.set_default_size(600, 400);
+        app.window.present();
+        crate::pump_until(std::time::Duration::from_millis(500), || {
+            app.window.is_mapped()
+        });
+
+        let del_path = dir.join("delete_me.txt");
+        std::fs::write(&del_path, "bye\n").unwrap();
+        let del_id =
+            app.db.register(std::slice::from_ref(&del_path)).unwrap()[0];
+        let survivor_id = app
+            .items
+            .iter()
+            .find(|i| i.id.is_stored() && i.id != del_id)
+            .expect("stored survivor item must exist")
+            .id;
+        app.staged.push_explicit(super::Staged::Items(vec![
+            (survivor_id, "keep".into()),
+            (del_id, "del".into()),
+            (ItemId::Volatile(734), "vol".into()),
+        ]));
+        app.staged.push_explicit(super::Staged::Items(vec![(
+            ItemId::Volatile(735),
+            "vol_only".into(),
+        )]));
+        app.drafts
+            .save(del_id, content_hash("bye\n"), "stale draft", None)
+            .unwrap();
+        assert!(app.drafts.load(del_id).unwrap().is_some());
+
+        let modal_cb = app.modal.downgrade();
+        glib::timeout_add_local(
+            std::time::Duration::from_millis(20),
+            move || {
+                let Some(modal) = modal_cb.upgrade() else {
+                    return glib::ControlFlow::Break;
+                };
+                if modal.is_open() {
+                    modal.submit(0);
+                    return glib::ControlFlow::Break;
+                }
+                glib::ControlFlow::Continue
+            },
+        );
+        app.delete(&[del_id]).unwrap();
+        assert!(
+            app.db
+                .items(&crate::model::tags::id_query(&[del_id]))
+                .unwrap()
+                .is_empty(),
+            "test setup must actually delete the item"
+        );
+        assert!(
+            app.drafts.load(del_id).unwrap().is_none(),
+            "deleting an item must remove its saved draft"
+        );
+        assert_eq!(app.staged.staged_item_ids(), vec![survivor_id]);
+        app.window.close();
     });
 }

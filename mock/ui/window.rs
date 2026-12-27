@@ -1,4 +1,7 @@
+use std::cell::RefCell;
+
 use relm4::gtk;
+use relm4::gtk::glib;
 use relm4::gtk::prelude::*;
 
 pub(super) const WINDOW_DRAG_MARGIN: i32 = 28;
@@ -22,9 +25,11 @@ fn toggle_maximized(window: &gtk::Window) {
 }
 
 fn follow_maximized(window: &gtk::Window, icon: &gtk::Button) {
-    let icon = icon.clone();
+    let icon = icon.downgrade();
     window.connect_maximized_notify(move |window| {
-        icon.set_icon_name(maximize_icon(window));
+        if let Some(icon) = icon.upgrade() {
+            icon.set_icon_name(maximize_icon(window));
+        }
     });
 }
 
@@ -37,10 +42,20 @@ pub(super) fn pack_window_buttons(header: &gtk::HeaderBar) {
         });
     header.pack_end(&maximize);
     header.pack_end(&minimize);
+    let connected_win: RefCell<glib::WeakRef<gtk::Window>> = RefCell::default();
+    let max_weak = maximize.downgrade();
     header.connect_realize(move |header| {
-        if let Some(window) = header.root().and_downcast::<gtk::Window>() {
-            follow_maximized(&window, &maximize);
+        let (Some(window), Some(max_btn)) = (
+            header.root().and_downcast::<gtk::Window>(),
+            max_weak.upgrade(),
+        ) else {
+            return;
+        };
+        if connected_win.borrow().upgrade().as_ref() == Some(&window) {
+            return;
         }
+        connected_win.replace(window.downgrade());
+        follow_maximized(&window, &max_btn);
     });
 }
 
@@ -86,11 +101,18 @@ pub(super) fn keep_window_handle_off_bar(
     let press = gtk::GestureClick::new();
     press.set_button(0);
     press.set_propagation_phase(gtk::PropagationPhase::Capture);
-    let (target, bar) = (header.clone(), bar.clone().upcast::<gtk::Widget>());
+    let (target, bar) = (header.downgrade(), bar.downgrade());
     press.connect_pressed(move |_, _, x, y| {
+        let (Some(target), Some(bar)) = (target.upgrade(), bar.upgrade())
+        else {
+            return;
+        };
+        let bar_w = bar.upcast::<gtk::Widget>();
         let inside_bar = target
             .pick(x, y, gtk::PickFlags::DEFAULT)
-            .is_some_and(|picked| picked == bar || picked.is_ancestor(&bar));
+            .is_some_and(|picked| {
+                picked == bar_w || picked.is_ancestor(&bar_w)
+            });
         for (controller, phase) in &handle_controllers {
             let next = if inside_bar {
                 gtk::PropagationPhase::None

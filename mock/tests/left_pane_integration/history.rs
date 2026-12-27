@@ -37,7 +37,7 @@ fn run_history_centered_navigation() {
 
     assert!(query.select_history(3).unwrap());
     pane.show(&store, &query);
-    pump(Duration::from_millis(30));
+    pump_layout();
     assert_history_state(
         &pane,
         visible_rows,
@@ -59,7 +59,7 @@ fn run_history_centered_navigation() {
     );
     query.scroll_history(1, visible_rows).unwrap();
     pane.show(&store, &query);
-    pump(Duration::from_millis(30));
+    pump_layout();
     let shifted_ticks = ["", "-", "", "━", "", "-", "", "━", "", "-"];
     assert_history_state(
         &pane,
@@ -72,7 +72,7 @@ fn run_history_centered_navigation() {
 
     query.scroll_history(15, visible_rows).unwrap();
     pane.show(&store, &query);
-    pump(Duration::from_millis(30));
+    pump_layout();
     let rows = children(&history);
     let last = rows.last().unwrap();
     assert_eq!(last.tooltip_text().as_deref(), Some(STAR_QUERY));
@@ -80,7 +80,7 @@ fn run_history_centered_navigation() {
 
     assert!(query.submit("q:99").unwrap());
     pane.show(&store, &query);
-    pump(Duration::from_millis(30));
+    pump_layout();
     assert_history_state(
         &pane,
         visible_rows,
@@ -95,7 +95,7 @@ fn run_history_centered_navigation() {
 
     assert!(query.submit("q:10").unwrap());
     pane.show(&store, &query);
-    pump(Duration::from_millis(30));
+    pump_layout();
     assert_history_state(
         &pane,
         visible_rows,
@@ -161,7 +161,7 @@ fn run_history_separator_arrows() {
     let end_loaded = (19 - visible_rows) as isize;
     query.scroll_history(end_loaded, visible_rows).unwrap();
     pane.show(&FavoritesStore::detached(), &query);
-    pump(Duration::from_millis(30));
+    pump_layout();
     let rows = children(&hist_box);
     let last = rows.last().unwrap();
     assert_eq!(last.tooltip_text().as_deref(), Some("name:q07"));
@@ -170,7 +170,7 @@ fn run_history_separator_arrows() {
 
     query.scroll_history(10, visible_rows).unwrap();
     pane.show(&FavoritesStore::detached(), &query);
-    pump(Duration::from_millis(30));
+    pump_layout();
     let rows = children(&hist_box);
     let last = rows.last().unwrap();
     assert_eq!(last.tooltip_text().as_deref(), Some("name:q00"));
@@ -228,14 +228,14 @@ fn run_history_dedup_ui() {
 
     assert!(query.select_history(2).unwrap());
     pane.show(&FavoritesStore::detached(), &query);
-    pump(Duration::from_millis(30));
+    pump_once();
     assert_eq!(history_queries(&hist_box), want);
     let rows = children(&hist_box);
     assert_eq!(rows[2], named(&pane.root, "left-pane-current"));
 
     assert!(query.submit("name:q00").unwrap());
     pane.show(&FavoritesStore::detached(), &query);
-    pump(Duration::from_millis(30));
+    pump_once();
     let promoted = vec![
         Some("name:q00".into()),
         Some("name:q01".into()),
@@ -263,7 +263,7 @@ fn open_history_picker_with_symbol(
     symbol: &str,
 ) {
     pane.open_history_icon_picker(query);
-    pump(Duration::from_millis(40));
+    pump_layout();
     assert!(ctx.panel.is_open());
     let card = children(overlay.upcast_ref())
         .into_iter()
@@ -400,7 +400,7 @@ fn run_identicon_theme_color() {
     assert_rgba(scale.color(), (25, 50, 75));
 
     let _css2 = theme_css("200, 100, 50");
-    pump(Duration::from_millis(30));
+    pump_once();
     assert_rgba(icon.color(), (200, 100, 50));
     assert_rgba(scale.color(), (200, 100, 50));
 }

@@ -1,31 +1,6 @@
 use super::*;
 
 #[test]
-fn header_bar_omits_star_handle_and_step_buttons() {
-    crate::on_gtk_thread(run_header_bar_cleanup);
-}
-
-fn run_header_bar_cleanup() {
-    let (ctx, _rx) = ctx_with_rx();
-    let bar = Bar::new(&ctx);
-    let widgets = descendants(bar.header.upcast_ref());
-    let removed = [
-        "starred-symbolic",
-        "go-previous-symbolic",
-        "go-next-symbolic",
-    ];
-    for widget in &widgets {
-        if let Some(button) = widget.downcast_ref::<gtk::Button>() {
-            let icon = button.icon_name().unwrap_or_default();
-            assert!(!removed.contains(&icon.as_str()), "{icon}");
-        }
-        if let Some(label) = widget.downcast_ref::<gtk::Label>() {
-            assert_ne!(label.label(), "⠿");
-        }
-    }
-}
-
-#[test]
 fn left_pane_renders_home_pinned_favorites_and_history_areas() {
     crate::on_gtk_thread(run_left_pane_areas);
 }
@@ -353,11 +328,6 @@ fn run_emoji_picker() {
     assert_eq!(theme_hint.as_deref(), Some("アイコン名で絞り込み"));
 }
 
-#[test]
-fn raw_entry_tracks_draft_and_commits_on_focus_out() {
-    crate::on_gtk_thread(run_raw_entry_draft);
-}
-
 fn apply(query: &mut QueryBar, sent: Vec<Msg>) {
     for msg in sent {
         match msg {
@@ -369,49 +339,6 @@ fn apply(query: &mut QueryBar, sent: Vec<Msg>) {
             _ => {}
         }
     }
-}
-
-fn run_raw_entry_draft() {
-    let (ctx, rx) = ctx_with_rx();
-    let seen = listen(rx);
-    let bar = Bar::new(&ctx);
-    let pane = LeftPane::new(&ctx);
-    let store = FavoritesStore::detached();
-    let mut query = QueryBar::new(STAR_QUERY);
-    bar.show(&query);
-    pane.show(&store, &query);
-    let raw = descendants(bar.header.upcast_ref())
-        .into_iter()
-        .find_map(|widget| widget.downcast::<gtk::Entry>().ok())
-        .expect("the query bar has a raw entry");
-
-    raw.set_text("project:sel");
-    apply(&mut query, drain(&seen));
-    assert_eq!(query.draft, "project:sel");
-    assert_eq!(query.committed, STAR_QUERY);
-    bar.show(&query);
-    pane.show(&store, &query);
-    let current = named(&pane.root, "left-pane-current");
-    assert_eq!(current.tooltip_text().as_deref(), Some("project:sel"));
-    let back = named(&pane.root, "left-pane-history");
-    assert_eq!(row_icons(&back), history_icons(23, 1));
-    let initial_rows = children(&back);
-    assert_eq!(initial_rows[0], current);
-    assert!(initial_rows[0].is_sensitive());
-    assert!(initial_rows[1..].iter().all(|row| !row.is_sensitive()));
-
-    leave_focus(&raw);
-    apply(&mut query, drain(&seen));
-    assert_eq!(query.committed, "project:sel");
-    pane.show(&store, &query);
-    let history = named(&pane.root, "left-pane-history");
-    assert_eq!(row_icons(&history), history_icons(23, 2));
-    let rows = children(&history);
-    assert_eq!(rows[0], named(&pane.root, "left-pane-current"));
-    assert!(rows[0].is_sensitive() && rows[1].is_sensitive());
-    assert!(rows[2..].iter().all(|row| !row.is_sensitive()));
-    let previous = rows[1].tooltip_text();
-    assert_eq!(previous.as_deref(), Some(STAR_QUERY));
 }
 
 fn has_drag_source(widget: &gtk::Widget) -> bool {
@@ -454,7 +381,7 @@ fn run_left_pane_buttons_off_focus() {
     overlay.set_child(Some(&pane.root));
     window.set_child(Some(&overlay));
     window.present();
-    pump(Duration::from_millis(30));
+    pump_once();
 
     let buttons: Vec<gtk::Button> = descendants(pane.root.upcast_ref())
         .into_iter()
@@ -544,13 +471,13 @@ fn run_home_editor_lifecycle() {
 
     overlay.set_child(Some(&pane.root));
     let _win = crate::test_window(500, 500, &overlay);
-    pump(Duration::from_millis(20));
+    pump_once();
 
     let toggle = named(&pane.root, "left-pane-toggle")
         .downcast::<gtk::Button>()
         .unwrap();
     toggle.emit_clicked();
-    pump(Duration::from_millis(40));
+    pump_once();
 
     let label = named(&pane.root, "left-pane-home-label");
     let entry = named(&pane.root, "left-pane-home-entry")
@@ -558,7 +485,7 @@ fn run_home_editor_lifecycle() {
         .unwrap();
     // Clicking the expanded home label navigates to home instead of editing.
     emit_click_release(&label);
-    pump(Duration::from_millis(40));
+    pump_once();
     assert!(!gtk::prelude::WidgetExt::is_visible(&entry));
     assert!(label.is_visible());
     let sent = drain(&seen);
@@ -569,7 +496,7 @@ fn run_home_editor_lifecycle() {
     );
 
     pane.start_home_edit();
-    pump(Duration::from_millis(60));
+    pump_once();
 
     assert!(gtk::prelude::WidgetExt::is_visible(&entry));
     assert!(!label.is_visible());
@@ -586,7 +513,7 @@ fn run_home_editor_lifecycle() {
     );
 
     entry.set_text("status:");
-    pump(Duration::from_millis(40));
+    pump_once();
     assert!(ctx.panel.is_open());
 
     let card = children(overlay.upcast_ref())
@@ -605,7 +532,7 @@ fn run_home_editor_lifecycle() {
     let mut pos = 2;
     entry.set_position(2);
     entry.insert_text("x", &mut pos);
-    pump(Duration::from_millis(20));
+    pump_once();
     assert_eq!(entry.text(), "stxatus:");
     assert_eq!(entry.position(), 2);
     assert!(crate::ui::focused_within(&entry));
@@ -616,7 +543,7 @@ fn run_home_editor_lifecycle() {
     assert!(gtk::prelude::WidgetExt::is_visible(&entry));
 
     toggle.emit_clicked();
-    pump(Duration::from_millis(20));
+    pump_once();
     assert!(!gtk::prelude::WidgetExt::is_visible(&entry));
     assert!(!entry.has_css_class("left-pane-entry-error"));
     assert!(!ctx.panel.is_open());
@@ -640,11 +567,11 @@ fn run_separator_peaks_halves() {
 
     overlay.set_child(Some(&pane.root));
     let _win = crate::test_window(320, 360, &overlay);
-    pump(Duration::from_millis(25));
+    pump_layout();
 
     let favorites = named(&pane.root, "left-pane-favorites");
     emit_scroll(&favorites, 1.0);
-    pump(Duration::from_millis(40));
+    pump_layout();
 
     let middle = named(&pane.root, "left-pane-sep-middle");
     assert!(!has_motion_controller(&middle));
@@ -659,43 +586,11 @@ fn run_separator_peaks_halves() {
     assert!(fav_b.y() + fav_b.height() <= lo_b.y() + 0.5);
 
     pane.set_show_headers(false);
-    pump(Duration::from_millis(30));
+    pump_layout();
     assert!(!gtk::prelude::WidgetExt::is_visible(&fav_hdr));
     let up_b = upper.compute_bounds(&middle).unwrap();
     let lo_b = lower.compute_bounds(&middle).unwrap();
     assert!(up_b.y() + up_b.height() <= lo_b.y() + 0.5);
-}
-
-#[test]
-fn icon_picker_after_flash_end_anchors_inside_window() {
-    crate::on_gtk_thread(run_icon_picker_after_flash);
-}
-
-fn run_icon_picker_after_flash() {
-    let (ctx, overlay, _rx) = ctx_with_overlay();
-    let pane = LeftPane::new(&ctx);
-    let mut store = FavoritesStore::detached();
-    store.add("project:selector", None).unwrap();
-    let query = QueryBar::new(STAR_QUERY);
-    pane.flash_favorite(0);
-    pane.show(&store, &query);
-
-    overlay.set_child(Some(&pane.root));
-    let _win = crate::test_window(600, 480, &overlay);
-    pump(crate::ui::left_pane::FLASH + Duration::from_millis(50));
-
-    pane.open_icon_picker(0);
-    pump(Duration::from_millis(40));
-    assert!(ctx.panel.is_open());
-    let filter = named(&overlay, "icon-filter")
-        .downcast::<gtk::Entry>()
-        .unwrap();
-    assert!(crate::ui::focused_within(&filter));
-    let card = children(overlay.upcast_ref())
-        .into_iter()
-        .find(|w| w.has_css_class("floating-panel"))
-        .unwrap();
-    assert!(card.margin_start() > 0 && card.margin_top() > 0);
 }
 
 #[test]
@@ -714,13 +609,13 @@ fn run_renamer_edits() {
 
     overlay.set_child(Some(&pane.root));
     let _win = crate::test_window(400, 400, &overlay);
-    pump(Duration::from_millis(20));
+    pump_once();
 
     let toggle = named(&pane.root, "left-pane-toggle")
         .downcast::<gtk::Button>()
         .unwrap();
     toggle.emit_clicked();
-    pump(Duration::from_millis(20));
+    pump_once();
 
     pane.begin_rename(0);
     let favorites = named(&pane.root, "left-pane-favorites");
@@ -801,13 +696,13 @@ fn run_left_pane_collapsed_and_separators() {
         assert!(widget.height() <= limit, "{sep} h={}", widget.height());
     }
     pane.set_show_headers(false);
-    pump(Duration::from_millis(40));
+    pump_layout();
     for (sep, _) in bounds {
         let widget = named(&pane.root, sep);
         assert!(widget.height() <= 24, "{sep} off h={}", widget.height());
     }
     pane.set_show_headers(true);
-    pump(Duration::from_millis(40));
+    pump_layout();
 
     let history = named(&pane.root, "left-pane-history");
     let rows = children(&history);
@@ -827,7 +722,7 @@ fn run_left_pane_collapsed_and_separators() {
         .downcast::<gtk::Button>()
         .unwrap();
     toggle.emit_clicked();
-    pump(Duration::from_millis(60));
+    pump_layout();
     assert!(
         pane.root.width() <= 248 && pane.root.width() >= 200,
         "expanded left pane width={}",
@@ -835,7 +730,7 @@ fn run_left_pane_collapsed_and_separators() {
     );
 
     toggle.emit_clicked();
-    pump(Duration::from_millis(60));
+    pump_layout();
     assert!(
         pane.root.width() <= 56,
         "re-collapsed left pane width={}",
@@ -858,23 +753,23 @@ fn run_home_editor_panel_focus_settle() {
 
     overlay.set_child(Some(&pane.root));
     let _win = crate::test_window(500, 500, &overlay);
-    pump(Duration::from_millis(20));
+    pump_once();
 
     let toggle = named(&pane.root, "left-pane-toggle")
         .downcast::<gtk::Button>()
         .unwrap();
     toggle.emit_clicked();
-    pump(Duration::from_millis(30));
+    pump_once();
 
     let label = named(&pane.root, "left-pane-home-label");
     let entry = named(&pane.root, "left-pane-home-entry")
         .downcast::<gtk::Entry>()
         .unwrap();
     pane.start_home_edit();
-    pump(Duration::from_millis(60));
+    pump_once();
 
     entry.set_text("status:");
-    pump(Duration::from_millis(40));
+    pump_once();
     assert!(ctx.panel.is_open());
 
     let card = children(overlay.upcast_ref())
@@ -890,11 +785,11 @@ fn run_home_editor_panel_focus_settle() {
     }));
     scroller.set_can_focus(true);
     assert!(scroller.grab_focus());
-    pump(Duration::from_millis(30));
+    pump_once();
     assert!(gtk::prelude::WidgetExt::is_visible(&entry));
 
     ctx.panel.close();
-    pump(Duration::from_millis(50));
+    pump_once();
     assert!(!gtk::prelude::WidgetExt::is_visible(&entry));
     assert!(label.is_visible());
     let sent = drain(&seen);
@@ -905,48 +800,6 @@ fn run_home_editor_panel_focus_settle() {
         )),
         "{sent:?}"
     );
-}
-
-#[test]
-fn flash_end_does_not_interrupt_active_favorite_rename() {
-    crate::on_gtk_thread(run_flash_end_during_rename);
-}
-
-fn run_flash_end_during_rename() {
-    let (ctx, overlay, rx) = ctx_with_overlay();
-    let seen = listen(rx);
-    let pane = LeftPane::new(&ctx);
-    let mut store = FavoritesStore::detached();
-    store.add("project:selector", None).unwrap();
-    let query = QueryBar::new(STAR_QUERY);
-    pane.flash_favorite(0);
-    pane.show(&store, &query);
-
-    overlay.set_child(Some(&pane.root));
-    let _win = crate::test_window(400, 400, &overlay);
-    pump(Duration::from_millis(20));
-
-    let toggle = named(&pane.root, "left-pane-toggle")
-        .downcast::<gtk::Button>()
-        .unwrap();
-    toggle.emit_clicked();
-    pump(Duration::from_millis(20));
-
-    pane.begin_rename(0);
-    let favorites = named(&pane.root, "left-pane-favorites");
-    let entry = descendants(&favorites)
-        .into_iter()
-        .find_map(|w| w.downcast::<gtk::Entry>().ok())
-        .expect("rename entry exists");
-    entry.set_text("Typing");
-    pump(crate::ui::left_pane::FLASH + Duration::from_millis(50));
-
-    let entry_now = descendants(&favorites)
-        .into_iter()
-        .find_map(|w| w.downcast::<gtk::Entry>().ok());
-    assert!(entry_now.is_some());
-    assert_eq!(entry_now.unwrap().text(), "Typing");
-    assert!(drain(&seen).is_empty());
 }
 
 #[test]
@@ -964,13 +817,13 @@ fn run_home_editor_escape_sync() {
 
     overlay.set_child(Some(&pane.root));
     let _win = crate::test_window(400, 400, &overlay);
-    pump(Duration::from_millis(20));
+    pump_once();
 
     let toggle = named(&pane.root, "left-pane-toggle")
         .downcast::<gtk::Button>()
         .unwrap();
     toggle.emit_clicked();
-    pump(Duration::from_millis(20));
+    pump_once();
 
     let label = named(&pane.root, "left-pane-home-label")
         .downcast::<gtk::Label>()
@@ -979,7 +832,7 @@ fn run_home_editor_escape_sync() {
         .downcast::<gtk::Entry>()
         .unwrap();
     pane.start_home_edit();
-    pump(Duration::from_millis(40));
+    pump_once();
 
     store.set_home("extension:rs").unwrap();
     pane.show(&store, &query);

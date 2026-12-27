@@ -190,10 +190,9 @@ impl HistoryStore {
     }
 
     fn write_line(&self, query: &str) -> io::Result<u64> {
-        let end = self.end_offset;
         let line_len = query.len() as u64 + 1;
         let Some(path) = &self.path else {
-            return Ok(end + line_len);
+            return Ok(self.end_offset + line_len);
         };
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
@@ -201,19 +200,16 @@ impl HistoryStore {
         let mut file = OpenOptions::new()
             .create(true)
             .read(true)
-            .truncate(false)
             .write(true)
             .open(path)?;
-        let need_nl = end > 0 && read_span(&mut file, end - 1, 1)? != [NEWLINE];
-        file.set_len(end)?;
-        file.seek(SeekFrom::Start(end))?;
-        let mut prefix = 0;
+        let len = file.metadata()?.len();
+        let need_nl = len > 0 && read_span(&mut file, len - 1, 1)? != [NEWLINE];
+        file.seek(SeekFrom::End(0))?;
         if need_nl {
             file.write_all(&[NEWLINE])?;
-            prefix = 1;
         }
         file.write_all(format!("{query}\n").as_bytes())?;
-        Ok(end + prefix + line_len)
+        file.stream_position()
     }
 
     pub fn append(&mut self, query: &str) -> Result<usize, String> {
@@ -221,12 +217,14 @@ impl HistoryStore {
         if self.entries.last().is_some_and(|last| *last == query) {
             return Ok(self.entries.len() - 1);
         }
-        let end = self.write_line(&query).map_err(unsaved)?;
-        self.end_offset = end;
+        let write_res = self.write_line(&query).map_err(unsaved);
+        if let Ok(end) = write_res {
+            self.end_offset = end;
+        }
         if let Some(old) = self.entries.iter().position(|item| *item == query) {
             self.entries.remove(old);
         }
         self.entries.push(query);
-        Ok(self.entries.len() - 1)
+        write_res.map(|_| self.entries.len() - 1)
     }
 }

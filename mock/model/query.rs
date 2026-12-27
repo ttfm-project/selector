@@ -50,6 +50,7 @@ pub struct QueryBar {
     pub error: Option<String>,
     pub raw_mode: bool,
     history: HistoryStore,
+    history_warning: Option<String>,
     selected_age: usize,
     scroll_age: usize,
     anchor: Option<usize>,
@@ -64,6 +65,7 @@ impl QueryBar {
             error: None,
             raw_mode: false,
             history: HistoryStore::in_memory(initial),
+            history_warning: None,
             selected_age: 0,
             scroll_age: 0,
             anchor: None,
@@ -80,16 +82,26 @@ impl QueryBar {
             .map_err(|error| format!("ホームのクエリが不正です: {error}"))?;
         let mut bar = Self::new(home);
         bar.history = history;
-        bar.record(home)?;
+        bar.record(home);
         Ok(bar)
     }
 
-    fn record(&mut self, text: &str) -> Result<(), String> {
-        self.history.append(text)?;
-        self.history.ensure_loaded(HISTORY_MAX_ROWS)?;
+    pub fn take_history_warning(&mut self) -> Option<String> {
+        self.history_warning.take()
+    }
+
+    fn record(&mut self, text: &str) {
+        self.history_warning = None;
+        if let Err(err) = self.history.append(text) {
+            self.history_warning = Some(err);
+        }
+        if let Err(err) = self.history.ensure_loaded(HISTORY_MAX_ROWS) {
+            if self.history_warning.is_none() {
+                self.history_warning = Some(err);
+            }
+        }
         self.selected_age = 0;
         self.scroll_age = 0;
-        Ok(())
     }
 
     pub fn set_draft(&mut self, text: &str) {
@@ -130,7 +142,7 @@ impl QueryBar {
             self.error = Some(message);
             return Ok(false);
         }
-        self.record(text)?;
+        self.record(text);
         self.show(text);
         Ok(true)
     }

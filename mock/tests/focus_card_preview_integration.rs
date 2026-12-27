@@ -2,7 +2,6 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::rc::Rc;
-use std::time::Duration;
 
 use relm4::gtk;
 use relm4::gtk::gdk;
@@ -11,7 +10,7 @@ use ttfm::types::{ItemId, SType};
 use ttfm::{Item, ItemKind, Origin, TypedTag};
 
 use super::helpers::{
-    descendants, drain, has_named as find_named, listen, named, pump,
+    descendants, drain, has_named as find_named, listen, named, pump_once,
 };
 use crate::app::{
     blocked_by_delete_preview, copy_image_to_clipboard, focus_key_action,
@@ -60,7 +59,7 @@ fn file_item(id: i64, dir: &str, name: &str, is_dir: bool) -> Item {
 }
 
 fn setup_items() -> (Items, gtk::Overlay, Rc<RefCell<Vec<Msg>>>, Rc<Db>) {
-    let db = Rc::new(Db::with_samples().unwrap());
+    let db = Db::shared_samples();
     let (tx, rx) = relm4::channel::<Msg>();
     let overlay = gtk::Overlay::new();
     let ctx = Ctx {
@@ -474,7 +473,7 @@ fn focus_preview_persistence_and_prev_next_navigation() {
             .into_iter()
             .find(|w| w.has_css_class("focus-dimmer"))
             .expect("focus dimmer");
-        pump(Duration::from_millis(30));
+        pump_once();
         let dim_h = dimmer.height();
         let expected_h = crate::model::preview::side_nav_height(dim_h) as f32;
         assert!(dim_h > 0);

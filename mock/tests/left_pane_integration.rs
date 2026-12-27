@@ -13,7 +13,8 @@ pub(super) use relm4::gtk::glib::translate::IntoGlib;
 pub(super) use relm4::gtk::prelude::*;
 
 pub(super) use super::helpers::{
-    descendants, drain, has_named, listen, named, pump, ScopedCss,
+    descendants, drain, has_named, listen, named, pump_layout, pump_once,
+    ScopedCss,
 };
 pub(super) use crate::app::{LeftPaneMsg, Msg};
 pub(super) use crate::model::db::Db;
@@ -187,14 +188,14 @@ pub(super) fn leave_focus(entry: &gtk::Entry) {
 pub(super) fn wait_for_height(widget: &gtk::Widget) {
     let ok = crate::pump_until(Duration::from_secs(2), || widget.height() > 0);
     assert!(ok, "scroller did not allocate height");
-    pump(Duration::from_millis(50));
+    pump_layout();
 }
 
 pub(super) fn wait_for_width(widget: &gtk::Widget, min: i32) {
     let ok =
         crate::pump_until(Duration::from_secs(2), || widget.width() >= min);
     assert!(ok, "width={} < {min}", widget.width());
-    pump(Duration::from_millis(30));
+    pump_layout();
 }
 
 pub(super) fn history_row(

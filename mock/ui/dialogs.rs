@@ -221,8 +221,13 @@ fn dir_row(dirs: &gtk::Box, dir: &str) {
     label.set_halign(gtk::Align::Start);
     row.append(&label);
     let remove = gtk::Button::with_label("削除");
-    let (list, removed) = (dirs.clone(), row.clone());
-    remove.connect_clicked(move |_| list.remove(&removed));
+    let (list, removed) = (dirs.downgrade(), row.downgrade());
+    remove.connect_clicked(move |_| {
+        if let (Some(list), Some(removed)) = (list.upgrade(), removed.upgrade())
+        {
+            list.remove(&removed);
+        }
+    });
     row.append(&remove);
     dirs.append(&row);
 }
@@ -244,8 +249,11 @@ fn dir_list(form: &gtk::Box, initial: &[String]) -> gtk::Box {
     form.append(&dirs);
     let entry = gtk::Entry::new();
     entry.set_placeholder_text(Some("追加するディレクトリのパス (Enter)"));
-    let list = dirs.clone();
+    let list = dirs.downgrade();
     entry.connect_activate(move |entry| {
+        let Some(list) = list.upgrade() else {
+            return;
+        };
         let dir = entry.text().trim().to_string();
         if !dir.is_empty() && !dir_texts(&list).contains(&dir) {
             dir_row(&list, &dir);

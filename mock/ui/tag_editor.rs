@@ -88,18 +88,158 @@ fn sync_entry_width(entry: &gtk::Entry) {
     entry.set_size_request(inline_entry_pixel_width(px_w), -1);
 }
 
+struct TagEditorInner {
+    root: glib::WeakRef<gtk::Box>,
+    old_tag: TypedTag,
+    origin: Origin,
+    fixed_type: String,
+    type_entry: Option<glib::WeakRef<gtk::Entry>>,
+    label_entry: glib::WeakRef<gtk::Entry>,
+    active_part: Cell<EditPart>,
+    closed: Cell<bool>,
+    on_finish: RefCell<Option<Rc<dyn Fn()>>>,
+    ctx: Ctx,
+}
+
 #[derive(Clone)]
 pub struct TagInlineEditor {
     pub root: gtk::Box,
-    pub old_tag: TypedTag,
-    pub origin: Origin,
-    fixed_type: String,
-    type_entry: Option<gtk::Entry>,
-    label_entry: gtk::Entry,
-    active_part: Rc<Cell<EditPart>>,
-    closed: Rc<Cell<bool>>,
-    on_finish: Rc<RefCell<Option<Rc<dyn Fn()>>>>,
-    ctx: Ctx,
+    inner: Rc<TagEditorInner>,
+}
+
+impl TagEditorInner {
+    fn current_type(&self) -> String {
+        self.type_entry
+            .as_ref()
+            .and_then(|e| e.upgrade())
+            .map(|entry| entry.text().to_string())
+            .unwrap_or_else(|| self.fixed_type.clone())
+    }
+
+    fn current_label(&self) -> String {
+        self.label_entry
+            .upgrade()
+            .map(|entry| entry.text().to_string())
+            .unwrap_or_default()
+    }
+
+    fn cancel(&self) {
+        if self.closed.replace(true) {
+            return;
+        }
+        self.ctx.panel.set_inline_cancel(None);
+        self.ctx.panel.close();
+        if let Some(cb) = self.on_finish.borrow_mut().take() {
+            cb();
+        }
+    }
+
+    fn commit(&self) {
+        if self.closed.get() {
+            return;
+        }
+        let next = match build_replace_new_tag(
+            &self.current_type(),
+            &self.current_label(),
+        ) {
+            Ok(tag) => tag,
+            Err(err) => {
+                self.ctx.tx.emit(Msg::TagEditError(err.to_string()));
+                return;
+            }
+        };
+        let old = self.old_tag.clone();
+        let origin = self.origin;
+        self.cancel();
+        if next != old {
+            self.ctx.tx.emit(Msg::CommitEditTag {
+                old,
+                new: next,
+                origin,
+            });
+        }
+    }
+
+    fn focus_type(self: &Rc<Self>) {
+        let Some(entry) = self.type_entry.as_ref().and_then(|e| e.upgrade())
+        else {
+            return;
+        };
+        self.active_part.set(EditPart::Type);
+        entry.grab_focus();
+        entry.select_region(0, -1);
+        self.show_candidates(EditPart::Type, "");
+    }
+
+    fn focus_label(self: &Rc<Self>) {
+        let Some(label_entry) = self.label_entry.upgrade() else {
+            return;
+        };
+        self.active_part.set(EditPart::Label);
+        label_entry.grab_focus();
+        label_entry.select_region(0, -1);
+        self.show_candidates(EditPart::Label, "");
+    }
+
+    fn show_candidates(self: &Rc<Self>, part: EditPart, typed: &str) {
+        if self.closed.get() {
+            return;
+        }
+        let Some(root) = self.root.upgrade() else {
+            return;
+        };
+        let list = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        match part {
+            EditPart::Type => self.fill_type_candidates(&list, typed),
+            EditPart::Label => self.fill_label_candidates(&list, typed),
+        }
+        let scroller = scrolled(&list, false);
+        scroller.set_size_request(220, 150);
+        self.ctx.panel.open_inline_candidates(&root, &scroller);
+    }
+
+    fn fill_type_candidates(self: &Rc<Self>, list: &gtk::Box, typed: &str) {
+        clear(list);
+        let values = type_candidates_for(&self.ctx.db, typed);
+        if values.is_empty() {
+            list.append(&gtk::Label::new(Some("候補なし")));
+            return;
+        }
+        for name in values {
+            let btn = gtk::Button::with_label(&format!("{name}:"));
+            let ed = self.clone();
+            btn.connect_clicked(move |_| {
+                if let Some(entry) =
+                    ed.type_entry.as_ref().and_then(|e| e.upgrade())
+                {
+                    entry.set_text(&name);
+                }
+                ed.focus_label();
+            });
+            list.append(&btn);
+        }
+    }
+
+    fn fill_label_candidates(self: &Rc<Self>, list: &gtk::Box, typed: &str) {
+        clear(list);
+        let values =
+            label_candidates_for(&self.ctx.db, &self.current_type(), typed);
+        if values.is_empty() {
+            list.append(&gtk::Label::new(Some("候補なし")));
+            return;
+        }
+        for label in values {
+            let btn = gtk::Button::with_label(&label);
+            let ed = self.clone();
+            btn.connect_clicked(move |_| {
+                if let Some(entry) = ed.label_entry.upgrade() {
+                    entry.set_text(&label);
+                }
+                ed.commit();
+            });
+            list.append(&btn);
+        }
+    }
 }
 
 impl TagInlineEditor {
@@ -148,174 +288,75 @@ impl TagInlineEditor {
         sync_entry_width(&label_entry);
         root.append(&label_entry);
 
-        let editor = Self {
-            root,
+        let inner = Rc::new(TagEditorInner {
+            root: root.downgrade(),
             old_tag,
             origin,
             fixed_type,
-            type_entry,
-            label_entry,
-            active_part: Rc::new(Cell::new(EditPart::Label)),
-            closed: Rc::new(Cell::new(false)),
-            on_finish: Rc::new(RefCell::new(Some(on_finish))),
+            type_entry: type_entry.as_ref().map(|e| e.downgrade()),
+            label_entry: label_entry.downgrade(),
+            active_part: Cell::new(EditPart::Label),
+            closed: Cell::new(false),
+            on_finish: RefCell::new(Some(on_finish)),
             ctx: ctx.clone(),
-        };
-        editor.wire();
+        });
+        let editor = Self { root, inner };
+        editor.wire(type_entry.as_ref(), &label_entry);
         editor
     }
 
     pub fn focus_initial(&self) {
         self.focus_label();
-        let ed = self.clone();
+        let ed = self.inner.clone();
         glib::idle_add_local_once(move || {
+            let Some(label_entry) = ed.label_entry.upgrade() else {
+                return;
+            };
             if !ed.closed.get()
                 && ed.active_part.get() == EditPart::Label
-                && !focused_within(&ed.label_entry)
+                && !focused_within(&label_entry)
             {
-                ed.label_entry.grab_focus();
-                ed.label_entry.select_region(0, -1);
+                label_entry.grab_focus();
+                label_entry.select_region(0, -1);
             }
         });
     }
 
-    pub fn current_type(&self) -> String {
-        match &self.type_entry {
-            Some(entry) => entry.text().to_string(),
-            None => self.fixed_type.clone(),
-        }
-    }
-
-    pub fn current_label(&self) -> String {
-        self.label_entry.text().to_string()
-    }
-
     pub fn cancel(&self) {
-        if self.closed.replace(true) {
-            return;
-        }
-        self.ctx.panel.set_inline_cancel(None);
-        self.ctx.panel.close();
-        if let Some(cb) = self.on_finish.borrow_mut().take() {
-            cb();
-        }
-    }
-
-    pub fn commit(&self) {
-        if self.closed.get() {
-            return;
-        }
-        let next = match build_replace_new_tag(
-            &self.current_type(),
-            &self.current_label(),
-        ) {
-            Ok(tag) => tag,
-            Err(err) => {
-                self.ctx.tx.emit(Msg::TagEditError(err.to_string()));
-                return;
-            }
-        };
-        let old = self.old_tag.clone();
-        let origin = self.origin;
-        self.cancel();
-        if next != old {
-            self.ctx.tx.emit(Msg::CommitEditTag {
-                old,
-                new: next,
-                origin,
-            });
-        }
-    }
-
-    pub fn focus_type(&self) {
-        let Some(entry) = &self.type_entry else {
-            return;
-        };
-        self.active_part.set(EditPart::Type);
-        entry.grab_focus();
-        entry.select_region(0, -1);
-        self.show_candidates(EditPart::Type, "");
+        self.inner.cancel();
     }
 
     pub fn focus_label(&self) {
-        self.active_part.set(EditPart::Label);
-        self.label_entry.grab_focus();
-        self.label_entry.select_region(0, -1);
-        self.show_candidates(EditPart::Label, "");
+        self.inner.focus_label();
     }
 
-    fn show_candidates(&self, part: EditPart, typed: &str) {
-        if self.closed.get() {
-            return;
-        }
-        let list = gtk::Box::new(gtk::Orientation::Vertical, 2);
-        match part {
-            EditPart::Type => self.fill_type_candidates(&list, typed),
-            EditPart::Label => self.fill_label_candidates(&list, typed),
-        }
-        let scroller = scrolled(&list, false);
-        scroller.set_size_request(220, 150);
-        self.ctx.panel.open_inline_candidates(&self.root, &scroller);
-    }
-
-    fn fill_type_candidates(&self, list: &gtk::Box, typed: &str) {
-        clear(list);
-        let values = type_candidates_for(&self.ctx.db, typed);
-        if values.is_empty() {
-            list.append(&gtk::Label::new(Some("候補なし")));
-            return;
-        }
-        for name in values {
-            let btn = gtk::Button::with_label(&format!("{name}:"));
-            let ed = self.clone();
-            btn.connect_clicked(move |_| {
-                if let Some(entry) = &ed.type_entry {
-                    entry.set_text(&name);
+    fn wire(&self, type_entry: Option<&gtk::Entry>, label_entry: &gtk::Entry) {
+        let cancel_ed = Rc::downgrade(&self.inner);
+        self.inner
+            .ctx
+            .panel
+            .set_inline_cancel(Some(Rc::new(move || {
+                if let Some(ed) = cancel_ed.upgrade() {
+                    ed.cancel();
                 }
-                ed.focus_label();
-            });
-            list.append(&btn);
+            })));
+
+        self.wire_label_entry(label_entry);
+        if let Some(entry) = type_entry {
+            self.wire_type_entry(entry);
         }
     }
 
-    fn fill_label_candidates(&self, list: &gtk::Box, typed: &str) {
-        clear(list);
-        let values =
-            label_candidates_for(&self.ctx.db, &self.current_type(), typed);
-        if values.is_empty() {
-            list.append(&gtk::Label::new(Some("候補なし")));
-            return;
-        }
-        for label in values {
-            let btn = gtk::Button::with_label(&label);
-            let ed = self.clone();
-            btn.connect_clicked(move |_| {
-                ed.label_entry.set_text(&label);
-                ed.commit();
-            });
-            list.append(&btn);
-        }
-    }
-
-    fn wire(&self) {
-        let cancel_ed = self.clone();
-        self.ctx.panel.set_inline_cancel(Some(Rc::new(move || {
-            cancel_ed.cancel();
-        })));
-
-        self.wire_label_entry();
-        self.wire_type_entry();
-    }
-
-    fn wire_label_entry(&self) {
-        let ed_change = self.clone();
-        self.label_entry.connect_changed(move |entry| {
+    fn wire_label_entry(&self, label_entry: &gtk::Entry) {
+        let ed_change = self.inner.clone();
+        label_entry.connect_changed(move |entry| {
             sync_entry_width(entry);
             if ed_change.active_part.get() == EditPart::Label {
                 ed_change.show_candidates(EditPart::Label, &entry.text());
             }
         });
 
-        let ed_focus = self.clone();
+        let ed_focus = self.inner.clone();
         let focus_ctrl = gtk::EventControllerFocus::new();
         focus_ctrl.connect_enter(move |_| {
             if ed_focus.active_part.get() != EditPart::Label {
@@ -323,16 +364,16 @@ impl TagInlineEditor {
                 ed_focus.show_candidates(EditPart::Label, "");
             }
         });
-        self.label_entry.add_controller(focus_ctrl);
+        label_entry.add_controller(focus_ctrl);
 
-        let ed_act = self.clone();
-        self.label_entry.connect_activate(move |_| {
+        let ed_act = self.inner.clone();
+        label_entry.connect_activate(move |_| {
             ed_act.commit();
         });
 
         let keys = gtk::EventControllerKey::new();
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-        let ed_keys = self.clone();
+        let ed_keys = self.inner.clone();
         keys.connect_key_pressed(move |_, key, _, state| {
             if key == gdk::Key::Escape {
                 ed_keys.cancel();
@@ -344,15 +385,11 @@ impl TagInlineEditor {
             }
             glib::Propagation::Proceed
         });
-        self.label_entry.add_controller(keys);
+        label_entry.add_controller(keys);
     }
 
-    fn wire_type_entry(&self) {
-        let Some(entry) = &self.type_entry else {
-            return;
-        };
-
-        let ed_click = self.clone();
+    fn wire_type_entry(&self, entry: &gtk::Entry) {
+        let ed_click = self.inner.clone();
         let click = gtk::GestureClick::new();
         click.set_button(gdk::BUTTON_PRIMARY);
         click.set_propagation_phase(gtk::PropagationPhase::Capture);
@@ -362,7 +399,7 @@ impl TagInlineEditor {
         });
         entry.add_controller(click);
 
-        let ed_focus = self.clone();
+        let ed_focus = self.inner.clone();
         let focus_ctrl = gtk::EventControllerFocus::new();
         focus_ctrl.connect_enter(move |_| {
             if ed_focus.active_part.get() != EditPart::Type {
@@ -372,7 +409,7 @@ impl TagInlineEditor {
         });
         entry.add_controller(focus_ctrl);
 
-        let ed_change = self.clone();
+        let ed_change = self.inner.clone();
         entry.connect_changed(move |e| {
             sync_entry_width(e);
             if ed_change.active_part.get() == EditPart::Type {
@@ -380,14 +417,14 @@ impl TagInlineEditor {
             }
         });
 
-        let ed_act = self.clone();
+        let ed_act = self.inner.clone();
         entry.connect_activate(move |_| {
             ed_act.commit();
         });
 
         let keys = gtk::EventControllerKey::new();
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-        let ed_keys = self.clone();
+        let ed_keys = self.inner.clone();
         keys.connect_key_pressed(move |_, key, _, state| {
             if key == gdk::Key::Escape {
                 ed_keys.cancel();
@@ -468,5 +505,59 @@ mod tests {
         assert_eq!(inline_entry_pixel_width(0), 18);
         assert_eq!(inline_entry_pixel_width(40), 50);
         assert_eq!(inline_entry_pixel_width(300), 220);
+    }
+
+    #[test]
+    fn tag_inline_editor_has_no_strong_reference_cycle() {
+        use std::rc::Rc;
+
+        use relm4::gtk;
+        use relm4::gtk::prelude::*;
+
+        use super::super::dnd::Origin;
+        use super::super::overlay::Panel;
+        use super::super::Ctx;
+        use super::TagInlineEditor;
+        use crate::app::Msg;
+        use crate::model::db::Db;
+        use crate::model::tags::parse_tag;
+
+        crate::on_gtk_thread(|| {
+            let db = Db::shared_samples();
+            let (tx, _rx) = relm4::channel::<Msg>();
+            let overlay = gtk::Overlay::new();
+            let panel = Panel::new(&overlay);
+            let ctx = Ctx {
+                tx,
+                db,
+                panel: panel.clone(),
+            };
+            let tag = parse_tag("project:selector").unwrap();
+            let editor = TagInlineEditor::new(
+                &ctx,
+                tag,
+                Origin::Library,
+                Rc::new(|| {}),
+            );
+            let weak_root = editor.root.downgrade();
+            let weak_panel = panel.downgrade();
+            let weak_overlay = overlay.downgrade();
+            drop(editor);
+            drop(ctx);
+            drop(panel);
+            drop(overlay);
+            assert!(
+                weak_root.upgrade().is_none(),
+                "TagInlineEditor must not retain strong reference cycles"
+            );
+            assert!(
+                weak_panel.upgrade().is_none(),
+                "Panel must not be retained by uncancelled TagInlineEditor"
+            );
+            assert!(
+                weak_overlay.upgrade().is_none(),
+                "Overlay must not be retained by uncancelled TagInlineEditor"
+            );
+        });
     }
 }

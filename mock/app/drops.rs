@@ -1,23 +1,21 @@
+mod plan;
+
 use std::path::PathBuf;
 
-use relm4::gtk::prelude::Cast;
 use ttfm::config::ConfirmMode;
 use ttfm::edit::{QueryType, WriteOptions};
-use ttfm::types::{ItemId, SType};
-use ttfm::{Item, TypedTag};
+use ttfm::types::ItemId;
+use ttfm::Item;
 
+use self::plan::{gtk_label, merge_selection_ids, missing_item_ids};
 use crate::app::{App, Outcome, StageClickOutcome, StageId, Staged};
-use crate::model::decal::{
-    collect_decal_entries, parse_type_query, DecalEntry, DecalEntryKind,
-};
+use crate::model::decal::collect_decal_entries;
 use crate::model::dir_drop::{
     analyze_dir_drop, build_copy_new_target, build_parentdir_edit,
     build_restore_path_edit, copy_type_query, item_copy_filename,
     DirDropAnalysis,
 };
-use crate::model::dnd::{
-    resolve_drop, AttachTarget, DefDragItem, DropAction, DropItemTarget,
-};
+use crate::model::dnd::{resolve_drop, DefDragItem, DropAction};
 #[cfg(test)]
 pub(crate) use crate::model::dnd::{
     should_auto_demote_stage_drop, side_filter_drop_target,
@@ -28,11 +26,10 @@ use crate::model::query::apply_func_to_block;
 use crate::model::rank_adjust::{apply_edit_rank_boost, now_unix_secs};
 use crate::model::tags::{id_query, is_editable, item_title, tag_text};
 use crate::ui::decal_dialog::{
-    build_decal_modal_form, build_dir_drop_modal_form, DecalSide, DirDropChoice,
+    build_decal_modal_form, build_dir_drop_modal_form, DirDropChoice,
 };
 use crate::ui::dialogs::Prompt;
 use crate::ui::dnd::{Payload, Zone};
-use crate::ui::identicon::item_card_tab_content;
 
 impl App {
     pub(crate) fn stage(&mut self, entry: Staged) {
@@ -45,15 +42,22 @@ impl App {
         }
     }
 
-    pub(crate) fn item_title_by_id(&self, id: ItemId) -> String {
-        if let Some(item) = self.items.iter().find(|item| item.id == id) {
-            return item_title(item);
-        }
-        // DB 補完取得に失敗した場合は識別子文字列へフォールバックする。
-        let fetched = self.db.items(&id_query(&[id])).ok();
-        fetched
-            .and_then(|list| list.first().map(item_title))
-            .unwrap_or_else(|| id.to_string())
+    pub(crate) fn item_titles_by_ids(
+        &self,
+        ids: &[ItemId],
+    ) -> Vec<(ItemId, String)> {
+        let map: std::collections::HashMap<ItemId, String> = self
+            .found(ids)
+            .into_iter()
+            .map(|it| (it.id, item_title(&it)))
+            .collect();
+        ids.iter()
+            .map(|id| {
+                let title =
+                    map.get(id).cloned().unwrap_or_else(|| id.to_string());
+                (*id, title)
+            })
+            .collect()
     }
 
     fn apply_query_to(&mut self, ids: &[ItemId]) -> Outcome {
@@ -164,67 +168,6 @@ impl App {
         Ok(())
     }
 
-    fn favorite_query(&self, index: usize) -> Option<String> {
-        self.favorites
-            .entries
-            .get(index)
-            .map(|entry| entry.query.clone())
-    }
-
-    fn resolve_attach_target(&self, target: AttachTarget) -> Vec<ItemId> {
-        match target {
-            AttachTarget::Explicit(ids) => ids,
-            AttachTarget::Center => self.targets(),
-            AttachTarget::Drag(id) => self.drag_targets(id),
-            AttachTarget::Inspector => self.inspector_targets(),
-        }
-    }
-
-    fn resolve_def_item(&self, def: &DefDragItem) -> Option<Item> {
-        match def {
-            DefDragItem::Tag { tag, .. } => self.db.find_tag_item(tag),
-            DefDragItem::Type { tag_type, .. } => {
-                self.db.find_type_item(tag_type)
-            }
-        }
-    }
-
-    fn resolve_target_def_item(&self, target: &DropItemTarget) -> Option<Item> {
-        match target {
-            DropItemTarget::TagDef { tag, .. } => self.db.find_tag_item(tag),
-            DropItemTarget::TypeDef { tag_type, .. } => {
-                self.db.find_type_item(tag_type)
-            }
-            DropItemTarget::Normal(_) => None,
-        }
-    }
-
-    fn build_decal_side(&self, items: &[Item]) -> DecalSide {
-        match items {
-            [only] => DecalSide::Single {
-                title: item_title(only),
-                icon: self.list.item_main_icon_widget(only, 32),
-                kind_icon: Some(item_card_tab_content(only, 13).upcast()),
-            },
-            many => DecalSide::Stack {
-                titles: many.iter().map(item_title).collect(),
-            },
-        }
-    }
-
-    fn query_touches_rank(type_query: &str) -> bool {
-        let Ok(parsed) = parse_type_query(type_query) else {
-            return false;
-        };
-        let rank_entry = DecalEntry {
-            kind: DecalEntryKind::Tag(TypedTag::new(SType::Rank, 0_i64)),
-            display: String::new(),
-            explicit_only: false,
-            is_special: false,
-        };
-        parsed.matches_entry(&rank_entry)
-    }
-
     fn apply_decal_query(
         &mut self,
         from_query: &str,
@@ -288,22 +231,28 @@ impl App {
                     &mut prompt,
                 )
                 .map_err(|e| format!("移動に失敗しました: {e}"))?;
-            updated += res.updated;
+            updated += res.updated + res.fs_ops;
         }
         for (id, dest_path) in &analysis.move_itemfile_targets {
             let search = id_query(&[*id]);
             let edit = build_restore_path_edit(dest_path);
-            let res = self
-                .db
-                .edit_with_options(
-                    &search,
-                    Some(&edit),
-                    QueryType::Tag,
-                    opts(),
-                    &mut prompt,
-                )
-                .map_err(|e| format!("移動に失敗しました: {e}"))?;
-            updated += res.updated;
+            let res = match self.db.edit_with_options(
+                &search,
+                Some(&edit),
+                QueryType::Tag,
+                opts(),
+                &mut prompt,
+            ) {
+                Ok(res) => res,
+                Err(e) => {
+                    if updated > 0 {
+                        // Best-effort refresh so earlier moves stay visible.
+                        let _ = self.reload();
+                    }
+                    return Err(format!("移動に失敗しました: {e}"));
+                }
+            };
+            updated += res.updated + res.fs_ops;
         }
         if updated == 0 {
             self.note("移動は適用されませんでした");
@@ -335,10 +284,21 @@ impl App {
             };
             let from_q = id_query(&[*id]);
             let to_q = build_copy_new_target(&analysis.dest_dir, &filename);
-            let res = self
-                .db
-                .decal_with_options(&from_q, tq, &to_q, opts(), &mut prompt)
-                .map_err(|e| format!("コピーに失敗しました: {e}"))?;
+            let res = match self.db.decal_with_options(
+                &from_q,
+                tq,
+                &to_q,
+                opts(),
+                &mut prompt,
+            ) {
+                Ok(res) => res,
+                Err(e) => {
+                    if updated > 0 {
+                        let _ = self.reload();
+                    }
+                    return Err(format!("コピーに失敗しました: {e}"));
+                }
+            };
             updated += res.updated;
         }
         if updated == 0 {
@@ -485,12 +445,9 @@ impl App {
             }
             DropAction::StageItems(ids) => {
                 let count = ids.len();
-                let entries: Vec<(ItemId, String)> = ids
-                    .into_iter()
-                    .map(|id| (id, self.item_title_by_id(id)))
-                    .collect();
+                let entries = self.item_titles_by_ids(&ids);
                 self.stage(Staged::Items(entries));
-                self.list.clear_selection();
+                self.clear_selection();
                 self.clear_focus();
                 self.note(format!("下ペインへ仮置きしました ({count} 件)"));
                 Ok(())
@@ -639,6 +596,20 @@ impl App {
     }
 
     pub(crate) fn dropped(&mut self, payload: Payload, zone: Zone) -> Outcome {
+        let drag_uses_all = self.list.take_drag_uses_all_selection();
+        let payload = match payload {
+            Payload::Items(ids)
+                if self
+                    .all_selection
+                    .is_valid_for(self.active_query(), self.db.epoch())
+                    && (drag_uses_all
+                        || (!self.has_focus()
+                            && ids == self.list.selected())) =>
+            {
+                Payload::Items(self.resolve_selected_item_ids()?)
+            }
+            other => other,
+        };
         let func = self.side.current_func();
         let resolution =
             resolve_drop(payload, &zone, func, |i| self.favorite_query(i))
@@ -654,76 +625,5 @@ impl App {
             self.side.clear_finder_if_unpinned();
         }
         Ok(())
-    }
-}
-
-fn missing_item_ids(loaded: &[Item], wanted: &[ItemId]) -> Vec<ItemId> {
-    let mut missing = Vec::new();
-    for id in wanted {
-        if loaded.iter().any(|item| item.id == *id) || missing.contains(id) {
-            continue;
-        }
-        missing.push(*id);
-    }
-    missing
-}
-
-fn merge_selection_ids(prev: &[ItemId], added: &[ItemId]) -> Vec<ItemId> {
-    let mut out = prev.to_vec();
-    for id in added {
-        if !out.contains(id) {
-            out.push(*id);
-        }
-    }
-    out
-}
-
-fn gtk_label(text: &str) -> relm4::gtk::Label {
-    relm4::gtk::Label::new(Some(text))
-}
-
-#[cfg(test)]
-mod tests {
-    use ttfm::types::ItemId;
-    use ttfm::{Item, ItemKind};
-
-    use super::{merge_selection_ids, missing_item_ids};
-    use crate::model::query::QueryBar;
-
-    #[test]
-    fn missing_and_merge_selection_ids_dedup_and_preserve_order() {
-        let loaded = vec![
-            Item::new_empty(ItemId::Stored(1), ItemKind::File),
-            Item::new_empty(ItemId::Stored(2), ItemKind::File),
-        ];
-        let wanted = [
-            ItemId::Stored(2),
-            ItemId::Stored(3),
-            ItemId::Stored(3),
-            ItemId::Stored(4),
-        ];
-        assert_eq!(
-            missing_item_ids(&loaded, &wanted),
-            vec![ItemId::Stored(3), ItemId::Stored(4)]
-        );
-        assert!(missing_item_ids(&loaded, &[ItemId::Stored(1)]).is_empty());
-
-        let merged = merge_selection_ids(
-            &[ItemId::Stored(1), ItemId::Stored(2)],
-            &[ItemId::Stored(2), ItemId::Stored(3), ItemId::Stored(4)],
-        );
-        assert_eq!(
-            merged,
-            vec![
-                ItemId::Stored(1),
-                ItemId::Stored(2),
-                ItemId::Stored(3),
-                ItemId::Stored(4),
-            ]
-        );
-
-        let bar = QueryBar::new("project:alpha");
-        let next = bar.appended_chain_with("|", &["item_id:3".into()]);
-        assert_eq!(next, "project:alpha | item_id:3");
     }
 }

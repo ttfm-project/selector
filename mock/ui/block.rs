@@ -171,13 +171,18 @@ fn select_on_press(root: &gtk::Box, index: usize, ctx: &Ctx) {
 fn block_context_menu(root: &gtk::Box, index: usize, token: &str, ctx: &Ctx) {
     let click = gtk::GestureClick::new();
     click.set_button(gdk::BUTTON_SECONDARY);
-    let Ctx { panel, tx, .. } = ctx.clone();
-    let anchor = root.clone();
+    let panel = ctx.panel.downgrade();
+    let tx = ctx.tx.clone();
+    let anchor = root.downgrade();
     let func_title =
         QueryFunc::from_open_token(token).filter(|f| *f != QueryFunc::Paren);
     let copy = parse_tag(token).map(|tag| tag.to_string());
     click.connect_pressed(move |gesture, _, x, y| {
         gesture.set_state(gtk::EventSequenceState::Claimed);
+        let (Some(panel), Some(anchor)) = (panel.upgrade(), anchor.upgrade())
+        else {
+            return;
+        };
         let menu = gtk::Box::new(gtk::Orientation::Vertical, 4);
         if let Some(func) = func_title {
             let header: gtk::Widget =

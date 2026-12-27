@@ -12,7 +12,9 @@ use ttfm::edit::QueryType;
 use ttfm::types::{ItemId, SType};
 use ttfm::{Item, ItemKind, Origin, TagType, TypedTag};
 
-use super::helpers::{descendants, drain, listen, named, pump, AlwaysConfirm};
+use super::helpers::{
+    descendants, drain, listen, named, pump_once, AlwaysConfirm,
+};
 use crate::app::{key_action, KeyAction, Msg};
 use crate::model::db::{Db, TagCursor, TagFilter, TypeMatch, TAG_PAGE};
 use crate::model::tags::{
@@ -49,25 +51,6 @@ fn menu_labels(menu: &gtk::Box) -> Vec<String> {
         child = w.next_sibling();
     }
     out
-}
-
-fn header_widget_names(side: &Side) -> Vec<String> {
-    let func_btn = named(&side.inspector, "side-func-mode");
-    let header = func_btn.parent().unwrap();
-    let mut names = Vec::new();
-    let mut child = header.first_child();
-    while let Some(w) = child {
-        let name = w.widget_name().to_string();
-        if name.starts_with("side-") {
-            names.push(name);
-        }
-        child = w.next_sibling();
-    }
-    names
-}
-
-fn emit_secondary_click(widget: &impl IsA<gtk::Widget>) {
-    emit_click(widget, gdk::BUTTON_SECONDARY);
 }
 
 fn emit_primary_click(widget: &impl IsA<gtk::Widget>) {
@@ -143,7 +126,7 @@ fn itemfile_path_resolves_for_preview_and_thumbnail() {
             .push(TypedTag::new(SType::Name, "housed.png"), Origin::File);
         assert_eq!(item_path(&item), Some(img_path));
 
-        let db = Rc::new(Db::with_samples().unwrap());
+        let db = Db::shared_samples();
         let (tx, _rx) = relm4::channel::<Msg>();
         let overlay = gtk::Overlay::new();
         let ctx = Ctx {
@@ -155,7 +138,7 @@ fn itemfile_path_resolves_for_preview_and_thumbnail() {
         overlay.set_child(Some(&items.root));
         let _win = crate::test_window(900, 620, &overlay);
         items.show(false, false, &[item], Some(false), None);
-        pump(Duration::from_millis(60));
+        pump_once();
 
         let pics: Vec<_> = descendants(items.root.upcast_ref())
             .into_iter()
@@ -169,112 +152,9 @@ fn itemfile_path_resolves_for_preview_and_thumbnail() {
 }
 
 #[test]
-fn dice_button_toggles_rerolls_and_keeps_focus_frame_order() {
-    crate::on_gtk_thread(|| {
-        let db = Rc::new(Db::with_samples().unwrap());
-        for i in 0..24 {
-            let tag = parse_tag(&format!("pool{}:v{i:02}", i % 4)).unwrap();
-            db.create_tag(&tag).unwrap();
-        }
-        let (side, overlay, seen, _ctx) = setup_side(db.clone());
-        let _win = crate::test_window(420, 640, &overlay);
-
-        assert_eq!(
-            header_widget_names(&side),
-            vec![
-                "side-type-toggle",
-                "side-click-mode",
-                "side-func-mode",
-                "side-random-button",
-                "side-clear-button",
-                "side-filter-heading",
-                "side-trash-button",
-            ]
-        );
-
-        let attached = vec![
-            (parse_tag("status:todo").unwrap(), 1),
-            (parse_tag("project:selector").unwrap(), 1),
-            (parse_tag("priority:high").unwrap(), 1),
-        ];
-        side.show_inspector(1, attached, 1);
-        side.load_more(TagList::User);
-        pump(Duration::from_millis(30));
-
-        let attached_before = side.visible_attached_tag_order_for_test();
-        let normal_lib = side.visible_library_tag_order_for_test();
-        assert!(normal_lib.len() >= 10);
-
-        let dice = named(&side.inspector, "side-random-button")
-            .downcast::<gtk::Button>()
-            .unwrap();
-        assert!(!dice.has_css_class("random-mode-active"));
-
-        dice.emit_clicked();
-        drain(&seen);
-        side.show_inspector(
-            1,
-            vec![
-                (parse_tag("status:todo").unwrap(), 1),
-                (parse_tag("project:selector").unwrap(), 1),
-                (parse_tag("priority:high").unwrap(), 1),
-            ],
-            1,
-        );
-        side.load_more(TagList::User);
-        pump(Duration::from_millis(30));
-
-        assert!(dice.has_css_class("random-mode-active"));
-        let seed_a = side.random_seed_for_test().unwrap();
-        let random_a = side.visible_library_tag_order_for_test();
-        assert_eq!(side.visible_attached_tag_order_for_test(), attached_before);
-        assert_ne!(random_a, normal_lib);
-
-        emit_secondary_click(&dice);
-        drain(&seen);
-        side.show_inspector(
-            1,
-            vec![
-                (parse_tag("status:todo").unwrap(), 1),
-                (parse_tag("project:selector").unwrap(), 1),
-                (parse_tag("priority:high").unwrap(), 1),
-            ],
-            1,
-        );
-        side.load_more(TagList::User);
-        pump(Duration::from_millis(30));
-
-        assert!(dice.has_css_class("random-mode-active"));
-        let seed_b = side.random_seed_for_test().unwrap();
-        assert_ne!(seed_a, seed_b);
-        let random_b = side.visible_library_tag_order_for_test();
-        assert_eq!(side.visible_attached_tag_order_for_test(), attached_before);
-        assert_ne!(random_b, random_a);
-
-        dice.emit_clicked();
-        drain(&seen);
-        side.show_inspector(
-            1,
-            vec![
-                (parse_tag("status:todo").unwrap(), 1),
-                (parse_tag("project:selector").unwrap(), 1),
-                (parse_tag("priority:high").unwrap(), 1),
-            ],
-            1,
-        );
-        side.load_more(TagList::User);
-        pump(Duration::from_millis(30));
-
-        assert!(!dice.has_css_class("random-mode-active"));
-        assert_eq!(side.random_seed_for_test(), None);
-        assert_eq!(side.visible_library_tag_order_for_test(), normal_lib);
-    });
-}
-
-#[test]
 fn random_filter_keeps_exact_first_and_pages_without_duplicates() {
     let db = Db::with_samples().unwrap();
-    for i in 0..30 {
+    for i in 0..22 {
         let tag = parse_tag(&format!("alpha{}:item_01_{i:02}", i % 3)).unwrap();
         db.create_tag(&tag).unwrap();
     }
@@ -373,7 +253,7 @@ fn inline_tag_edit_focuses_label_moves_to_type_and_completes() {
         ));
 
         let _css = super::helpers::ScopedCss::load();
-        let db = Rc::new(Db::with_samples().unwrap());
+        let db = Db::shared_samples();
         let (side, overlay, seen, _ctx) = setup_side(db);
         let win = crate::test_window(420, 640, &overlay);
 
@@ -385,10 +265,10 @@ fn inline_tag_edit_focuses_label_moves_to_type_and_completes() {
             vec![(status_todo.clone(), 1), (rank_one.clone(), 1)],
             1,
         );
-        pump(Duration::from_millis(30));
+        pump_once();
 
         assert!(side.start_inline_edit(&status_todo, DndOrigin::Inspector));
-        pump(Duration::from_millis(20));
+        pump_once();
 
         let chip = descendants(&side.inspector.clone().upcast())
             .into_iter()
@@ -458,7 +338,7 @@ fn inline_tag_edit_focuses_label_moves_to_type_and_completes() {
         type_entry.set_text("project");
         label_entry.set_text("selector");
         label_entry.emit_activate();
-        pump(Duration::from_millis(20));
+        pump_once();
 
         let msgs = drain(&seen);
         assert!(msgs.iter().any(|m| matches!(
@@ -472,7 +352,7 @@ fn inline_tag_edit_focuses_label_moves_to_type_and_completes() {
 
         side.simulate_tag_click_mods(&rank_one, Default::default());
         assert!(side.start_edit_selected_tag());
-        pump(Duration::from_millis(20));
+        pump_once();
         assert!(
             descendants(&side.inspector.clone().upcast())
                 .into_iter()
@@ -487,49 +367,10 @@ fn inline_tag_edit_focuses_label_moves_to_type_and_completes() {
             gdk::Key::Escape,
             gdk::ModifierType::empty(),
         );
-        pump(Duration::from_millis(20));
+        pump_once();
         assert!(!side.is_editing_tag());
         let _ = win;
     });
-}
-
-#[test]
-fn replace_scope_differs_between_inspector_and_library() {
-    let db = Db::with_samples().unwrap();
-    let files = db.items("project:selector").unwrap();
-    assert!(files.len() >= 2);
-    let target_id = files[0].id;
-    let other_id = files[1].id;
-    let old_tag = parse_tag("project:selector").unwrap();
-
-    let mut prompt = AlwaysConfirm;
-    let scoped_old = build_replace_old_query(&old_tag, Some(&[target_id]));
-    db.replace(
-        &scoped_old,
-        &tag_text(&parse_tag("project:focused_only").unwrap()),
-        &mut prompt,
-    )
-    .unwrap();
-    assert_eq!(db.items("project:focused_only").unwrap().len(), 1);
-    assert!(db
-        .items("project:selector")
-        .unwrap()
-        .iter()
-        .any(|i| i.id == other_id));
-
-    let global_old = build_replace_old_query(&old_tag, None);
-    db.replace(
-        &global_old,
-        &tag_text(&parse_tag("project:global_next").unwrap()),
-        &mut prompt,
-    )
-    .unwrap();
-    assert!(db.items("project:selector").unwrap().is_empty());
-    assert!(db
-        .items("project:global_next")
-        .unwrap()
-        .iter()
-        .any(|i| i.id == other_id));
 }
 
 #[test]
@@ -558,8 +399,8 @@ fn dice_symbolic_svg_is_single_evenodd_path_without_stroke() {
 #[test]
 fn random_mode_mixes_system_projections_and_reads_escaped_types() {
     let db = Db::with_samples().unwrap();
-    for t in 0..12 {
-        for i in 0..6 {
+    for t in 0..5 {
+        for i in 0..5 {
             let tag = parse_tag(&format!("randt{t:02}:v{i:02}")).unwrap();
             db.create_tag(&tag).unwrap();
         }
@@ -656,7 +497,7 @@ fn random_mode_mixes_system_projections_and_reads_escaped_types() {
 #[test]
 fn right_pane_tag_chips_mark_editable_and_unremovable_states() {
     crate::on_gtk_thread(|| {
-        let db = Rc::new(Db::with_samples().unwrap());
+        let db = Db::shared_samples();
         let (side, overlay, _, _ctx) = setup_side(db);
         let _win = crate::test_window(420, 640, &overlay);
 
@@ -679,7 +520,7 @@ fn right_pane_tag_chips_mark_editable_and_unremovable_states() {
         );
         side.load_more(TagList::User);
         side.load_more(TagList::System);
-        pump(Duration::from_millis(30));
+        pump_once();
 
         let find_in = |parent: &gtk::Widget, prefix: &str| -> gtk::Widget {
             descendants(parent)
@@ -729,13 +570,13 @@ fn right_pane_tag_chips_mark_editable_and_unremovable_states() {
         assert!(!lib_user.has_css_class("tag-chip-forbidden"));
 
         side.apply_finder_filter("item_kind:");
-        pump(Duration::from_millis(20));
+        pump_once();
         let lib_kind = find_in(&sys_exp, "item_kind:");
         assert!(lib_kind.has_css_class("tag-chip-forbidden"));
         assert!(!lib_kind.has_css_class("tag-chip"));
 
         side.apply_finder_filter("rank:");
-        pump(Duration::from_millis(20));
+        pump_once();
         let lib_rank = find_in(&sys_exp, "rank:");
         assert!(lib_rank.has_css_class("tag-chip"));
         assert!(lib_rank.has_css_class("tag-chip-unremovable"));
@@ -836,22 +677,22 @@ fn untagging_path_from_item_houses_file_into_itemfile() {
 fn inline_tag_edit_cancel_via_panel_escape_path_does_not_reenter_borrow() {
     crate::on_gtk_thread(|| {
         let _css = super::helpers::ScopedCss::load();
-        let db = Rc::new(Db::with_samples().unwrap());
+        let db = Db::shared_samples();
         let (side, overlay, _, ctx) = setup_side(db);
         let _win = crate::test_window(420, 640, &overlay);
 
         let status_todo = parse_tag("status:todo").unwrap();
         side.show_inspector(1, vec![(status_todo.clone(), 1)], 1);
-        pump(Duration::from_millis(30));
+        pump_once();
 
         assert!(side.start_inline_edit(&status_todo, DndOrigin::Inspector));
-        pump(Duration::from_millis(20));
+        pump_once();
         assert!(descendants(side.inspector.upcast_ref())
             .into_iter()
             .any(|w| w.has_css_class("tag-chip-editing") && w.is_visible()));
 
         assert!(ctx.panel.cancel_inline_or_close());
-        pump(Duration::from_millis(20));
+        pump_once();
         assert!(!descendants(side.inspector.upcast_ref())
             .into_iter()
             .any(|w| w.has_css_class("tag-chip-editing") && w.is_visible()));

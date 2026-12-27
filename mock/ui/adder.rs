@@ -61,21 +61,23 @@ impl Parts {
         self.join_part.set_label(operator);
     }
 
-    fn offer_joins(&self) {
+    fn offer_joins(self: &Rc<Self>) {
         let content = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         for operator in JOINS {
             let choice = gtk::Button::with_label(operator);
-            let parts = self.clone();
+            let parts = Rc::downgrade(self);
             choice.connect_clicked(move |_| {
-                parts.ctx.panel.close();
-                parts.set_join(operator);
+                if let Some(parts) = parts.upgrade() {
+                    parts.ctx.panel.close();
+                    parts.set_join(operator);
+                }
             });
             content.append(&choice);
         }
         self.ctx.panel.toggle(&self.join_part, &content);
     }
 
-    fn choose_type(&self, text: &str) {
+    fn choose_type(self: &Rc<Self>, text: &str) {
         match partial_type(text) {
             None => self.finish(text.trim().to_string()),
             Some("") => self.ctx.panel.close(),
@@ -93,7 +95,16 @@ impl Parts {
     fn choose_label(&self, label: &str) {
         let label = label.trim();
         if !label.is_empty() {
-            self.finish(format!("{}{label}", self.label_prefix()));
+            let needs_quotes = label.chars().any(|c| {
+                c.is_whitespace() || c.is_control() || "&|()\"\\".contains(c)
+            });
+            let formatted = if needs_quotes {
+                let esc = crate::model::tags::escape_ttql_quoted(label, false);
+                format!("\"{esc}\"")
+            } else {
+                label.to_string()
+            };
+            self.finish(format!("{}{formatted}", self.label_prefix()));
         }
     }
 
@@ -117,23 +128,29 @@ impl Parts {
         row
     }
 
-    fn offer(&self, types: bool, toggle: bool) {
+    fn offer(self: &Rc<Self>, types: bool, toggle: bool) {
         let types = types || self.tag_type.borrow().is_empty();
-        let (anchor, hint, choose): (_, _, fn(&Parts, &str)) = if types {
+        let (anchor, hint, choose): (_, _, fn(&Rc<Parts>, &str)) = if types {
             let hint = "Type を選択 / 入力して Enter";
             (&self.type_part, hint, Self::choose_type)
         } else {
             (
                 &self.label_part,
                 "値を選択 / 入力して Enter",
-                Self::choose_label,
+                |parts, label| parts.choose_label(label),
             )
         };
         let entry = gtk::Entry::new();
         entry.set_placeholder_text(Some(hint));
         let list = gtk::Box::new(gtk::Orientation::Vertical, 2);
-        let (parts, shown, typed) = (self.clone(), list.clone(), entry.clone());
+        let (parts_w, shown_w, typed_w) =
+            (Rc::downgrade(self), list.downgrade(), entry.downgrade());
         let fill: Rc<dyn Fn()> = Rc::new(move || {
+            let (Some(parts), Some(shown), Some(typed)) =
+                (parts_w.upgrade(), shown_w.upgrade(), typed_w.upgrade())
+            else {
+                return;
+            };
             clear(&shown);
             let prefix = match types {
                 true => String::new(),
@@ -152,16 +169,24 @@ impl Parts {
                 label.set_max_width_chars(34);
                 let choice = gtk::Button::new();
                 choice.set_child(Some(&label));
-                let parts = parts.clone();
-                choice.connect_clicked(move |_| choose(&parts, &text));
+                let parts_c = Rc::downgrade(&parts);
+                choice.connect_clicked(move |_| {
+                    if let Some(parts) = parts_c.upgrade() {
+                        choose(&parts, &text);
+                    }
+                });
                 shown.append(&choice);
             }
         });
         fill();
         let refill = fill.clone();
         entry.connect_changed(move |_| refill());
-        let parts = self.clone();
-        entry.connect_activate(move |entry| choose(&parts, &entry.text()));
+        let parts_a = Rc::downgrade(self);
+        entry.connect_activate(move |entry| {
+            if let Some(parts) = parts_a.upgrade() {
+                choose(&parts, &entry.text());
+            }
+        });
         let content = gtk::Box::new(gtk::Orientation::Vertical, 4);
         content.append(&entry);
         if !types && self.mode.compares {
@@ -182,7 +207,7 @@ impl Parts {
 #[derive(Clone)]
 pub struct Adder {
     pub root: gtk::Box,
-    parts: Parts,
+    parts: Rc<Parts>,
 }
 
 impl Adder {
@@ -210,7 +235,7 @@ impl Adder {
         pill.append(&gtk::Label::new(Some(":")));
         pill.append(&label_part);
         root.append(&pill);
-        let parts = Parts {
+        let parts = Rc::new(Parts {
             ctx: ctx.clone(),
             mode,
             tag_type: Rc::default(),
@@ -219,21 +244,27 @@ impl Adder {
             join_part,
             type_part,
             label_part,
-        };
+        });
         parts.set_type("");
         parts.set_join(mode.join);
-        let offering = parts.clone();
-        parts
-            .join_part
-            .connect_clicked(move |_| offering.offer_joins());
-        let offering = parts.clone();
-        parts
-            .type_part
-            .connect_clicked(move |_| offering.offer(true, true));
-        let offering = parts.clone();
-        parts
-            .label_part
-            .connect_clicked(move |_| offering.offer(false, true));
+        let offering = Rc::downgrade(&parts);
+        parts.join_part.connect_clicked(move |_| {
+            if let Some(p) = offering.upgrade() {
+                p.offer_joins();
+            }
+        });
+        let offering = Rc::downgrade(&parts);
+        parts.type_part.connect_clicked(move |_| {
+            if let Some(p) = offering.upgrade() {
+                p.offer(true, true);
+            }
+        });
+        let offering = Rc::downgrade(&parts);
+        parts.label_part.connect_clicked(move |_| {
+            if let Some(p) = offering.upgrade() {
+                p.offer(false, true);
+            }
+        });
         Self { root, parts }
     }
 
@@ -258,5 +289,110 @@ impl Adder {
 
     pub fn offer_types(&self) {
         self.parts.offer(true, false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+
+    use relm4::gtk;
+    use relm4::gtk::prelude::*;
+
+    use super::{Adder, Mode};
+    use crate::app::Msg;
+    use crate::model::db::Db;
+    use crate::ui::overlay::Panel;
+    use crate::ui::Ctx;
+
+    fn dummy_candidates(_: &Db, _: &str) -> Vec<String> {
+        vec!["project:".to_string(), "status:".to_string()]
+    }
+
+    #[test]
+    fn adder_offer_has_no_strong_reference_cycle() {
+        crate::on_gtk_thread(|| {
+            let db = Db::shared_samples();
+            let (tx, _rx) = relm4::channel::<Msg>();
+            let overlay = gtk::Overlay::new();
+            let panel = Panel::new(&overlay);
+            let ctx = Ctx {
+                tx,
+                db,
+                panel: panel.clone(),
+            };
+            let adder = Adder::new(
+                &ctx,
+                Mode {
+                    tip: "test",
+                    join: "&",
+                    done: |_, _| Msg::Refresh,
+                    candidates: dummy_candidates,
+                    compares: true,
+                },
+            );
+            overlay.set_child(Some(&adder.root));
+            adder.offer_types();
+            let weak_root = adder.root.downgrade();
+            let weak_parts = Rc::downgrade(&adder.parts);
+            let weak_panel = panel.downgrade();
+            let weak_overlay = overlay.downgrade();
+            let weak_entry = crate::widget_descendants(overlay.upcast_ref())
+                .into_iter()
+                .find_map(|w| w.downcast::<gtk::Entry>().ok())
+                .expect("offer popup entry must exist")
+                .downgrade();
+            drop(adder);
+            drop(ctx);
+            drop(panel);
+            drop(overlay);
+            assert!(
+                weak_entry.upgrade().is_none(),
+                "Adder popup Entry must not retain strong reference cycles"
+            );
+            assert!(
+                weak_parts.upgrade().is_none(),
+                "Adder Parts must not retain strong reference cycles"
+            );
+            assert!(
+                weak_root.upgrade().is_none(),
+                "Adder root must not retain strong reference cycles"
+            );
+            assert!(
+                weak_panel.upgrade().is_none(),
+                "Panel must not retain strong reference cycles"
+            );
+            assert!(
+                weak_overlay.upgrade().is_none(),
+                "Overlay must not be leaked by Panel"
+            );
+
+            let (tx, _rx) = relm4::channel::<Msg>();
+            let overlay = gtk::Overlay::new();
+            let panel = Panel::new(&overlay);
+            let anchor = gtk::Button::with_label("anchor");
+            overlay.set_child(Some(&anchor));
+            let btn = panel.button("OK", &tx, Msg::Refresh);
+            let weak_btn = btn.downgrade();
+            let weak_panel = panel.downgrade();
+            let weak_overlay = overlay.downgrade();
+            panel.open(&anchor, 0.0, 0.0, &btn);
+            drop(btn);
+            drop(anchor);
+            drop(panel);
+            drop(overlay);
+            assert!(
+                weak_btn.upgrade().is_none(),
+                "Panel::button must not retain strong reference cycle"
+            );
+            assert!(
+                weak_panel.upgrade().is_none(),
+                "Panel must drop even when closed via drop"
+            );
+            assert!(
+                weak_overlay.upgrade().is_none(),
+                "Overlay must drop even when panel is still open"
+            );
+        });
     }
 }

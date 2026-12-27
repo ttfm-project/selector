@@ -1093,6 +1093,7 @@ fn ctrl_wheel_helper_steps_grid_and_list_sizes_and_emits_msgs() {
             &items.shared,
             &items.stack,
             &items.grid,
+            &items.column,
             &items.grid_scroller,
             &items.column_scroller,
             &items.column_page,
@@ -1112,6 +1113,7 @@ fn ctrl_wheel_helper_steps_grid_and_list_sizes_and_emits_msgs() {
             &items.shared,
             &items.stack,
             &items.grid,
+            &items.column,
             &items.grid_scroller,
             &items.column_scroller,
             &items.column_page,
@@ -1126,6 +1128,7 @@ fn ctrl_wheel_helper_steps_grid_and_list_sizes_and_emits_msgs() {
             &items.shared,
             &items.stack,
             &items.grid,
+            &items.column,
             &items.grid_scroller,
             &items.column_scroller,
             &items.column_page,
@@ -1136,6 +1139,7 @@ fn ctrl_wheel_helper_steps_grid_and_list_sizes_and_emits_msgs() {
             &items.shared,
             &items.stack,
             &items.grid,
+            &items.column,
             &items.grid_scroller,
             &items.column_scroller,
             &items.column_page,
@@ -1493,8 +1497,14 @@ fn list_view_columns_auto_size_with_trailing_spacer_and_no_cap() {
                 _ => {}
             }
         }
-        assert_eq!(name_fixed, Some(-1));
-        assert_eq!(parentdir_fixed, Some(-1));
+        assert!(
+            name_fixed.is_some_and(|w| w > 0),
+            "name column must get auto-computed positive width: {name_fixed:?}"
+        );
+        assert!(
+            parentdir_fixed.is_some_and(|w| w > 0),
+            "parentdir column must get auto-computed positive width: {parentdir_fixed:?}"
+        );
 
         let spacer = cols
             .item(n_cols - 1)
@@ -1505,16 +1515,69 @@ fn list_view_columns_auto_size_with_trailing_spacer_and_no_cap() {
         assert!(!spacer.is_resizable());
         assert!(spacer.sorter().is_none());
 
-        let label = crate::widget_descendants(items.column.upcast_ref())
-            .into_iter()
-            .filter(|w| w.has_css_class("item-row"))
-            .find(|w| w.widget_name() == sample_item(1).id.to_string())
-            .and_then(|row| {
-                crate::widget_descendants(&row)
-                    .into_iter()
-                    .find_map(|w| w.downcast::<gtk::Label>().ok())
-            })
-            .expect("bound name row label must exist");
-        assert_eq!(label.max_width_chars(), -1);
+        let find_name_label = || {
+            crate::widget_descendants(items.column.upcast_ref())
+                .into_iter()
+                .filter(|w| w.has_css_class("item-row"))
+                .find(|w| w.widget_name() == sample_item(1).id.to_string())
+                .and_then(|row| {
+                    crate::widget_descendants(&row)
+                        .into_iter()
+                        .find_map(|w| w.downcast::<gtk::Label>().ok())
+                })
+                .expect("bound name row label must exist")
+        };
+
+        items.set_list_size(crate::model::view_prefs::CardSize::IconSmall);
+        pump_once();
+        let small_lbl = find_name_label();
+        assert_eq!(small_lbl.max_width_chars(), -1);
+        assert!(!small_lbl.wraps());
+        assert_eq!(small_lbl.ellipsize(), gtk::pango::EllipsizeMode::Middle);
+
+        items.set_list_size(crate::model::view_prefs::CardSize::IconMedium);
+        pump_once();
+        let med_lbl = find_name_label();
+        assert!(med_lbl.wraps());
+        assert!(med_lbl.lines() >= 2);
+    });
+}
+
+#[test]
+fn non_trash_rubberband_clears_even_after_base_gen_advances_unless_repressed() {
+    use relm4::gtk;
+
+    use super::Items;
+    use crate::app::Msg;
+    use crate::model::db::Db;
+    use crate::ui::overlay::Panel;
+    use crate::ui::Ctx;
+
+    crate::on_gtk_thread(|| {
+        let db = Db::shared_samples();
+        let (tx, _rx) = relm4::channel::<Msg>();
+        let overlay = gtk::Overlay::new();
+        let ctx = Ctx {
+            tx,
+            db,
+            panel: Panel::new(&overlay),
+        };
+        let items = Items::new(&ctx);
+        items.shared.non_trash_rubberband.set(true);
+        super::input::schedule_rubberband_reset(&items.shared);
+        // Simulate refresh() calling clear_rubberband_base() before idle runs.
+        items.shared.clear_rubberband_base();
+        pump_once();
+        assert!(!items.shared.non_trash_rubberband.get());
+
+        // A new press bumps non_trash_rb_gen so a stale idle must not clear it.
+        items.shared.non_trash_rubberband.set(true);
+        super::input::schedule_rubberband_reset(&items.shared);
+        items
+            .shared
+            .non_trash_rb_gen
+            .set(items.shared.non_trash_rb_gen.get().wrapping_add(1));
+        pump_once();
+        assert!(items.shared.non_trash_rubberband.get());
     });
 }

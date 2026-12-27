@@ -61,6 +61,21 @@ pub(crate) fn copy_image_to_clipboard(
         .map_err(|error| format!("画像をコピーできません: {error}"))
 }
 
+const ID_QUERY_CHUNK: usize = 50;
+
+pub(super) fn fetch_items_by_ids(
+    db: &Db,
+    ids: &[ItemId],
+) -> anyhow::Result<Vec<Item>> {
+    let stored: Vec<ItemId> =
+        ids.iter().copied().filter(|id| id.is_stored()).collect();
+    let mut out = Vec::with_capacity(stored.len());
+    for chunk in stored.chunks(ID_QUERY_CHUNK) {
+        out.extend(db.items(&id_query(chunk))?);
+    }
+    Ok(out)
+}
+
 fn find_items(
     db: &Db,
     items: &[Item],
@@ -82,7 +97,7 @@ fn find_items(
         Vec::new()
     } else {
         // 仮置きアイテム等の補完取得のため、失敗時は一覧内のみで継続する。
-        db.items(&id_query(&missing)).unwrap_or_default()
+        fetch_items_by_ids(db, &missing).unwrap_or_default()
     };
     ids.iter()
         .filter_map(|id| {
@@ -96,21 +111,35 @@ pub(crate) fn refresh_focus_items_from(
     db: &Db,
     focus_items: &[Item],
 ) -> (Vec<ItemId>, Vec<Item>) {
+    let normal_ids: Vec<ItemId> = focus_items
+        .iter()
+        .filter(|item| {
+            !matches!(
+                item.item_kind,
+                ttfm::ItemKind::Tag | ttfm::ItemKind::Type
+            ) && item.id.is_stored()
+        })
+        .map(|item| item.id)
+        .collect();
+    let batch = if normal_ids.is_empty() {
+        Ok(Vec::new())
+    } else {
+        fetch_items_by_ids(db, &normal_ids)
+    };
     let refreshed: Vec<Item> = focus_items
         .iter()
-        .map(|item| match item.item_kind {
+        .filter_map(|item| match item.item_kind {
             ttfm::ItemKind::Tag => parse_tag_title(&definition_key(item))
                 .and_then(|tag| db.find_tag_item(&tag))
-                .unwrap_or_else(|| item.clone()),
+                .or_else(|| Some(item.clone())),
             ttfm::ItemKind::Type => db
                 .find_type_item(&TagType::from(definition_key(item)))
-                .unwrap_or_else(|| item.clone()),
-            _ if item.id.is_stored() => db
-                .items(&id_query(&[item.id]))
-                .ok()
-                .and_then(|mut found| found.pop())
-                .unwrap_or_else(|| item.clone()),
-            _ => item.clone(),
+                .or_else(|| Some(item.clone())),
+            _ if item.id.is_stored() => match &batch {
+                Ok(found) => found.iter().find(|f| f.id == item.id).cloned(),
+                Err(_) => Some(item.clone()),
+            },
+            _ => Some(item.clone()),
         })
         .collect();
     let stored_ids = refreshed
@@ -160,7 +189,8 @@ impl App {
 
     pub(super) fn copy_selection(&self) {
         let focused = self.focused_items();
-        let selected = self.found(&self.list.selected());
+        let selected_ids = self.selected_item_ids_for_ui();
+        let selected = self.found(&selected_ids);
         if let Some(text) =
             copy_text_for_selection(&self.selected_tags, &focused, &selected)
         {
@@ -184,9 +214,21 @@ impl App {
         }
     }
 
+    pub(crate) fn selected_item_ids_for_ui(&self) -> Vec<ItemId> {
+        if self
+            .all_selection
+            .is_valid_for(self.active_query(), self.db.epoch())
+        {
+            return self
+                .resolve_selected_item_ids()
+                .unwrap_or_else(|_| self.list.selected());
+        }
+        self.list.selected()
+    }
+
     pub(crate) fn targets(&self) -> Vec<ItemId> {
         if self.focus.is_empty() {
-            self.list.selected()
+            self.selected_item_ids_for_ui()
         } else {
             self.focus.clone()
         }
@@ -197,7 +239,7 @@ impl App {
     }
 
     pub(crate) fn drag_targets(&self, item: ItemId) -> Vec<ItemId> {
-        let selected = self.list.selected();
+        let selected = self.selected_item_ids_for_ui();
         if selected.contains(&item) {
             selected
         } else {
@@ -229,10 +271,15 @@ impl App {
         !self.focus.is_empty() || !self.focus_items.is_empty()
     }
 
+    pub(crate) fn clear_selection(&mut self) {
+        self.all_selection.clear();
+        self.list.clear_selection();
+        self.staged.sync_selected_items(Vec::new());
+    }
+
     pub(crate) fn clear_selection_if_unfocused(&mut self) {
         if !self.has_focus() {
-            self.all_selection.clear();
-            self.list.clear_selection();
+            self.clear_selection();
         }
     }
 
@@ -294,8 +341,14 @@ impl App {
         self.flush_active_draft_note();
         self.list.end_inline_edit();
         if !ids.is_empty() {
-            self.focus_items.clear();
-            self.focus = ids;
+            let resolved = find_items(&self.db, &self.items, &[], &ids);
+            let stored: Vec<ItemId> = resolved
+                .iter()
+                .filter(|item| item.id.is_stored())
+                .map(|item| item.id)
+                .collect();
+            self.focus = stored;
+            self.focus_items = resolved;
             self.maybe_restore_draft_for_focus();
         }
     }
@@ -396,8 +449,7 @@ impl App {
             return;
         }
         if !self.has_focus() {
-            self.all_selection.clear();
-            self.list.clear_selection();
+            self.clear_selection();
         }
         self.clear_focus();
     }
@@ -420,6 +472,9 @@ impl App {
                 can_inline_edit,
             );
             if resolved == ResolvedOpenApp::BuiltinEditor {
+                if self.delete_preview.is_some() {
+                    return Ok(());
+                }
                 return self.start_inline_edit();
             }
             if let Some(path) = item_path(item) {

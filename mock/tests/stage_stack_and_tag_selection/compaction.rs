@@ -2,11 +2,12 @@ use super::*;
 
 #[test]
 fn stored_type_and_tag_focus_cache_resolves_and_opens_focus_card() {
-    crate::on_gtk_thread(run_stored_type_and_tag_focus);
+    let db = Db::with_samples().unwrap();
+    crate::on_gtk_thread(move || run_stored_type_and_tag_focus(db));
 }
 
-fn run_stored_type_and_tag_focus() {
-    let (ctx, overlay, _seen) = setup_mutable();
+fn run_stored_type_and_tag_focus(db: Db) {
+    let (ctx, overlay, _seen) = setup_with_db(db);
     let items_ui = Items::new(&ctx);
     overlay.set_child(Some(&items_ui.root));
     let _win = crate::test_window(900, 600, &overlay);
@@ -31,7 +32,7 @@ fn run_stored_type_and_tag_focus() {
     );
     assert_eq!(resolved_type, vec![type_item]);
     items_ui.show(false, false, &resolved_type, Some(false), None);
-    pump(Duration::from_millis(20));
+    pump_once();
     let labels: Vec<String> = focus_card_buttons(&items_ui.root)
         .iter()
         .filter_map(button_text)
@@ -49,7 +50,7 @@ fn run_stored_type_and_tag_focus() {
     );
     assert_eq!(resolved_tag, vec![tag_item]);
     items_ui.show(false, false, &resolved_tag, Some(false), None);
-    pump(Duration::from_millis(20));
+    pump_once();
     let labels: Vec<String> = focus_card_buttons(&items_ui.root)
         .iter()
         .filter_map(button_text)
@@ -77,7 +78,7 @@ fn run_query_bar_compacts_when_overflowing() {
 
     let single_query = QueryBar::new(&format!("parentdir:{long_path}"));
     bar_wide.show(&single_query);
-    pump(Duration::from_millis(30));
+    pump_layout();
     assert!(
         visible_label_identicons(bar_wide.header.upcast_ref()).is_empty(),
         "single fitting query block must not compact"
@@ -91,7 +92,7 @@ fn run_query_bar_compacts_when_overflowing() {
     let id_query =
         QueryBar::new("item_id:2305843009213693952 & file_id:987654321");
     bar_wide.show(&id_query);
-    pump(Duration::from_millis(30));
+    pump_layout();
     let id_icons = visible_label_identicons(bar_wide.header.upcast_ref());
     assert_eq!(id_icons.len(), 1, "only file_id always identiconizes");
     assert!(id_icons
@@ -115,7 +116,7 @@ fn run_query_bar_compacts_when_overflowing() {
 
     let local_q = QueryBar::new("item_id:File(1) & filelink:File(2)");
     bar_wide.show(&local_q);
-    pump(Duration::from_millis(30));
+    pump_layout();
     assert!(
         visible_label_identicons(bar_wide.header.upcast_ref()).is_empty(),
         "item_id and filelink use origin icons instead of identicons"
@@ -147,7 +148,7 @@ fn run_query_bar_compacts_when_overflowing() {
              project:delta_01 | project:gamma_01 | project:omega_01)",
     );
     bar_narrow.show(&multi_query);
-    pump(Duration::from_millis(30));
+    pump_layout();
 
     let icons = visible_label_identicons(bar_narrow.header.upcast_ref());
     assert_eq!(icons.len(), 5, "all equal-length project labels compact");
@@ -179,7 +180,7 @@ fn run_bottom_pane_label_compaction() {
         long_item.into(),
     ));
     side.show_stage(&single, false);
-    pump(Duration::from_millis(30));
+    pump_once();
     assert!(
         visible_label_identicons(side.stage.upcast_ref()).is_empty(),
         "single stage item fitting width must not compact"
@@ -215,7 +216,7 @@ fn run_bottom_pane_label_compaction() {
         "very_long_overflow_type_name",
     )));
     side2.show_stage(&shelf, false);
-    pump(Duration::from_millis(30));
+    pump_once();
 
     let chips = stage_chip_buttons(&side2.stage);
     assert_eq!(chips.len(), 5);
@@ -273,7 +274,7 @@ fn run_right_pane_card_and_focus_tags() {
         vec![(short_tag.clone(), 1), (long_tag.clone(), 1)],
         1,
     );
-    pump(Duration::from_millis(30));
+    pump_once();
 
     let short_chip = find_tag_chip(&side.inspector, "status:todo");
     let long_text = long_tag.to_string();
@@ -295,7 +296,7 @@ fn run_right_pane_card_and_focus_tags() {
         vec![(short_tag.clone(), 1), (long_tag.clone(), 1)],
         1,
     );
-    pump(Duration::from_millis(30));
+    pump_once();
     let wide_long = find_tag_chip(&side_w.inspector, &long_text);
     assert!(
         visible_label_identicons(&wide_long).is_empty(),
@@ -314,7 +315,7 @@ fn run_right_pane_card_and_focus_tags() {
     items_ui.set_items(std::slice::from_ref(&item), false);
     items_ui.set_grid_size(crate::model::view_prefs::CardSize::IconLarge);
     items_ui.show(false, false, &[], None, None);
-    pump(Duration::from_millis(30));
+    pump_once();
     let card = item_card_widget(&items_ui.root, &item);
     let card_icons: Vec<gtk::Widget> = descendants(&card)
         .into_iter()
@@ -328,7 +329,7 @@ fn run_right_pane_card_and_focus_tags() {
     );
 
     items_ui.show(false, false, std::slice::from_ref(&item), Some(false), None);
-    pump(Duration::from_millis(25));
+    pump_once();
     let focus = descendants(items_ui.root.upcast_ref())
         .into_iter()
         .find(|w| w.has_css_class("focus-card"))
@@ -409,7 +410,7 @@ fn run_id_tags_and_tag_copy() {
     shelf.push_explicit(Staged::single_tag(file_tag.clone()));
     shelf.push_explicit(Staged::single_tag(plain_tag.clone()));
     side.show_stage(&shelf, false);
-    pump(Duration::from_millis(30));
+    pump_once();
     let chips = stage_chip_buttons(&side.stage);
     assert!(visible_label_identicons(chips[0].upcast_ref()).is_empty());
     let stage_id_icons = visible_origin_id_icons(chips[0].upcast_ref());
@@ -427,7 +428,7 @@ fn run_id_tags_and_tag_copy() {
 
     // Bottom-pane Staged::Tags context menu has "コピー".
     right_click_widget(chips[0].upcast_ref());
-    pump(Duration::from_millis(20));
+    pump_once();
     assert_eq!(
         panel_button_labels(&overlay),
         vec!["固定解除", "アイテムとして表示", "コピー"]
@@ -452,7 +453,7 @@ fn run_id_tags_and_tag_copy() {
         ],
         1,
     );
-    pump(Duration::from_millis(30));
+    pump_once();
     let find_any = |text: &str| {
         descendants(side.inspector.upcast_ref())
             .into_iter()
@@ -490,7 +491,7 @@ fn run_id_tags_and_tag_copy() {
     item.tags.push(file_tag.clone(), ttfm::Origin::User);
     items_ui.set_items(std::slice::from_ref(&item), false);
     items_ui.show(false, false, &[], None, None);
-    pump(Duration::from_millis(30));
+    pump_once();
     let card = item_card_widget(&items_ui.root, &item);
     let card_icons: Vec<gtk::Widget> = descendants(&card)
         .into_iter()
@@ -507,7 +508,7 @@ fn run_id_tags_and_tag_copy() {
     );
 
     items_ui.show(false, false, std::slice::from_ref(&item), Some(false), None);
-    pump(Duration::from_millis(40));
+    pump_once();
     let focus = descendants(items_ui.root.upcast_ref())
         .into_iter()
         .find(|w| w.has_css_class("focus-card"))
@@ -523,13 +524,13 @@ fn run_id_tags_and_tag_copy() {
 
     // Query-bar tag block right-click offers "コピー" -> Msg::CopyText.
     bar.show(&QueryBar::new(&file_text));
-    pump(Duration::from_millis(40));
+    pump_once();
     let qblock = descendants(bar.header.upcast_ref())
         .into_iter()
         .find(|w| w.has_css_class("query-block"))
         .expect("query block must exist");
     right_click_widget(&qblock);
-    pump(Duration::from_millis(20));
+    pump_once();
     assert_eq!(panel_button_labels(&overlay), vec!["コピー", "削除"]);
     click_panel_button(&overlay, "コピー");
     let msgs = drain(&seen);
@@ -565,7 +566,8 @@ fn run_id_tags_and_tag_copy() {
 
 #[test]
 fn type_stack_definition_item_actions_and_tab_gestures() {
-    crate::on_gtk_thread(run_type_stack_and_tab_gestures);
+    let db = Db::with_samples().unwrap();
+    crate::on_gtk_thread(move || run_type_stack_and_tab_gestures(db));
 }
 
 fn prepare_drag_value(widget: &gtk::Widget) -> glib::Value {
@@ -617,8 +619,8 @@ fn drop_value_on_query_bar(bar: &Bar, value: &glib::Value) {
     assert_ne!(accepted, 0);
 }
 
-fn run_type_stack_and_tab_gestures() {
-    let (ctx, overlay, seen) = setup_mutable();
+fn run_type_stack_and_tab_gestures(db: Db) {
+    let (ctx, overlay, seen) = setup_with_db(db);
     let bar = Bar::new(&ctx);
     let side = Side::new(&ctx);
     let items_ui = Items::new(&ctx);
@@ -642,7 +644,7 @@ fn run_type_stack_and_tab_gestures() {
     let t_proj = TagType::from("project");
     let t_status = TagType::from("status");
     side.show_types_tab();
-    pump(Duration::from_millis(40));
+    pump_once();
     side.simulate_type_rubberband_select(&[t_proj.clone(), t_status.clone()]);
     let msgs = drain(&seen);
     assert!(
@@ -669,7 +671,7 @@ fn run_type_stack_and_tab_gestures() {
         .push_explicit(Staged::Tags(vec![tag_a.clone(), tag_b.clone()]))
         .unwrap();
     side.show_stage(&shelf, false);
-    pump(Duration::from_millis(40));
+    pump_once();
 
     let chips = stage_chip_buttons(&side.stage);
     assert_eq!(chips.len(), 3);
@@ -688,7 +690,7 @@ fn run_type_stack_and_tab_gestures() {
 
     // Right-click menus on staged single/stack Type and Tag stacks.
     right_click_widget(chips[0].upcast_ref());
-    pump(Duration::from_millis(20));
+    pump_once();
     assert_eq!(
         panel_button_labels(&overlay),
         vec!["固定解除", "アイテムとして表示"]
@@ -702,7 +704,7 @@ fn run_type_stack_and_tab_gestures() {
     );
 
     right_click_widget(chips[1].upcast_ref());
-    pump(Duration::from_millis(20));
+    pump_once();
     assert_eq!(
         panel_button_labels(&overlay),
         vec!["固定解除", "アイテムとして表示", "コピー"]
@@ -719,7 +721,7 @@ fn run_type_stack_and_tab_gestures() {
     );
 
     right_click_widget(chips[2].upcast_ref());
-    pump(Duration::from_millis(20));
+    pump_once();
     assert_eq!(
         panel_button_labels(&overlay),
         vec!["固定する", "削除", "アイテムとして表示"]
@@ -739,7 +741,7 @@ fn run_type_stack_and_tab_gestures() {
     let type_items =
         vec![virtual_type_item(&t_proj), virtual_type_item(&t_status)];
     items_ui.show(false, false, &type_items, Some(false), None);
-    pump(Duration::from_millis(30));
+    pump_once();
     let focus = descendants(items_ui.root.upcast_ref())
         .into_iter()
         .find(|w| w.has_css_class("focus-card"))
@@ -757,7 +759,7 @@ fn run_type_stack_and_tab_gestures() {
         button_with_label(&buttons, "アイテムとして表示").emit_clicked();
     } else {
         button_with_label(&buttons, "▾").emit_clicked();
-        pump(Duration::from_millis(20));
+        pump_once();
         let more = named_widget(&overlay, "focus-more-actions-menu");
         let more_btns: Vec<gtk::Button> = descendants(&more)
             .into_iter()
@@ -794,11 +796,11 @@ fn run_type_stack_and_tab_gestures() {
     let type_cell_item = ctx.db.find_type_item(&mood).unwrap();
     items_ui.set_items(std::slice::from_ref(&type_cell_item), false);
     items_ui.show(false, false, &[], None, None);
-    pump(Duration::from_millis(40));
+    pump_once();
     let type_card = item_card_widget(&items_ui.root, &type_cell_item);
     let type_cell = type_card.parent().unwrap();
     right_click_widget(&type_cell);
-    pump(Duration::from_millis(20));
+    pump_once();
     click_panel_button(&overlay, "アイテムとして表示");
     let msgs = drain(&seen);
     assert!(msgs
@@ -811,10 +813,10 @@ fn run_type_stack_and_tab_gestures() {
     let type_star = parse_tag("type:*").unwrap();
     side.show_tags_tab();
     side.apply_finder_filter("tag:*");
-    pump(Duration::from_millis(20));
+    pump_once();
     let tag_star_chip = find_tag_chip(&side.inspector, "tag:*");
     right_click_widget(&tag_star_chip);
-    pump(Duration::from_millis(20));
+    pump_once();
     assert_eq!(
         panel_button_labels(&overlay),
         vec![
@@ -842,10 +844,10 @@ fn run_type_stack_and_tab_gestures() {
     drop_value_on_query_bar(&bar, &tag_drag);
 
     side.apply_finder_filter("type:*");
-    pump(Duration::from_millis(20));
+    pump_once();
     let type_star_chip = find_tag_chip(&side.inspector, "type:*");
     right_click_widget(&type_star_chip);
-    pump(Duration::from_millis(20));
+    pump_once();
     assert!(!panel_button_labels(&overlay)
         .iter()
         .any(|l| l == "アイテムとして表示"));
@@ -864,562 +866,4 @@ fn run_type_stack_and_tab_gestures() {
         Msg::Dropped(Payload::Tag(t, Origin::Library), Zone::Query)
             if *t == type_star
     )));
-}
-
-#[test]
-fn stage_boost_mutes_hover_until_pointer_moves_or_leaves() {
-    crate::on_gtk_thread(run_stage_boost_hover_mute);
-}
-
-fn run_stage_boost_hover_mute() {
-    let (ctx, _overlay, _seen) = setup();
-    let side = Side::new(&ctx);
-    let _win = crate::test_window(900, 600, &side.stage);
-
-    let mut shelf = StageShelf::default();
-    for i in 101..=104 {
-        shelf.record_temp(Staged::single_item(
-            ItemId::Stored(i),
-            format!("f{i}.rs"),
-        ));
-    }
-    let low_id = shelf.temp().last().unwrap().id;
-    assert_eq!(shelf.temp().last().unwrap().rank, 7);
-
-    side.show_stage(&shelf, false);
-    assert!(side.stage.has_css_class("stage-pane"));
-    assert!(!side.stage.has_css_class("stage-hover-muted"));
-
-    let motion = find_motion_controller(side.stage.upcast_ref());
-    motion.emit_by_name::<()>("enter", &[&120.0_f64, &16.0_f64]);
-
-    assert_eq!(
-        shelf.click_stage(low_id),
-        StageClickOutcome::BoostedOnly { new_rank: 13 }
-    );
-    side.show_stage(&shelf, false);
-    assert!(side.stage.has_css_class("stage-hover-muted"));
-    let chips = stage_chip_buttons(&side.stage);
-    assert!(chips[0].has_css_class("stage-rank-boost"));
-
-    // Synthetic enter and <= 3px jitter keep hover muted.
-    motion.emit_by_name::<()>("enter", &[&120.0_f64, &16.0_f64]);
-    assert!(side.stage.has_css_class("stage-hover-muted"));
-    motion.emit_by_name::<()>("motion", &[&122.0_f64, &17.0_f64]);
-    assert!(side.stage.has_css_class("stage-hover-muted"));
-
-    // Real pointer movement (> 3px) clears hover mute.
-    motion.emit_by_name::<()>("motion", &[&125.0_f64, &16.0_f64]);
-    assert!(!side.stage.has_css_class("stage-hover-muted"));
-
-    // Leaving the stage pane also clears hover mute after a boost.
-    assert_eq!(
-        shelf.click_stage(low_id),
-        StageClickOutcome::BoostedAndOpen { new_rank: 15 }
-    );
-    side.show_stage(&shelf, false);
-    assert!(side.stage.has_css_class("stage-hover-muted"));
-    motion.emit_by_name::<()>("leave", &[]);
-    assert!(!side.stage.has_css_class("stage-hover-muted"));
-
-    // Cold origin (boost while pointer_pos is None) anchors on enter/motion
-    // without unmuting until pointer moves > 3px.
-    let second_id = shelf.temp().last().unwrap().id;
-    assert_eq!(
-        shelf.click_stage(second_id),
-        StageClickOutcome::BoostedOnly { new_rank: 13 }
-    );
-    side.show_stage(&shelf, false);
-    assert!(side.stage.has_css_class("stage-hover-muted"));
-    motion.emit_by_name::<()>("enter", &[&80.0_f64, &16.0_f64]);
-    assert!(side.stage.has_css_class("stage-hover-muted"));
-    motion.emit_by_name::<()>("motion", &[&81.0_f64, &16.0_f64]);
-    assert!(side.stage.has_css_class("stage-hover-muted"));
-    motion.emit_by_name::<()>("motion", &[&85.0_f64, &16.0_f64]);
-    assert!(!side.stage.has_css_class("stage-hover-muted"));
-}
-
-#[test]
-fn focus_dimmer_blocks_background_accepts_drop_and_closes_on_release() {
-    crate::on_gtk_thread(run_focus_dimmer_interactions);
-}
-
-fn run_focus_dimmer_interactions() {
-    use relm4::gtk::glib::translate::ToGlibPtr;
-
-    let (ctx, overlay, seen) = setup();
-    let items_ui = Items::new(&ctx);
-    overlay.set_child(Some(&items_ui.root));
-    let _win = crate::test_window(900, 600, &overlay);
-
-    let stack = descendants(items_ui.root.upcast_ref())
-        .into_iter()
-        .find(|w| w.is::<gtk::Stack>())
-        .expect("Items root must contain center gtk::Stack");
-    let dimmer = descendants(items_ui.root.upcast_ref())
-        .into_iter()
-        .find(|w| w.has_css_class("focus-dimmer"))
-        .expect("Items root must contain .focus-dimmer");
-    pump(Duration::from_millis(20));
-
-    // 1. Before focus: center stack accepts targeting and dimmer is hidden.
-    assert!(stack.can_target());
-    assert!(!dimmer.is_visible());
-
-    // 2. While focused: center stack blocks background targeting, dimmer
-    // receives Zone::Center drops, and backdrop closes only on release.
-    let main_rs = ctx
-        .db
-        .items("item_kind:file")
-        .unwrap()
-        .into_iter()
-        .next()
-        .expect("seed DB must contain at least one file item");
-    items_ui.show(false, false, &[main_rs], Some(false), None);
-    pump(Duration::from_millis(30));
-
-    assert!(!stack.can_target());
-    assert!(dimmer.is_visible());
-
-    let tag = parse_tag("project:selector").unwrap();
-    let provider = crate::ui::dnd::provider(
-        Payload::Tag(tag.clone(), Origin::Library),
-        &[],
-    );
-    let payload_type = *provider
-        .formats()
-        .types()
-        .iter()
-        .find(|t| t.name() == "SelectorPayload")
-        .expect("provider must contain SelectorPayload");
-    let value = provider
-        .value(payload_type)
-        .expect("ContentProvider must return SelectorPayload value");
-    let controllers = dimmer.observe_controllers();
-    let target = (0..controllers.n_items())
-        .filter_map(|i| controllers.item(i))
-        .find_map(|obj| obj.downcast::<gtk::DropTarget>().ok())
-        .expect("focus-dimmer must have DropTarget for Zone::Center");
-    let gval: *const glib::gobject_ffi::GValue = value.to_glib_none().0;
-    let mut accepted: glib::ffi::gboolean = 0;
-    unsafe {
-        glib::gobject_ffi::g_signal_emit_by_name(
-            target.as_ptr().cast(),
-            c"drop".as_ptr(),
-            gval,
-            10.0_f64,
-            10.0_f64,
-            &mut accepted,
-        );
-    }
-    assert_ne!(accepted, 0);
-    let msgs = drain(&seen);
-    assert!(
-        msgs.iter().any(|m| matches!(
-            m,
-            Msg::Dropped(Payload::Tag(t, Origin::Library), Zone::Center)
-                if *t == tag
-        )),
-        "{msgs:?}"
-    );
-
-    let click = (0..controllers.n_items())
-        .filter_map(|i| controllers.item(i))
-        .find_map(|obj| obj.downcast::<gtk::GestureClick>().ok())
-        .expect("focus-dimmer must have GestureClick");
-    click.emit_by_name::<()>("pressed", &[&1i32, &4.0f64, &4.0f64]);
-    let msgs = drain(&seen);
-    assert!(
-        !msgs.iter().any(|m| matches!(m, Msg::ClickBackground)),
-        "pressed alone must not emit ClickBackground: {msgs:?}"
-    );
-    click.emit_by_name::<()>("released", &[&1i32, &4.0f64, &4.0f64]);
-    let msgs = drain(&seen);
-    assert!(
-        msgs.iter().any(|m| matches!(m, Msg::ClickBackground)),
-        "released on backdrop must emit ClickBackground: {msgs:?}"
-    );
-
-    // 3. After closing focus: center stack targeting is restored.
-    items_ui.show(false, false, &[], None, None);
-    pump(Duration::from_millis(20));
-    assert!(stack.can_target());
-    assert!(!dimmer.is_visible());
-}
-
-#[test]
-fn right_pane_query_sync_or_and_not_focus_restore_and_non_mutating_gestures() {
-    crate::on_gtk_thread(run_right_pane_query_sync_and_gestures);
-}
-
-fn run_right_pane_query_sync_and_gestures() {
-    let (ctx, overlay, seen) = setup();
-    let side = Side::new(&ctx);
-    overlay.set_child(Some(&side.inspector));
-    let _win = crate::test_window(360, 680, &overlay);
-
-    side.show_inspector(0, Vec::new(), 1);
-    pump(Duration::from_millis(25));
-
-    let tag_a = parse_tag("project:selector").unwrap();
-    let tag_b = parse_tag("status:todo").unwrap();
-    let chip_a = find_tag_chip(&side.inspector, "project:selector");
-    let chip_b = find_tag_chip(&side.inspector, "status:todo");
-    let is_selected = |w: &gtk::Widget| w.has_css_class("tag-chip-selected");
-    let is_and = |w: &gtk::Widget| w.has_css_class("tag-chip-query-and");
-    let is_not = |w: &gtk::Widget| w.has_css_class("tag-chip-query-not");
-
-    // 1. Tag tab query role classes: *:* / single / OR / AND / - / :^=.
-    side.sync_query_chips(&analyze_query_chips(STAR_QUERY));
-    assert!(!is_selected(&chip_a) && !is_and(&chip_a) && !is_not(&chip_a));
-    assert!(!is_selected(&chip_b) && !is_and(&chip_b) && !is_not(&chip_b));
-
-    side.sync_query_chips(&analyze_query_chips("project:selector"));
-    assert!(is_selected(&chip_a));
-    assert!(!is_selected(&chip_b) && !is_and(&chip_b) && !is_not(&chip_b));
-
-    side.sync_query_chips(&analyze_query_chips(
-        "project:selector | status:todo",
-    ));
-    assert!(is_selected(&chip_a) && is_selected(&chip_b));
-
-    side.sync_query_chips(&analyze_query_chips(
-        "project:selector & status:todo",
-    ));
-    assert!(!is_selected(&chip_a) && chip_a.has_css_class("tag-chip"));
-    assert!(is_and(&chip_a) && is_and(&chip_b));
-
-    side.sync_query_chips(&analyze_query_chips("status: :^= todo"));
-    assert!(!is_selected(&chip_b) && is_not(&chip_b));
-
-    side.sync_query_chips(&analyze_query_chips(
-        "project:selector - status:todo",
-    ));
-    assert!(is_selected(&chip_a) && !is_and(&chip_a) && !is_not(&chip_a));
-    assert!(
-        !is_selected(&chip_b)
-            && chip_b.has_css_class("tag-chip")
-            && is_not(&chip_b)
-    );
-    drain(&seen);
-
-    // 2. Right-click and drag start must NOT emit query changes.
-    let is_query_mut = |m: &Msg| {
-        matches!(
-            m,
-            Msg::ApplyChipQuery { .. }
-                | Msg::SetQuery(_)
-                | Msg::AppendQuery(_, _)
-        )
-    };
-    right_click_widget(&chip_a);
-    pump(Duration::from_millis(20));
-    ctx.panel.close();
-    let _ = prepare_drag_value(&chip_b);
-    pump(Duration::from_millis(20));
-    let msgs = drain(&seen);
-    assert!(!msgs.iter().any(is_query_mut), "{msgs:?}");
-
-    // 3. Clicking a highlighted NOT chip removes it first; clicking again
-    // selects single.
-    click_chip(&chip_b);
-    pump(Duration::from_millis(20));
-    let msgs = drain(&seen);
-    assert!(
-        msgs.iter().any(|m| matches!(
-            m,
-            Msg::RemoveChipQuery {
-                role: ChipQueryRole::Not,
-                func: None,
-                chip: SingleChip::Tag(t),
-            } if *t == tag_b
-        )),
-        "{msgs:?}"
-    );
-    side.sync_query_chips(&analyze_query_chips("project:selector"));
-    click_chip(&chip_b);
-    pump(Duration::from_millis(20));
-    assert!(is_selected(&chip_b) && !is_not(&chip_b));
-    assert!(!is_selected(&chip_a));
-    let msgs = drain(&seen);
-    assert!(
-        msgs.iter().any(|m| matches!(
-            m,
-            Msg::ApplyChipQuery {
-                mode: QueryApplyMode::Replace,
-                target: ChipTarget::Tags(t),
-            } if t == &[tag_b.clone()]
-        )),
-        "{msgs:?}"
-    );
-
-    // 4. Ctrl+rubberband adds OR selection; Ctrl+click deselects 1st.
-    side.simulate_rubberband_select(&[tag_a.clone()]);
-    drain(&seen);
-    side.simulate_rubberband_add(&[tag_b.clone()]);
-    pump(Duration::from_millis(20));
-    assert!(is_selected(&chip_a) && is_selected(&chip_b));
-    let msgs = drain(&seen);
-    assert!(
-        msgs.iter().any(|m| matches!(
-            m,
-            Msg::ApplyChipQuery {
-                mode: QueryApplyMode::Replace,
-                target: ChipTarget::Tags(t),
-            } if t == &[tag_a.clone(), tag_b.clone()]
-        )),
-        "{msgs:?}"
-    );
-
-    side.simulate_tag_click(&tag_a, true);
-    pump(Duration::from_millis(20));
-    assert!(!is_selected(&chip_a) && is_selected(&chip_b));
-    let msgs = drain(&seen);
-    assert!(
-        msgs.iter().any(|m| matches!(
-            m,
-            Msg::ApplyChipQuery {
-                mode: QueryApplyMode::Replace,
-                target: ChipTarget::Tags(t),
-            } if t == &[tag_b.clone()]
-        )),
-        "{msgs:?}"
-    );
-
-    side.simulate_tag_click(&tag_b, true);
-    pump(Duration::from_millis(20));
-    assert!(!side.has_tag_selection());
-    let msgs = drain(&seen);
-    assert!(
-        msgs.iter().any(|m| matches!(
-            m,
-            Msg::ApplyChipQuery {
-                mode: QueryApplyMode::Replace,
-                target: ChipTarget::Tags(t),
-            } if t.is_empty()
-        )),
-        "{msgs:?}"
-    );
-
-    // Ctrl+click on unselected appends via |; Alt+click appends via &.
-    side.simulate_tag_click(&tag_a, true);
-    pump(Duration::from_millis(20));
-    let msgs = drain(&seen);
-    assert!(
-        msgs.iter().any(|m| matches!(
-            m,
-            Msg::ApplyChipQuery {
-                mode: QueryApplyMode::Or,
-                target: ChipTarget::Tags(t),
-            } if t == &[tag_a.clone()]
-        )),
-        "{msgs:?}"
-    );
-    side.simulate_tag_click_mods(
-        &tag_b,
-        ClickMods {
-            alt: true,
-            ..Default::default()
-        },
-    );
-    pump(Duration::from_millis(20));
-    let msgs = drain(&seen);
-    assert!(
-        msgs.iter().any(|m| matches!(
-            m,
-            Msg::ApplyChipQuery {
-                mode: QueryApplyMode::And,
-                target: ChipTarget::Tags(t),
-            } if t == &[tag_b.clone()]
-        )),
-        "{msgs:?}"
-    );
-
-    // 5. Focus isolation restores previous query state on focus exit.
-    side.sync_query_chips(&analyze_query_chips(
-        "project:selector - status:todo",
-    ));
-    assert!(is_selected(&chip_a) && is_not(&chip_b));
-    drain(&seen);
-
-    side.set_focused(true);
-    assert!(!side.has_tag_selection());
-    assert!(!is_selected(&chip_a) && !is_not(&chip_b));
-
-    click_chip(&chip_b);
-    pump(Duration::from_millis(20));
-    assert!(is_selected(&chip_b) && !is_selected(&chip_a));
-    let msgs = drain(&seen);
-    assert!(!msgs.iter().any(is_query_mut), "{msgs:?}");
-    assert!(
-        msgs.iter().any(|m| matches!(
-            m,
-            Msg::TagSelectionChanged(t) if t == &[tag_b.clone()]
-        )),
-        "{msgs:?}"
-    );
-
-    side.set_focused(false);
-    assert!(is_selected(&chip_a) && !is_selected(&chip_b) && is_not(&chip_b));
-    let msgs = drain(&seen);
-    assert!(!msgs.iter().any(is_query_mut), "{msgs:?}");
-
-    // 6. Type tab query roles.
-    side.show_types_tab();
-    pump(Duration::from_millis(30));
-    let type_chips: Vec<gtk::Label> = descendants(side.inspector.upcast_ref())
-        .into_iter()
-        .filter(|w| w.is_visible() && w.has_css_class("tag-chip"))
-        .filter_map(|w| w.downcast::<gtk::Label>().ok())
-        .take(2)
-        .collect();
-    assert_eq!(type_chips.len(), 2);
-    let type_0 = type_chips[0]
-        .label()
-        .strip_suffix(':')
-        .expect("type chip must end with ':'")
-        .to_string();
-    let type_1 = type_chips[1]
-        .label()
-        .strip_suffix(':')
-        .expect("type chip must end with ':'")
-        .to_string();
-    let t0_chip: gtk::Widget = type_chips[0].clone().upcast();
-    let t1_chip: gtk::Widget = type_chips[1].clone().upcast();
-
-    let or_types_q = format!("{type_0}: | {type_1}:");
-    side.sync_query_chips(&analyze_query_chips(&or_types_q));
-    assert!(is_selected(&t0_chip) && is_selected(&t1_chip));
-
-    let and_types_q = format!("{type_0}: & {type_1}:");
-    side.sync_query_chips(&analyze_query_chips(&and_types_q));
-    assert!(!is_selected(&t0_chip) && is_and(&t0_chip));
-    assert!(!is_selected(&t1_chip) && is_and(&t1_chip));
-
-    let not_types_q = format!("{type_0}:* - {type_1}:*");
-    side.sync_query_chips(&analyze_query_chips(&not_types_q));
-    assert!(is_selected(&t0_chip) && !is_not(&t0_chip));
-    assert!(!is_selected(&t1_chip) && is_not(&t1_chip));
-}
-
-#[test]
-fn focus_locks_query_bar_while_keeping_bottom_pane_interactive() {
-    crate::on_gtk_thread(run_focus_locks_query_bar);
-}
-
-fn run_focus_locks_query_bar() {
-    let (ctx, overlay, seen) = setup();
-    let bar = Bar::new(&ctx);
-    let side = Side::new(&ctx);
-    let items_ui = Items::new(&ctx);
-
-    let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    root.append(&bar.header);
-    items_ui.root.set_vexpand(true);
-    root.append(&items_ui.root);
-    root.append(&side.stage);
-    overlay.set_child(Some(&root));
-    let _win = crate::test_window(1000, 620, &overlay);
-
-    let mut query = QueryBar::new("project:selector");
-    query.raw_mode = true;
-    bar.show(&query);
-
-    let mut shelf = StageShelf::default();
-    let stage_id = shelf
-        .push_explicit(Staged::single_tag(parse_tag("status:todo").unwrap()))
-        .unwrap();
-    side.show_stage(&shelf, false);
-
-    let frame = descendants(bar.header.upcast_ref())
-        .into_iter()
-        .find(|w| w.has_css_class("ttql-input-box"))
-        .expect("query bar frame must exist");
-    let mode = frame
-        .prev_sibling()
-        .expect("mode button must precede frame");
-    let view_btn = descendants(items_ui.root.upcast_ref())
-        .into_iter()
-        .find(|w| w.widget_name() == "items-view-toggle")
-        .expect("view button must exist in center pane");
-    let settings_btn = descendants(bar.header.upcast_ref())
-        .into_iter()
-        .find(|w| w.tooltip_text().as_deref() == Some("メニュー・設定"))
-        .expect("settings button must exist");
-    let raw = descendants(&frame)
-        .into_iter()
-        .find_map(|w| w.downcast::<gtk::Entry>().ok())
-        .expect("raw entry must exist");
-
-    assert!(frame.is_sensitive());
-    assert!(mode.is_sensitive());
-    assert!(side.stage.is_sensitive());
-
-    raw.grab_focus();
-    crate::pump_until(Duration::from_millis(100), || {
-        crate::ui::focused_within(&raw)
-    });
-    assert!(crate::ui::focused_within(&raw));
-    ctx.panel
-        .open(&frame, 10.0, 10.0, &gtk::Label::new(Some("Cand")));
-    assert!(ctx.panel.is_open());
-
-    // Entering focus locks query bar & panel, keeps stage active.
-    let item = ctx.db.items("item_kind:file").unwrap()[0].clone();
-    bar.set_locked(true);
-    bar.show(&query);
-    items_ui.show(false, false, &[item], Some(false), None);
-    pump(Duration::from_millis(20));
-
-    assert!(!frame.is_sensitive());
-    assert!(!mode.is_sensitive());
-    assert!(!crate::ui::focused_within(&raw));
-    assert!(!ctx.panel.is_open());
-    assert!(view_btn.is_sensitive());
-    assert!(settings_btn.is_sensitive());
-    assert!(side.stage.is_sensitive());
-
-    drain(&seen);
-    let chips = stage_chip_buttons(&side.stage);
-    assert_eq!(chips.len(), 1);
-    chips[0].emit_clicked();
-    let msgs = drain(&seen);
-    assert!(
-        msgs.iter()
-            .any(|m| matches!(m, Msg::StagedClicked(id) if *id == stage_id)),
-        "{msgs:?}"
-    );
-
-    let blocked = [
-        Msg::ReplaceBlock(0, "status:todo".into()),
-        Msg::DeleteBlock(0),
-        Msg::SelectBlock(0, false),
-        Msg::WrapBlocks,
-        Msg::ToggleRawMode,
-        Msg::UpdateDraft("status:".into()),
-        Msg::CommitDraft,
-        Msg::Dropped(Payload::Query("status:todo".into()), Zone::Query),
-    ];
-    for msg in &blocked {
-        assert!(blocked_by_focus(msg, true), "must block {msg:?}");
-    }
-    let allowed = [
-        Msg::SetQuery("status:todo".into()),
-        Msg::AppendQuery("&".into(), "status:todo".into()),
-        Msg::LeftPane(LeftPaneMsg::SelectHistory(1)),
-        Msg::UndoQuery,
-        Msg::RedoQuery,
-        Msg::StagedClicked(stage_id),
-        Msg::Dropped(Payload::Query("status:todo".into()), Zone::Center),
-        Msg::Dropped(Payload::Query("status:todo".into()), Zone::Stage),
-    ];
-    for msg in &allowed {
-        assert!(!blocked_by_focus(msg, true), "must allow {msg:?}");
-    }
-
-    // Leaving focus unlocks query bar frame and mode toggle.
-    bar.set_locked(false);
-    bar.show(&query);
-    assert!(frame.is_sensitive());
-    assert!(mode.is_sensitive());
 }

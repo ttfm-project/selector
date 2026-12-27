@@ -89,6 +89,42 @@ fn commit_skips_consecutive_duplicate_and_appends() {
 }
 
 #[test]
+fn append_preserves_concurrent_writes_and_recovers_after_truncation() {
+    let dir = temp_home("hist-concurrent");
+    let path = dir.join(HISTORY_FILE);
+    let mut store = HistoryStore::open_tail(dir.to_path_buf(), 10).unwrap();
+    store.append("a:1").unwrap();
+
+    // Simulate another process appending after `store` recorded end_offset.
+    let mut existing = saved(&dir);
+    existing.push_str("other:proc");
+    fs::write(&path, existing).unwrap();
+
+    store.append("b:2").unwrap();
+    assert_eq!(saved(&dir), "a:1\nother:proc\nb:2\n");
+
+    // Simulate external truncation/deletion.
+    fs::remove_file(&path).unwrap();
+    store.append("c:3").unwrap();
+    assert_eq!(saved(&dir), "c:3\n");
+}
+
+#[test]
+fn query_bar_submit_keeps_query_and_records_warning_on_write_failure() {
+    let dir = temp_home("hist-write-fail");
+    let store = HistoryStore::open_tail(dir.to_path_buf(), 10).unwrap();
+    let mut bar = QueryBar::with_history(store, STAR_QUERY).unwrap();
+    let path = dir.join(HISTORY_FILE);
+    fs::remove_file(&path).unwrap();
+    fs::create_dir_all(&path).unwrap();
+
+    assert!(bar.submit("status:todo").unwrap());
+    assert_eq!(bar.committed, "status:todo");
+    assert!(bar.take_history_warning().is_some());
+    assert!(bar.take_history_warning().is_none());
+}
+
+#[test]
 fn open_tail_handles_read_only_file_and_sanitizes_newlines() {
     let dir = temp_home("hist-ro");
     let path = dir.join(HISTORY_FILE);

@@ -180,11 +180,11 @@ fn run_left_pane_headers_and_focus() {
     assert!(!header_label_visible(&pin_hdr));
 
     hist_hdr.emit_clicked();
-    pump(Duration::from_millis(30));
+    pump_once();
     assert!(hist_hdr.has_css_class("left-pane-header-focused"));
     assert!(pane.root.width() <= 56);
     hist_hdr.emit_clicked();
-    pump(Duration::from_millis(30));
+    pump_once();
     assert!(!hist_hdr.has_css_class("left-pane-header-focused"));
 
     let toggle = header_btn(&pane, "left-pane-toggle");
@@ -214,7 +214,7 @@ fn run_left_pane_headers_and_focus() {
 
     let no_pin = seed_store(0, 8);
     pane.show(&no_pin, &query);
-    pump(Duration::from_millis(30));
+    pump_once();
     assert!(gtk::prelude::WidgetExt::is_visible(&pin_hdr));
     assert!(has_drop_target(pin_hdr.upcast_ref()));
     pin_hdr.emit_clicked();
@@ -223,7 +223,7 @@ fn run_left_pane_headers_and_focus() {
 
     let before_hide = total_rows(&pane);
     pane.set_show_headers(false);
-    pump(Duration::from_millis(30));
+    pump_once();
     assert_headers_visible(&pane, false);
     assert_eq!(visible_sep_count(&middle), 1);
     assert!(total_rows(&pane) > before_hide);
@@ -290,7 +290,7 @@ fn run_middle_click_and_area_menu() {
     let favorites = named(&pane.root, "left-pane-favorites");
     let row = children(&favorites).into_iter().next().unwrap();
     emit_secondary_press(&row);
-    pump(Duration::from_millis(30));
+    pump_layout();
     assert!(ctx.panel.is_open());
     let card = children(overlay.upcast_ref())
         .into_iter()
@@ -371,7 +371,7 @@ fn run_left_pane_separator_drag() {
 
     let base = area_counts(&pane);
     pane.toggle_focus(PaneArea::History);
-    pump(Duration::from_millis(40));
+    pump_layout();
     let hist_hdr = header_btn(&pane, "left-pane-header-history");
     assert!(hist_hdr.has_css_class("left-pane-header-focused"));
     let focused_counts = area_counts(&pane);
@@ -440,7 +440,7 @@ fn run_left_pane_separator_drag() {
     assert_eq!(area_counts(&pane), base);
 
     pane.set_show_headers(false);
-    pump(Duration::from_millis(30));
+    pump_layout();
     let hidden_base = area_counts(&pane);
     let bottom = named(&pane.root, "left-pane-sep-bottom");
     let (bx, by) = sep_center_in_scroller(&scroller, &bottom);
@@ -450,21 +450,21 @@ fn run_left_pane_separator_drag() {
 
     pane.set_show_headers(true);
     pane.show(&seed_store(0, 8), &query);
-    pump(Duration::from_millis(30));
+    pump_layout();
     let (fx, fy) = sep_center_in_scroller(&scroller, fav_hdr.upcast_ref());
     drag.emit_by_name::<()>("drag-begin", &[&fx, &fy]);
     assert_header_drag_dirs(&pane, (false, false), (false, false));
     drag.emit_by_name::<()>("drag-end", &[&0.0f64, &0.0f64]);
 
     pane.show(&seed_store(1, 8), &query);
-    pump(Duration::from_millis(30));
+    pump_layout();
     let (fx, fy) = sep_center_in_scroller(&scroller, fav_hdr.upcast_ref());
     drag.emit_by_name::<()>("drag-begin", &[&fx, &fy]);
     assert_header_drag_dirs(&pane, (false, false), (false, false));
     drag.emit_by_name::<()>("drag-end", &[&0.0f64, &0.0f64]);
 
     pane.show(&seed_store(0, 1), &query);
-    pump(Duration::from_millis(30));
+    pump_layout();
     let (hx, hy) = sep_center_in_scroller(&scroller, hist_hdr.upcast_ref());
     drag.emit_by_name::<()>("drag-begin", &[&hx, &hy]);
     assert_header_drag_dirs(&pane, (false, false), (false, false));
@@ -597,7 +597,7 @@ fn assert_pin_set_header_menu(
     want_delete: bool,
 ) {
     emit_secondary_press(pin_hdr.upcast_ref());
-    pump(Duration::from_millis(30));
+    pump_once();
     assert!(ctx.panel.is_open());
     let items = panel_menu_items(overlay);
     assert_eq!(
@@ -644,7 +644,7 @@ fn run_pin_sets_switching() {
 
     seed_overlapping_pin_sets(&mut store);
     pane.show(&store, &query);
-    pump(Duration::from_millis(30));
+    pump_once();
 
     let prev = header_btn(&pane, "left-pane-pin-set-prev");
     let next = header_btn(&pane, "left-pane-pin-set-next");
@@ -663,7 +663,7 @@ fn run_pin_sets_switching() {
 
     store.select_pin_set(1).unwrap();
     pane.show(&store, &query);
-    pump(Duration::from_millis(30));
+    pump_once();
     assert_arrow_state(&pane, true, true);
     assert_eq!(fav_queries(&pane, "left-pane-pinned"), ["a:1"]);
     assert_eq!(fav_queries(&pane, "left-pane-favorites"), ["b:2", "c:3"]);
@@ -681,7 +681,7 @@ fn run_pin_sets_switching() {
     assert!(pin_hdr.has_css_class("left-pane-header-focused"));
     store.select_pin_set(2).unwrap();
     pane.show(&store, &query);
-    pump(Duration::from_millis(30));
+    pump_once();
     assert!(!pin_hdr.has_css_class("left-pane-header-focused"));
     assert!(gtk::prelude::WidgetExt::is_visible(&pin_hdr));
     assert!(has_drop_target(pin_hdr.upcast_ref()));
@@ -706,11 +706,11 @@ fn run_pin_sets_switching() {
     store.select_pin_set(1).unwrap();
     pane.set_show_headers(false);
     pane.show(&store, &query);
-    pump(Duration::from_millis(30));
+    pump_once();
     let pinned_box = named(&pane.root, "left-pane-pinned");
     let row = children(&pinned_box).into_iter().next().unwrap();
     emit_secondary_press(&row);
-    pump(Duration::from_millis(30));
+    pump_once();
     let items = panel_menu_items(&overlay);
     assert!(has_menu_item(&items, "ピン留め", Some(true)));
     assert!(has_menu_item(&items, "✓ ピン留め2", Some(false)));
@@ -808,7 +808,7 @@ fn run_pin_set_rename_and_icon() {
     store.create_pin_set().unwrap();
     store.select_pin_set(0).unwrap();
     pane.show(&store, &query);
-    pump(Duration::from_millis(20));
+    pump_once();
     let next = header_btn(&pane, "left-pane-pin-set-next");
     assert!(gtk::prelude::WidgetExt::is_visible(&next));
 
@@ -841,7 +841,7 @@ fn run_pin_set_rename_and_icon() {
     verify_pin_set_picker_parts(&ctx, &seen, &icons[..1]);
 
     pane.open_pin_set_icon_picker();
-    pump(Duration::from_millis(30));
+    pump_once();
     assert!(ctx.panel.is_open());
     ctx.panel.close();
 
@@ -849,20 +849,20 @@ fn run_pin_set_rename_and_icon() {
     pane.begin_rename_pin_set();
     assert!(!gtk::prelude::WidgetExt::is_visible(&entry));
     pane.open_pin_set_icon_picker();
-    pump(Duration::from_millis(30));
+    pump_once();
     assert!(ctx.panel.is_open());
     ctx.panel.close();
     pane.set_show_headers(true);
 
     store.set_pin_set_theme_icon(0, &theme_icon).unwrap();
     pane.show(&store, &query);
-    pump(Duration::from_millis(30));
+    pump_once();
     assert_eq!(header_title_text(&pin_hdr), "仕事");
     assert_eq!(header_icon_text(&pin_hdr), theme_icon);
 
     store.set_pin_set_symbol(0, "🔥").unwrap();
     pane.show(&store, &query);
-    pump(Duration::from_millis(30));
+    pump_once();
     assert_eq!(header_icon_text(&pin_hdr), "🔥");
     let resolved = store.resolve_pin_set_icon(0, |_| false);
     assert_eq!(resolved, PinSetIcon::Symbol("🔥".to_string()));

@@ -100,6 +100,9 @@ pub fn parse_utc_timestamp(raw: &str) -> Option<i64> {
         return None;
     }
     let days = days_from_civil(y, m, d);
+    if civil_from_days(days) != (y, m, d) {
+        return None;
+    }
     Some(days * SECONDS_PER_DAY + hour * 3600 + min * 60 + sec)
 }
 
@@ -338,5 +341,13 @@ mod tests {
                 new_updated_at: None,
             })
         );
+    }
+
+    #[test]
+    fn parse_utc_timestamp_rejects_nonexistent_calendar_dates() {
+        assert!(parse_utc_timestamp("2024-02-29T00:00:00Z").is_some());
+        assert_eq!(parse_utc_timestamp("2023-02-29T00:00:00Z"), None);
+        assert_eq!(parse_utc_timestamp("2024-02-31T00:00:00Z"), None);
+        assert_eq!(parse_utc_timestamp("2024-04-31T00:00:00Z"), None);
     }
 }

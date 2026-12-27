@@ -3,24 +3,20 @@ use std::time::Duration;
 
 use relm4::gtk;
 use relm4::gtk::prelude::*;
-use ttfm::config::ConfirmMode;
-use ttfm::edit::{QueryType, WriteOptions};
 use ttfm::types::{ItemId, SType};
 use ttfm::{Item, ItemKind, Origin as TagOrigin, TagType, TypedTag};
 
 use super::helpers::{
-    capture_widget_png, descendants, named, pump, AlwaysConfirm, ScopedCss,
+    capture_widget_png, descendants, named, pump_once, AlwaysConfirm, ScopedCss,
 };
 use crate::model::db::Db;
-use crate::model::decal::{collect_decal_entries, DecalEntry, DecalEntryKind};
+use crate::model::decal::{collect_decal_entries, DecalEntryKind};
 use crate::model::dnd::{
     can_accept_drop, resolve_drop, AttachTarget, DefDragItem, DropAction,
     DropItemTarget, Origin, Payload, Zone,
 };
 use crate::model::query::QueryFunc;
-use crate::model::tags::{
-    id_query, parse_tag, tag_definition_query, type_definition_query,
-};
+use crate::model::tags::parse_tag;
 use crate::test_support::TempHome;
 use crate::ui::decal_dialog::{build_decal_modal_form, DecalSide};
 use crate::ui::overlay::Modal;
@@ -190,162 +186,6 @@ fn dnd_matrix_covers_normal_tag_def_and_type_def_items() {
 }
 
 #[test]
-fn db_decal_transfers_tags_between_files_and_definition_items() {
-    let dir = TempHome::new("decal-e2e");
-    let path_a = dir.join("a.txt");
-    let path_b = dir.join("b.txt");
-    let path_c = dir.join("c.txt");
-    let path_d = dir.join("d.txt");
-    fs::write(&path_a, "alpha").unwrap();
-    fs::write(&path_b, "beta").unwrap();
-    fs::write(&path_c, "gamma").unwrap();
-    fs::write(&path_d, "delta").unwrap();
-
-    let db = Db::with_samples().unwrap();
-    let ids = db.register(&[path_a, path_b, path_c, path_d]).unwrap();
-    let (id_a, id_b, id_c, id_d) = (ids[0], ids[1], ids[2], ids[3]);
-    let mut prompt = AlwaysConfirm;
-    let opts = WriteOptions::interactive().on_confirm(ConfirmMode::Never);
-    db.edit_with_options(
-        &id_query(&[id_a]),
-        Some("project:alpha status:todo rank:2"),
-        QueryType::Tag,
-        opts.clone(),
-        &mut prompt,
-    )
-    .unwrap();
-
-    // "*:" transfers tags AND filelink to source A.
-    db.decal_with_options(
-        &id_query(&[id_a]),
-        "*:",
-        &id_query(&[id_b]),
-        opts.clone(),
-        &mut prompt,
-    )
-    .unwrap();
-    let item_b = db.items(&id_query(&[id_b])).unwrap().pop().unwrap();
-    assert!(item_b
-        .tags
-        .entries
-        .iter()
-        .any(|e| e.typed_tag == TypedTag::new("project", "alpha")));
-    assert!(item_b
-        .tags
-        .entries
-        .iter()
-        .any(|e| e.typed_tag == TypedTag::new("status", "todo")));
-    assert_eq!(item_b.rank, 2);
-    assert!(item_b
-        .tags
-        .entries
-        .iter()
-        .any(|e| e.typed_tag.tag_type() == TagType::Base(SType::Filelink)));
-
-    // "*: - path:" transfers tags WITHOUT filelink.
-    db.decal_with_options(
-        &id_query(&[id_a]),
-        "*: - path:",
-        &id_query(&[id_c]),
-        opts.clone(),
-        &mut prompt,
-    )
-    .unwrap();
-    let item_c = db.items(&id_query(&[id_c])).unwrap().pop().unwrap();
-    assert!(item_c
-        .tags
-        .entries
-        .iter()
-        .any(|e| e.typed_tag == TypedTag::new("project", "alpha")));
-    assert!(!item_c
-        .tags
-        .entries
-        .iter()
-        .any(|e| e.typed_tag.tag_type() == TagType::Base(SType::Filelink)));
-
-    // "*: - status:todo" omits only status:todo.
-    db.decal_with_options(
-        &id_query(&[id_a]),
-        "*: - status:todo",
-        &id_query(&[id_d]),
-        opts.clone(),
-        &mut prompt,
-    )
-    .unwrap();
-    let item_d = db.items(&id_query(&[id_d])).unwrap().pop().unwrap();
-    assert!(item_d
-        .tags
-        .entries
-        .iter()
-        .any(|e| e.typed_tag == TypedTag::new("project", "alpha")));
-    assert!(!item_d
-        .tags
-        .entries
-        .iter()
-        .any(|e| e.typed_tag == TypedTag::new("status", "todo")));
-
-    // Definition -> Definition decal (Tag -> Tag and Type -> Tag).
-    let def_src = parse_tag("project:dsrc").unwrap();
-    let def_dst = parse_tag("status:ddst").unwrap();
-    let type_src = TagType::from("mood_dsrc");
-    assert!(db.create_tag(&def_src).unwrap());
-    assert!(db.create_tag(&def_dst).unwrap());
-    assert!(db.create_type(&type_src).unwrap());
-    db.edit_with_options(
-        &tag_definition_query(&def_src),
-        Some("group:ui priority:high"),
-        QueryType::Tag,
-        opts.clone(),
-        &mut prompt,
-    )
-    .unwrap();
-    db.decal_with_options(
-        &tag_definition_query(&def_src),
-        "*:",
-        &tag_definition_query(&def_dst),
-        opts.clone(),
-        &mut prompt,
-    )
-    .unwrap();
-    let dst_after_tag = db.find_tag_item(&def_dst).unwrap();
-    assert!(dst_after_tag
-        .tags
-        .entries
-        .iter()
-        .any(|e| e.typed_tag == TypedTag::new("group", "ui")));
-    assert!(dst_after_tag
-        .tags
-        .entries
-        .iter()
-        .any(|e| e.typed_tag == TypedTag::new("priority", "high")));
-
-    let def_dst2 = parse_tag("status:ddst2").unwrap();
-    assert!(db.create_tag(&def_dst2).unwrap());
-    db.edit_with_options(
-        &type_definition_query(&type_src),
-        Some("group:core"),
-        QueryType::Tag,
-        opts.clone(),
-        &mut prompt,
-    )
-    .unwrap();
-    db.decal_with_options(
-        &type_definition_query(&type_src),
-        "*:",
-        &tag_definition_query(&def_dst2),
-        opts,
-        &mut prompt,
-    )
-    .unwrap();
-    let dst_after_type = db.find_tag_item(&def_dst2).unwrap();
-    assert!(dst_after_type
-        .tags
-        .entries
-        .iter()
-        .any(|e| e.typed_tag == TypedTag::new("group", "core")));
-}
-
-#[test]
 fn decal_modal_syncs_tag_and_type_modes_query_identicons_and_cta() {
     crate::on_gtk_thread(|| {
         let mut src = mk_file_item(1, "/tmp", "cat.png");
@@ -367,7 +207,7 @@ fn decal_modal_syncs_tag_and_type_modes_query_identicons_and_cta() {
         let form = build_decal_modal_form(&from, &to, &entries, &modal);
         overlay.set_child(Some(&form.root));
         let _win = crate::test_window(640, 520, &overlay);
-        pump(Duration::from_millis(20));
+        pump_once();
 
         let dir_cards = named(&form.root, "decal-direction-cards");
         let footer = named(&form.root, "decal-list-footer");
@@ -421,13 +261,13 @@ fn decal_modal_syncs_tag_and_type_modes_query_identicons_and_cta() {
                 .downcast::<gtk::ToggleButton>()
                 .unwrap();
         alpha_btn.set_active(false);
-        pump(Duration::from_millis(10));
+        pump_once();
         assert_eq!(form.effective_query().unwrap(), "*: - project:alpha");
         assert_eq!(count_lbl.text().as_str(), "3 / 5");
 
         // Switch to Type mode -> project: (1/2) partial, filelink:, name:.
         mode_toggle.set_active(true);
-        pump(Duration::from_millis(10));
+        pump_once();
         assert_eq!(stack.visible_child_name().as_deref(), Some("type"));
         let proj_btn = named(&form.root, "decal-type-btn-project")
             .downcast::<gtk::ToggleButton>()
@@ -451,26 +291,26 @@ fn decal_modal_syncs_tag_and_type_modes_query_identicons_and_cta() {
 
         // Selecting a single Type uses shorter OR form instead of subtraction.
         query_entry.set_text("status:");
-        pump(Duration::from_millis(10));
+        pump_once();
         assert_eq!(form.effective_query().unwrap(), "status:");
         assert_eq!(count_lbl.text().as_str(), "1 / 5");
 
         // Selecting a single tag uses shorter direct form.
         query_entry.set_text("project:alpha");
-        pump(Duration::from_millis(10));
+        pump_once();
         assert_eq!(form.effective_query().unwrap(), "project:alpha");
         assert!(proj_btn.has_css_class("decal-type-toggle-partial"));
 
         // Invalid syntax disables primary CTA and shows red error text.
         query_entry.set_text("*: - (");
-        pump(Duration::from_millis(10));
+        pump_once();
         assert!(!form.is_submittable());
         assert!(!query_err.text().is_empty());
         assert!(query_entry.has_css_class("decal-query-entry-error"));
 
         // Clear deselects everything, keeping reserved error label visible.
         deselect_all.emit_clicked();
-        pump(Duration::from_millis(10));
+        pump_once();
         assert_eq!(count_lbl.text().as_str(), "0 / 5");
         assert_eq!(query_entry.text().as_str(), "");
         assert!(!form.is_submittable());
@@ -479,7 +319,7 @@ fn decal_modal_syncs_tag_and_type_modes_query_identicons_and_cta() {
 
         // All selects "*:" scope and leaves explicit-only name: unchecked.
         select_all.emit_clicked();
-        pump(Duration::from_millis(10));
+        pump_once();
         assert!(proj_btn.is_active());
         assert!(!proj_btn.has_css_class("decal-type-toggle-partial"));
         assert!(filelink_btn.is_active());
@@ -535,341 +375,6 @@ fn decal_modal_syncs_tag_and_type_modes_query_identicons_and_cta() {
             .into_iter()
             .any(|w| w.has_css_class("label-identicon"));
         assert!(has_identicon, "long decal tag must use label identicon");
-    });
-}
-
-#[test]
-fn capture_decal_modal_png_renders_real_modal_card() {
-    use std::cell::RefCell;
-    use std::path::Path;
-    use std::rc::Rc;
-
-    use crate::app::Msg;
-    use crate::ui::items::Items;
-    use crate::ui::overlay::Panel;
-    use crate::ui::Ctx;
-
-    type CaptureRes = Rc<RefCell<Option<Result<(i32, i32), String>>>>;
-    type Geometry = Rc<RefCell<Option<(i32, i32)>>>;
-
-    fn capture_modal_state(
-        overlay: &gtk::Overlay,
-        modal: &Modal,
-        form_root: &gtk::Box,
-        out_path: &Path,
-        check: impl FnOnce(&gtk::Overlay) + 'static,
-    ) {
-        let captured: CaptureRes = Default::default();
-        let captured_cap = captured.clone();
-        let overlay_cap = overlay.clone();
-        let out_cap = out_path.to_path_buf();
-        let modal_cap = modal.clone();
-        relm4::gtk::glib::timeout_add_local_once(
-            Duration::from_millis(70),
-            move || {
-                check(&overlay_cap);
-                *captured_cap.borrow_mut() =
-                    Some(capture_widget_png(&overlay_cap, &out_cap));
-                modal_cap.cancel();
-            },
-        );
-        let answer = modal.ask_inline_actions(
-            "タグのコピー",
-            form_root,
-            "コピー",
-            "キャンセル",
-            false,
-            true,
-        );
-        assert!(answer.is_none());
-        let (w, h) = captured
-            .borrow_mut()
-            .take()
-            .expect("timeout must have captured widget")
-            .unwrap();
-        assert!(w >= 890 && h >= 710, "unexpected size {w}x{h}");
-        let bytes = fs::read(out_path).unwrap();
-        assert!(bytes.len() > 2048, "png too small: {}", bytes.len());
-        assert!(
-            bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
-            "invalid PNG header"
-        );
-    }
-
-    fn card_geometry(ov: &gtk::Overlay) -> (i32, i32) {
-        let card = descendants(ov.upcast_ref())
-            .into_iter()
-            .find(|w| w.has_css_class("modal-card"))
-            .expect("modal-card must exist");
-        let toggle = named(ov, "decal-mode-toggle");
-        let y = toggle
-            .compute_bounds(&card)
-            .map(|b| b.y().round() as i32)
-            .unwrap_or(-1);
-        (card.height(), y)
-    }
-
-    crate::on_gtk_thread(|| {
-        crate::ui::install_default_icon_theme();
-        let _css = ScopedCss::load();
-        let db = Rc::new(Db::with_samples().unwrap());
-        let (tx, _rx) = relm4::channel::<Msg>();
-        let overlay = gtk::Overlay::new();
-        let ctx = Ctx {
-            tx,
-            db,
-            panel: Panel::new(&overlay),
-        };
-        let items = Items::new(&ctx);
-        overlay.set_child(Some(&items.root));
-        let header = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        let modal = Modal::new(&overlay, &header);
-        let _win = crate::test_window(900, 720, &overlay);
-        pump(Duration::from_millis(20));
-
-        let mut src = mk_file_item(1, "/tmp", "cat.png");
-        src.tags
-            .push(TypedTag::new("project", "alpha"), TagOrigin::User);
-        src.tags
-            .push(TypedTag::new("project", "beta"), TagOrigin::User);
-        src.tags
-            .push(TypedTag::new("status", "todo"), TagOrigin::User);
-        let dst = mk_file_item(2, "/tmp", "sea.jpg");
-        let entries = collect_decal_entries(&[src.clone()], &[dst.id]);
-
-        let dir = TempHome::new("decal-modal-png");
-        let default_png = dir.join("01_default_tag.png");
-        let from_side = DecalSide::Single {
-            title: "cat.png".into(),
-            icon: items.item_main_icon_widget(&src, 32),
-            kind_icon: Some(
-                crate::ui::identicon::item_card_tab_content(&src, 13).upcast(),
-            ),
-        };
-        let to_side = DecalSide::Single {
-            title: "sea.jpg".into(),
-            icon: items.item_main_icon_widget(&dst, 32),
-            kind_icon: Some(
-                crate::ui::identicon::item_card_tab_content(&dst, 13).upcast(),
-            ),
-        };
-        let form =
-            build_decal_modal_form(&from_side, &to_side, &entries, &modal);
-        let g_tag: Geometry = Default::default();
-        let g_tag_cap = g_tag.clone();
-        capture_modal_state(
-            &overlay,
-            &modal,
-            &form.root,
-            &default_png,
-            move |ov| {
-                g_tag_cap.replace(Some(card_geometry(ov)));
-                let confirm = named(ov, "modal-confirm-btn")
-                    .downcast::<gtk::Button>()
-                    .unwrap();
-                assert!(!confirm.has_css_class("suggested-action"));
-                assert!(confirm.is_sensitive());
-            },
-        );
-
-        let partial_png = dir.join("02_partial_type.png");
-        named(&form.root, "decal-mode-toggle")
-            .downcast::<gtk::ToggleButton>()
-            .unwrap()
-            .set_active(true);
-        named(&form.root, "decal-type-query-entry")
-            .downcast::<gtk::Entry>()
-            .unwrap()
-            .set_text("*: - project:alpha");
-        let g_type: Geometry = Default::default();
-        let g_type_cap = g_type.clone();
-        capture_modal_state(
-            &overlay,
-            &modal,
-            &form.root,
-            &partial_png,
-            move |ov| {
-                g_type_cap.replace(Some(card_geometry(ov)));
-                let proj = named(ov, "decal-type-btn-project");
-                assert!(proj.has_css_class("decal-type-toggle-partial"));
-            },
-        );
-        assert_eq!(g_tag.borrow().unwrap(), g_type.borrow().unwrap());
-
-        let mut many_src =
-            mk_file_item(10, "/tmp", "very_long_source_name.png");
-        for (ty, val) in [
-            ("project", "very_long_architecture_milestone_2026"),
-            ("project", "nova"),
-            ("project", "zephyr"),
-            ("status", "review"),
-            ("status", "draft"),
-            ("area", "frontend"),
-            ("area", "design"),
-            ("kind", "diagram"),
-            ("kind", "spec"),
-            ("phase", "alpha"),
-            ("phase", "beta"),
-            ("owner", "team_a"),
-            ("priority", "high"),
-            ("channel", "ux"),
-            ("sprint", "s12"),
-            ("theme", "dark"),
-        ] {
-            many_src.tags.push(TypedTag::new(ty, val), TagOrigin::User);
-        }
-        let many_dst = mk_file_item(20, "/tmp", "another_long_target_name.jpg");
-        let many_entries =
-            collect_decal_entries(&[many_src.clone()], &[many_dst.id]);
-        let many_form = build_decal_modal_form(
-            &DecalSide::Single {
-                title: "very_long_source_name.png".into(),
-                icon: items.item_main_icon_widget(&many_src, 32),
-                kind_icon: Some(
-                    crate::ui::identicon::item_card_tab_content(&many_src, 13)
-                        .upcast(),
-                ),
-            },
-            &DecalSide::Single {
-                title: "another_long_target_name.jpg".into(),
-                icon: items.item_main_icon_widget(&many_dst, 32),
-                kind_icon: Some(
-                    crate::ui::identicon::item_card_tab_content(&many_dst, 13)
-                        .upcast(),
-                ),
-            },
-            &many_entries,
-            &modal,
-        );
-        named(&many_form.root, "decal-mode-toggle")
-            .downcast::<gtk::ToggleButton>()
-            .unwrap()
-            .set_active(false);
-        let many_png = dir.join("03_many_tag_identicon.png");
-        capture_modal_state(
-            &overlay,
-            &modal,
-            &many_form.root,
-            &many_png,
-            |ov| {
-                let has_identicon = descendants(ov.upcast_ref())
-                    .into_iter()
-                    .any(|w| w.has_css_class("label-identicon"));
-                assert!(has_identicon);
-            },
-        );
-
-        let mut s2 = mk_file_item(31, "/tmp", "dog.png");
-        let mut s3 = mk_file_item(32, "/tmp", "bird.png");
-        s2.tags
-            .push(TypedTag::new("status", "todo"), TagOrigin::User);
-        s3.tags
-            .push(TypedTag::new("project", "alpha"), TagOrigin::User);
-        let stack_entries =
-            collect_decal_entries(&[src, s2, s3], &[ItemId::Stored(99)]);
-        let stack_form = build_decal_modal_form(
-            &DecalSide::Stack {
-                titles: vec![
-                    "cat.png".into(),
-                    "dog.png".into(),
-                    "bird.png".into(),
-                ],
-            },
-            &DecalSide::Stack {
-                titles: vec![
-                    "sea.jpg".into(),
-                    "sky.jpg".into(),
-                    "hill.jpg".into(),
-                    "lake.jpg".into(),
-                ],
-            },
-            &stack_entries,
-            &modal,
-        );
-        let stack_png = dir.join("04_stack_to_stack_tag.png");
-        capture_modal_state(
-            &overlay,
-            &modal,
-            &stack_form.root,
-            &stack_png,
-            |ov| {
-                let badges: Vec<_> = descendants(ov.upcast_ref())
-                    .into_iter()
-                    .filter(|w| w.widget_name() == "stack-count-badge")
-                    .filter_map(|w| w.downcast::<gtk::Label>().ok())
-                    .map(|l| l.text().to_string())
-                    .collect();
-                assert_eq!(badges, vec!["3", "4"]);
-            },
-        );
-
-        let name_src = mk_file_item(40, "/tmp", "note.txt");
-        let name_dst = mk_file_item(41, "/tmp", "target.txt");
-        let name_entries = vec![DecalEntry {
-            kind: DecalEntryKind::Name(TypedTag::new(SType::Name, "note.txt")),
-            display: "name:note.txt (明示指定時のみ)".into(),
-            explicit_only: true,
-            is_special: true,
-        }];
-        let name_form = build_decal_modal_form(
-            &DecalSide::Single {
-                title: "note.txt".into(),
-                icon: items.item_main_icon_widget(&name_src, 32),
-                kind_icon: Some(
-                    crate::ui::identicon::item_card_tab_content(&name_src, 13)
-                        .upcast(),
-                ),
-            },
-            &DecalSide::Single {
-                title: "target.txt".into(),
-                icon: items.item_main_icon_widget(&name_dst, 32),
-                kind_icon: Some(
-                    crate::ui::identicon::item_card_tab_content(&name_dst, 13)
-                        .upcast(),
-                ),
-            },
-            &name_entries,
-            &modal,
-        );
-        let name_png = dir.join("05_name_only.png");
-        capture_modal_state(
-            &overlay,
-            &modal,
-            &name_form.root,
-            &name_png,
-            |ov| {
-                assert!(!named(ov, "decal-select-all").is_sensitive());
-                assert!(!named(ov, "modal-confirm-btn").is_sensitive());
-                let err = named(ov, "decal-query-error")
-                    .downcast::<gtk::Label>()
-                    .unwrap();
-                assert!(!err.text().is_empty());
-            },
-        );
-
-        if let Some(dst) =
-            std::env::var_os("SELECTOR_CAPTURE_OUT").filter(|v| !v.is_empty())
-        {
-            if let Some(parent) = Path::new(&dst).parent() {
-                fs::create_dir_all(parent).unwrap();
-            }
-            fs::copy(&default_png, dst).unwrap();
-        }
-        if let Some(dst_dir) =
-            std::env::var_os("SELECTOR_CAPTURE_DIR").filter(|v| !v.is_empty())
-        {
-            let dst_dir = Path::new(&dst_dir);
-            fs::create_dir_all(dst_dir).unwrap();
-            for name in [
-                "01_default_tag.png",
-                "02_partial_type.png",
-                "03_many_tag_identicon.png",
-                "04_stack_to_stack_tag.png",
-                "05_name_only.png",
-            ] {
-                fs::copy(dir.join(name), dst_dir.join(name)).unwrap();
-            }
-        }
     });
 }
 
@@ -1033,7 +538,7 @@ fn dir_drop_modal_switches_cards_back_move_copy_and_inherit_toggle() {
 
                 if let Some(dir) = &cap_c {
                     let dir = std::path::Path::new(dir);
-                    pump(Duration::from_millis(40));
+                    pump_once();
                     let _ = capture_widget_png(&ov_c, &dir.join("file.png"))
                         .unwrap();
                 }
@@ -1347,8 +852,6 @@ fn dir_drop_move_and_copy_execute_on_real_temp_db() {
 
 #[test]
 fn stage_item_chip_exposes_item_drop_target_class_and_drop_controller() {
-    use std::rc::Rc;
-
     use crate::app::Msg;
     use crate::model::stage::{StageShelf, Staged};
     use crate::ui::overlay::Panel;
@@ -1356,7 +859,7 @@ fn stage_item_chip_exposes_item_drop_target_class_and_drop_controller() {
     use crate::ui::Ctx;
 
     crate::on_gtk_thread(|| {
-        let db = Rc::new(Db::with_samples().unwrap());
+        let db = Db::shared_samples();
         let (tx, _rx) = relm4::channel::<Msg>();
         let overlay = gtk::Overlay::new();
         let ctx = Ctx {

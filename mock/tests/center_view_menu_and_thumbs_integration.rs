@@ -10,7 +10,9 @@ use relm4::gtk::prelude::*;
 use ttfm::types::{ItemId, SType};
 use ttfm::{Item, ItemKind, Origin, TypedTag};
 
-use super::helpers::{descendants, drain, has_named, listen, named, pump};
+use super::helpers::{
+    descendants, drain, has_named, listen, named, pump_layout, pump_once,
+};
 use crate::app::{LeftPaneMsg, Msg};
 use crate::model::db::Db;
 use crate::model::favorites::FavoritesStore;
@@ -129,7 +131,7 @@ fn header_bar_omits_view_toggle_and_center_menu_controls_view_and_sizes() {
         let (items, ov, seen, _) = setup_items();
         let _win = crate::test_window(900, 620, &ov);
         items.show(false, false, &[], None, None);
-        pump(Duration::from_millis(20));
+        pump_layout();
 
         let menu = named(&items.root, "items-view-menu");
         let badge = named(&items.root, "items-size-badge");
@@ -185,7 +187,7 @@ fn header_bar_omits_view_toggle_and_center_menu_controls_view_and_sizes() {
         let adj = slider.adjustment();
         assert_eq!(adj.upper() as usize, 8);
         slider.set_value(8.0);
-        pump(Duration::from_millis(60));
+        pump_once();
         let msgs = drain(&seen);
         assert!(msgs
             .iter()
@@ -205,7 +207,7 @@ fn header_bar_omits_view_toggle_and_center_menu_controls_view_and_sizes() {
         items.set_grid_size(CardSize::Thumb2);
         items.set_list_size(CardSize::IconMedium);
         items.show(true, false, &[], None, None);
-        pump(Duration::from_millis(40));
+        pump_layout();
         assert_eq!(slider.adjustment().upper() as usize, 7);
         assert_eq!(slider.value() as usize, 1);
         assert_eq!(icon.icon_name().as_deref(), Some("user-home-symbolic"));
@@ -229,7 +231,7 @@ fn header_bar_omits_view_toggle_and_center_menu_controls_view_and_sizes() {
             .any(|m| matches!(m, Msg::SetListCardSize(CardSize::Thumb4))));
 
         items.show(false, false, &[], None, None);
-        pump(Duration::from_millis(20));
+        pump_layout();
         assert_eq!(slider.adjustment().upper() as usize, 8);
         assert_eq!(slider.value() as usize, 7);
         assert_eq!(
@@ -302,7 +304,7 @@ fn view_menu_toggles_manually_at_fixed_right_position_without_overlap() {
         res.truncate(100);
         items.set_items(&res, false);
         items.show(false, false, &[], None, None);
-        pump(Duration::from_millis(30));
+        pump_once();
 
         let menu = named(&items.root, "items-view-menu");
         let controls = named(&items.root, "items-view-menu-controls");
@@ -338,7 +340,7 @@ fn view_menu_toggles_manually_at_fixed_right_position_without_overlap() {
             vadj.page_size()
         );
         vadj.set_value(120.0);
-        pump(Duration::from_millis(40));
+        pump_once();
         assert!(controls.is_visible(), "scroll must not auto-collapse bar");
 
         assert!(
@@ -482,7 +484,7 @@ fn card_tag_icons_follow_size_limits_and_sync_with_favorites() {
         items.set_items(std::slice::from_ref(&item), false);
         items.set_grid_size(CardSize::IconLarge);
         items.show(false, false, &[], None, None);
-        pump(Duration::from_millis(30));
+        pump_once();
 
         let card = find_card(&items.root, item.id);
         assert!(has_named(&card, "card-tag-divider"));
@@ -502,7 +504,7 @@ fn card_tag_icons_follow_size_limits_and_sync_with_favorites() {
         let mut favs = FavoritesStore::load(dir.to_path_buf()).unwrap();
         favs.set_query_symbol("status:todo", "🚀").unwrap();
         items.set_favorites(&favs);
-        pump(Duration::from_millis(20));
+        pump_once();
         let card = find_card(&items.root, item.id);
         let icons = find_class(&card, "card-tag-icon");
         let labels: Vec<String> = descendants(&icons[0])
@@ -513,18 +515,18 @@ fn card_tag_icons_follow_size_limits_and_sync_with_favorites() {
         assert!(labels.contains(&"🚀".to_string()));
 
         items.set_grid_size(CardSize::IconMedium);
-        pump(Duration::from_millis(20));
+        pump_once();
         let card = find_card(&items.root, item.id);
         assert_eq!(find_class(&card, "card-tag-icon").len(), 2);
 
         items.set_grid_size(CardSize::IconSmall);
-        pump(Duration::from_millis(20));
+        pump_once();
         let card = find_card(&items.root, item.id);
         assert!(!has_named(&card, "card-tag-divider"));
         assert_eq!(find_class(&card, "card-tag-icon").len(), 0);
 
         items.set_grid_size(CardSize::Thumb4);
-        pump(Duration::from_millis(20));
+        pump_once();
         let card = find_card(&items.root, item.id);
         assert_eq!(find_class(&card, "card-tag-icon").len(), 4);
 
@@ -535,7 +537,7 @@ fn card_tag_icons_follow_size_limits_and_sync_with_favorites() {
         let no_user = file_item(9003, "/tmp", "no_user.txt", false);
         items.set_items(&[one_user.clone(), no_user.clone()], false);
         items.set_grid_size(CardSize::IconLarge);
-        pump(Duration::from_millis(20));
+        pump_once();
         let one_icons =
             find_class(&find_card(&items.root, one_user.id), "card-tag-icon");
         assert_eq!(one_icons.len(), 4);
@@ -547,7 +549,7 @@ fn card_tag_icons_follow_size_limits_and_sync_with_favorites() {
         );
 
         items.set_grid_size(CardSize::IconMedium);
-        pump(Duration::from_millis(20));
+        pump_once();
         assert_eq!(
             find_class(&find_card(&items.root, one_user.id), "card-tag-icon")
                 .len(),
@@ -555,7 +557,7 @@ fn card_tag_icons_follow_size_limits_and_sync_with_favorites() {
         );
 
         items.set_grid_size(CardSize::IconSmall);
-        pump(Duration::from_millis(20));
+        pump_once();
         assert_eq!(
             find_class(&find_card(&items.root, one_user.id), "card-tag-icon")
                 .len(),
@@ -671,7 +673,7 @@ fn list_view_supports_custom_type_columns() {
             "size".into(),
         ]);
         items.show(true, false, &[], None, None);
-        pump(Duration::from_millis(30));
+        pump_once();
 
         let col_view = named(&items.root, "items-column-view")
             .downcast::<gtk::ColumnView>()
@@ -693,7 +695,7 @@ fn list_view_supports_custom_type_columns() {
             .downcast::<gtk::Button>()
             .unwrap();
         cols_btn.emit_clicked();
-        pump(Duration::from_millis(20));
+        pump_once();
 
         let remove_btn = descendants(ov.upcast_ref())
             .into_iter()
@@ -766,7 +768,7 @@ fn item_cards_keep_uniform_size_across_long_text_dir_image_and_untagged() {
                 && !find_class(&c3, "thumb-dir-preview").is_empty()
         });
         assert!(ready, "thumbnails must finish loading");
-        pump(Duration::from_millis(30));
+        pump_once();
 
         let thumb_sizes: Vec<(i32, i32)> = all
             .iter()
@@ -781,7 +783,7 @@ fn item_cards_keep_uniform_size_across_long_text_dir_image_and_untagged() {
         }
 
         items.set_grid_size(CardSize::IconLarge);
-        pump(Duration::from_millis(30));
+        pump_once();
         let icon_sizes: Vec<(i32, i32)> = all
             .iter()
             .map(|it| {
@@ -829,7 +831,7 @@ fn icon_small_cards_omit_title_and_show_name_tooltip() {
         }
 
         items.set_grid_size(CardSize::IconMedium);
-        pump(Duration::from_millis(20));
+        pump_once();
         let c_med = find_card(&items.root, short_item.id);
         assert!(has_named(&c_med, "item-card-title"));
         assert!(c_med.tooltip_text().is_none());
@@ -842,7 +844,7 @@ fn ctrl_wheel_steps_item_size_continuously_and_inverts_in_list_mode() {
         let (items, ov, seen, _) = setup_items();
         let _win = crate::test_window(900, 620, &ov);
         items.show(false, false, &[], None, None);
-        pump(Duration::from_millis(20));
+        pump_once();
 
         let stack = named(&items.root, "items-view-stack");
         let ctrls = stack.observe_controllers();
@@ -1001,12 +1003,12 @@ fn item_card_context_menu_switches_icon_mode_with_left_indicator() {
         );
         items.set_grid_size(CardSize::IconLarge);
         items.show(false, false, &[], None, None);
-        pump(Duration::from_millis(30));
+        pump_once();
 
         // Normal item right-click menu omits "削除" and shows icon actions.
         let card = find_card(&items.root, tagged.id);
         right_click_card(&card);
-        pump(Duration::from_millis(20));
+        pump_once();
 
         let menu_labels: Vec<String> = descendants(ov.upcast_ref())
             .into_iter()
@@ -1031,7 +1033,7 @@ fn item_card_context_menu_switches_icon_mode_with_left_indicator() {
             Some("アイコン種類: デフォルト ▸")
         );
         entry_btn.emit_clicked();
-        pump(Duration::from_millis(20));
+        pump_once();
 
         let panel = named(&ov, "item-icon-mode-panel");
         let default_row = named(&panel, "item-icon-mode-default");
@@ -1065,7 +1067,7 @@ fn item_card_context_menu_switches_icon_mode_with_left_indicator() {
         // Customize Folder default icon via right-click -> picker.
         let folder_card = find_card(&items.root, folder.id);
         right_click_card(&folder_card);
-        pump(Duration::from_millis(20));
+        pump_once();
         let folder_edit_btn = named(&ov, "item-icon-edit-menu-btn")
             .downcast::<gtk::Button>()
             .unwrap();
@@ -1074,13 +1076,13 @@ fn item_card_context_menu_switches_icon_mode_with_left_indicator() {
             Some("「フォルダ」のアイコンを変更")
         );
         folder_edit_btn.emit_clicked();
-        pump(Duration::from_millis(20));
+        pump_once();
         drain(&seen);
         let sym_entry =
             named(&ov, "icon-symbol").downcast::<gtk::Entry>().unwrap();
         sym_entry.set_text("📁");
         sym_entry.emit_activate();
-        pump(Duration::from_millis(20));
+        pump_once();
         let msgs = drain(&seen);
         assert!(msgs.iter().any(|m| {
             matches!(
@@ -1093,7 +1095,7 @@ fn item_card_context_menu_switches_icon_mode_with_left_indicator() {
         defaults
             .insert("folder".to_string(), DefaultItemIcon::Symbol("📁".into()));
         items.set_default_item_icons(&defaults);
-        pump(Duration::from_millis(20));
+        pump_once();
         let folder_icon =
             named(&find_card(&items.root, folder.id), "item-main-icon")
                 .downcast::<gtk::Label>()
@@ -1102,18 +1104,18 @@ fn item_card_context_menu_switches_icon_mode_with_left_indicator() {
 
         // Resetting Folder icon returns to built-in default message.
         right_click_card(&find_card(&items.root, folder.id));
-        pump(Duration::from_millis(20));
+        pump_once();
         named(&ov, "item-icon-edit-menu-btn")
             .downcast::<gtk::Button>()
             .unwrap()
             .emit_clicked();
-        pump(Duration::from_millis(20));
+        pump_once();
         drain(&seen);
         named(&ov, "icon-default")
             .downcast::<gtk::Button>()
             .unwrap()
             .emit_clicked();
-        pump(Duration::from_millis(20));
+        pump_once();
         let msgs = drain(&seen);
         assert!(msgs.iter().any(|m| {
             matches!(m, Msg::SetDefaultItemIcon(DefaultItemKind::Folder, None))
@@ -1121,24 +1123,24 @@ fn item_card_context_menu_switches_icon_mode_with_left_indicator() {
 
         // Switch mode to Type: status via filtered selection panel.
         right_click_card(&find_card(&items.root, tagged.id));
-        pump(Duration::from_millis(20));
+        pump_once();
         named(&ov, "item-icon-mode-menu-btn")
             .downcast::<gtk::Button>()
             .unwrap()
             .emit_clicked();
-        pump(Duration::from_millis(20));
+        pump_once();
         let panel = named(&ov, "item-icon-mode-panel");
         let search = named(&panel, "item-icon-mode-search")
             .downcast::<gtk::SearchEntry>()
             .unwrap();
         search.set_text("status");
-        pump(Duration::from_millis(20));
+        pump_once();
         assert!(!has_named(&panel, "item-icon-mode-top"));
         let status_row = named(&panel, "item-icon-mode-type:status")
             .downcast::<gtk::Button>()
             .unwrap();
         status_row.emit_clicked();
-        pump(Duration::from_millis(20));
+        pump_once();
 
         let msgs = drain(&seen);
         assert!(msgs.iter().any(|m| {
@@ -1146,7 +1148,7 @@ fn item_card_context_menu_switches_icon_mode_with_left_indicator() {
         }));
 
         items.set_icon_mode(ItemIconMode::ByType("status".into()));
-        pump(Duration::from_millis(20));
+        pump_once();
         let tagged_card = find_card(&items.root, tagged.id);
         let tagged_icon = named(&tagged_card, "item-main-icon")
             .downcast::<gtk::Label>()
@@ -1155,7 +1157,7 @@ fn item_card_context_menu_switches_icon_mode_with_left_indicator() {
 
         // In ByType("status"), right-clicking tagged card edits `status:todo`.
         right_click_card(&tagged_card);
-        pump(Duration::from_millis(20));
+        pump_once();
         let tag_edit_btn = named(&ov, "item-icon-edit-menu-btn")
             .downcast::<gtk::Button>()
             .unwrap();
@@ -1164,13 +1166,13 @@ fn item_card_context_menu_switches_icon_mode_with_left_indicator() {
             Some("「status:todo」のアイコンを変更")
         );
         tag_edit_btn.emit_clicked();
-        pump(Duration::from_millis(20));
+        pump_once();
         drain(&seen);
         named(&ov, "icon-default")
             .downcast::<gtk::Button>()
             .unwrap()
             .emit_clicked();
-        pump(Duration::from_millis(20));
+        pump_once();
         let msgs = drain(&seen);
         assert!(msgs.iter().any(|m| {
             matches!(
@@ -1231,19 +1233,19 @@ fn thumb_size_context_menu_switches_per_kind_display_type_between_thumb_and_icon
         );
         items.set_grid_size(CardSize::IconLarge);
         items.show(false, false, &[], None, None);
-        pump(Duration::from_millis(30));
+        pump_layout();
 
         // Non-thumbnail size must omit display-type submenu.
         right_click_card(&find_card(&items.root, img_item.id));
-        pump(Duration::from_millis(20));
+        pump_layout();
         assert!(!has_named(&ov, "item-thumb-display-menu-btn"));
 
         // Thumbnail size shows per-kind display-type submenu for thumbable items.
         items.set_grid_size(CardSize::Thumb4);
-        pump(Duration::from_millis(40));
+        pump_layout();
 
         right_click_card(&find_card(&items.root, img_item.id));
-        pump(Duration::from_millis(20));
+        pump_layout();
         let btn = named(&ov, "item-thumb-display-menu-btn")
             .downcast::<gtk::Button>()
             .unwrap();
@@ -1254,7 +1256,7 @@ fn thumb_size_context_menu_switches_per_kind_display_type_between_thumb_and_icon
 
         drain(&seen);
         btn.emit_clicked();
-        pump(Duration::from_millis(20));
+        pump_layout();
         let panel = named(&ov, "item-thumb-display-panel");
         let thumb_row = named(&panel, "item-thumb-display-thumbnail");
         let icon_row = named(&panel, "item-thumb-display-icon")
@@ -1269,7 +1271,7 @@ fn thumb_size_context_menu_switches_per_kind_display_type_between_thumb_and_icon
             0.0
         );
         icon_row.emit_clicked();
-        pump(Duration::from_millis(20));
+        pump_once();
 
         let msgs = drain(&seen);
         assert!(msgs.iter().any(|m| {
@@ -1308,7 +1310,7 @@ fn thumb_size_context_menu_switches_per_kind_display_type_between_thumb_and_icon
         assert!(!has_named(&txt_card, "item-main-icon"));
 
         right_click_card(&img_card);
-        pump(Duration::from_millis(20));
+        pump_layout();
         let updated_btn = named(&ov, "item-thumb-display-menu-btn")
             .downcast::<gtk::Button>()
             .unwrap();
@@ -1318,7 +1320,7 @@ fn thumb_size_context_menu_switches_per_kind_display_type_between_thumb_and_icon
         );
 
         right_click_card(&find_card(&items.root, tag_item.id));
-        pump(Duration::from_millis(20));
+        pump_layout();
         assert!(!has_named(&ov, "item-thumb-display-menu-btn"));
 
         // List view at thumbnail size also shows display-type menu.
@@ -1341,7 +1343,7 @@ fn thumb_size_context_menu_switches_per_kind_display_type_between_thumb_and_icon
             })
             .unwrap();
         right_click_card(&img_row);
-        pump(Duration::from_millis(20));
+        pump_layout();
         let list_btn = named(&ov, "item-thumb-display-menu-btn")
             .downcast::<gtk::Button>()
             .unwrap();
@@ -1364,7 +1366,7 @@ fn item_card_id_tab_shows_all_sizes_copies_and_omits_prefix() {
         items.set_items(std::slice::from_ref(&item), false);
         items.set_grid_size(CardSize::IconLarge);
         items.show(false, false, &[], None, None);
-        pump(Duration::from_millis(30));
+        pump_once();
 
         let card = find_card(&items.root, item.id);
         assert!(
@@ -1458,12 +1460,12 @@ fn item_card_id_tab_shows_all_sizes_copies_and_omits_prefix() {
         );
 
         items.toggle_selected(0);
-        pump(Duration::from_millis(20));
+        pump_once();
         assert_tab_inside("large-selected");
 
         items.clear_selection();
         items.set_grid_size(CardSize::IconSmall);
-        pump(Duration::from_millis(20));
+        pump_once();
         let card = find_card(&items.root, item.id);
         let card_overlay =
             card.parent().and_downcast::<gtk::Overlay>().unwrap();
@@ -1490,7 +1492,7 @@ fn item_card_id_tab_shows_all_sizes_copies_and_omits_prefix() {
             .push(TypedTag::new(SType::Type, "tag"), Origin::Builtin);
         items.set_items(&[vol_tag.clone(), vol_search_tag.clone()], false);
         items.set_grid_size(CardSize::IconLarge);
-        pump(Duration::from_millis(20));
+        pump_once();
         for vol in [&vol_tag, &vol_search_tag] {
             let vcard = find_card(&items.root, vol.id);
             let voverlay =
@@ -1576,7 +1578,7 @@ fn view_menu_thumb_text_font_controls_visibility_persist_and_render() {
         let _win = crate::test_window(900, 620, &ov);
         items.set_items(&[txt.clone()], false);
         items.show(false, false, &[], None, None);
-        pump(Duration::from_millis(30));
+        pump_once();
 
         let font_box = named(&items.root, "items-thumb-font-box");
         let dec = named(&items.root, "items-thumb-font-dec")
@@ -1673,7 +1675,7 @@ fn list_view_name_column_does_not_expand_and_supports_thumb2() {
         assert!(crate::pump_until(Duration::from_secs(2), || {
             !find_class(&items.root, "item-row").is_empty()
         }));
-        pump(Duration::from_millis(40));
+        pump_once();
 
         let view_menu = named(&items.root, "items-view-menu");
         assert!(!has_named(&view_menu, "items-columns-btn"));
@@ -1703,8 +1705,14 @@ fn list_view_name_column_does_not_expand_and_supports_thumb2() {
                 _ => {}
             }
         }
-        assert_eq!(name_fixed, Some(-1));
-        assert_eq!(parentdir_fixed, Some(-1));
+        assert!(
+            name_fixed.is_some_and(|w| w > 0),
+            "name fixed_width must be positive auto width: {name_fixed:?}"
+        );
+        assert!(
+            parentdir_fixed.is_some_and(|w| w > 0),
+            "parentdir fixed_width must be positive auto width: {parentdir_fixed:?}"
+        );
 
         let spacer = cols
             .item(n_cols - 1)
@@ -1740,7 +1748,7 @@ fn list_view_name_column_does_not_expand_and_supports_thumb2() {
         assert!(crate::pump_until(Duration::from_secs(2), || {
             !find_class(&col_view, "thumb-frame").is_empty()
         }));
-        pump(Duration::from_millis(40));
+        pump_once();
         let w3 = find_class(&col_view, "thumb-frame")[0]
             .measure(gtk::Orientation::Horizontal, -1)
             .1;
@@ -1750,7 +1758,7 @@ fn list_view_name_column_does_not_expand_and_supports_thumb2() {
             .downcast::<gtk::Label>()
             .unwrap();
         assert_eq!(label.label(), CardSize::Thumb2.compact_label());
-        pump(Duration::from_millis(40));
+        pump_once();
         let w2 = find_class(&col_view, "thumb-frame")[0]
             .measure(gtk::Orientation::Horizontal, -1)
             .1;
@@ -1813,25 +1821,30 @@ fn list_view_column_width_persistence_and_reset_menus() {
         let rows = db.items("name:README.md | name:cat.png").unwrap();
         items.set_items(&rows, false);
         items.show(true, false, &[], None, None);
-        pump(Duration::from_millis(40));
+        pump_once();
 
         let col_view = named(&items.root, "items-column-view")
             .downcast::<gtk::ColumnView>()
             .unwrap();
+        let auto_parentdir = column_fixed_width(&col_view, "parentdir");
+        let auto_name = column_fixed_width(&col_view, "name");
+        assert!(auto_parentdir > 0);
+        assert!(auto_name > 0);
+
         let widths = BTreeMap::from([("parentdir".to_string(), 320)]);
         items.set_list_column_widths(&widths);
-        pump(Duration::from_millis(20));
+        pump_once();
         assert_eq!(column_fixed_width(&col_view, "parentdir"), 320);
-        assert_eq!(column_fixed_width(&col_view, "name"), -1);
+        assert_eq!(column_fixed_width(&col_view, "name"), auto_name);
 
         // Right-click trailing spacer (index 4): no reset menu.
         right_click_column_header(&col_view, 4);
-        pump(Duration::from_millis(20));
+        pump_once();
         assert!(!has_named(&ov, "col-reset-width-btn"));
 
         // Right-click parentdir (index 3): reset button sensitive.
         right_click_column_header(&col_view, 3);
-        pump(Duration::from_millis(20));
+        pump_once();
         let reset_btn = named(&ov, "col-reset-width-btn")
             .downcast::<gtk::Button>()
             .unwrap();
@@ -1844,7 +1857,7 @@ fn list_view_column_width_persistence_and_reset_menus() {
 
         // Right-click name (index 0): reset button insensitive.
         right_click_column_header(&col_view, 0);
-        pump(Duration::from_millis(20));
+        pump_once();
         let reset_btn = named(&ov, "col-reset-width-btn")
             .downcast::<gtk::Button>()
             .unwrap();
@@ -1855,7 +1868,7 @@ fn list_view_column_width_persistence_and_reset_menus() {
             .downcast::<gtk::Button>()
             .unwrap();
         cols_btn.emit_clicked();
-        pump(Duration::from_millis(20));
+        pump_once();
         let reset_all = named(&ov, "col-reset-all-widths-btn")
             .downcast::<gtk::Button>()
             .unwrap();
@@ -1866,13 +1879,122 @@ fn list_view_column_width_persistence_and_reset_menus() {
 
         // Clearing widths restores auto width and disables reset-all.
         items.set_list_column_widths(&BTreeMap::new());
-        pump(Duration::from_millis(20));
-        assert_eq!(column_fixed_width(&col_view, "parentdir"), -1);
+        pump_once();
+        assert_eq!(column_fixed_width(&col_view, "parentdir"), auto_parentdir);
         cols_btn.emit_clicked();
-        pump(Duration::from_millis(20));
+        pump_once();
         let reset_all = named(&ov, "col-reset-all-widths-btn")
             .downcast::<gtk::Button>()
             .unwrap();
         assert!(!reset_all.is_sensitive());
+    });
+}
+
+#[test]
+fn list_view_auto_expands_caps_wraps_and_clicks_non_thumb_name_area() {
+    use ttfm::types::{ItemId, SType};
+    use ttfm::{Item, ItemKind, Origin, TypedTag};
+
+    crate::on_gtk_thread(|| {
+        let _css = super::helpers::ScopedCss::load();
+        let (items, ov, seen, _db) = setup_items();
+        let _win = crate::test_window(640, 480, &ov);
+
+        let mut item = Item::new_empty(ItemId::Stored(42), ItemKind::File);
+        item.tags
+            .push(TypedTag::new(SType::Name, "README.md"), Origin::Builtin);
+        let long_dir = "/tmp/".to_string() + &"very_long_segment/".repeat(12);
+        item.tags.push(
+            TypedTag::new(SType::Parentdir, long_dir.as_str()),
+            Origin::Builtin,
+        );
+
+        items.set_list_size(CardSize::IconSmall);
+        items.set_items(&[item.clone()], false);
+        items.show(true, false, &[], None, None);
+        pump_layout();
+
+        let col_view = named(&items.root, "items-column-view")
+            .downcast::<gtk::ColumnView>()
+            .unwrap();
+        let parentdir_w = column_fixed_width(&col_view, "parentdir");
+        assert_eq!(
+            parentdir_w,
+            20 + crate::model::view_prefs::OTHER_AUTO_COL_MAX_PX + 4,
+            "long parentdir must auto-expand up to cap"
+        );
+
+        let name_row = find_class(&col_view, "item-row")
+            .into_iter()
+            .find(|w| w.widget_name() == item.id.to_string())
+            .expect("name row must exist");
+        let name_lbl = descendants(&name_row)
+            .into_iter()
+            .find_map(|w| w.downcast::<gtk::Label>().ok())
+            .expect("name label must exist");
+        assert!(!name_lbl.wraps());
+        assert_eq!(name_lbl.ellipsize(), gtk::pango::EllipsizeMode::Middle);
+
+        items.set_list_size(CardSize::Thumb6);
+        pump_layout();
+        let name_row = find_class(&col_view, "item-row")
+            .into_iter()
+            .find(|w| w.widget_name() == item.id.to_string())
+            .expect("name row must exist after Thumb6");
+        let name_lbl = descendants(&name_row)
+            .into_iter()
+            .find_map(|w| w.downcast::<gtk::Label>().ok())
+            .expect("name label must exist after Thumb6");
+        assert!(name_lbl.wraps());
+        assert!(name_lbl.lines() >= 2);
+
+        // Click the right-side non-thumbnail area of the name column cell.
+        let stack = named(&items.root, "items-view-stack");
+        let nb = name_row.compute_bounds(&stack).unwrap();
+        let click_x = f64::from(nb.x() + nb.width() - 6.0);
+        let click_y = f64::from(nb.y() + nb.height() * 0.5);
+        let ctrls = stack.observe_controllers();
+        let click = (0..ctrls.n_items())
+            .filter_map(|i| ctrls.item(i))
+            .filter_map(|o| o.downcast::<gtk::GestureClick>().ok())
+            .find(|g| g.button() == gdk::BUTTON_PRIMARY)
+            .expect("primary GestureClick on stack");
+        click.emit_by_name::<()>("pressed", &[&1i32, &click_x, &click_y]);
+        click.emit_by_name::<()>("released", &[&1i32, &click_x, &click_y]);
+        let msgs = drain(&seen);
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                Msg::ClickItem {
+                    id,
+                    ctrl: false,
+                    shift: false
+                } if *id == item.id
+            )),
+            "clicking non-thumb name area must emit ClickItem: {msgs:?}"
+        );
+
+        // Clicking a non-name cell (parentdir) must NOT emit ClickItem.
+        let dir_cell = find_class(&col_view, "item-row")
+            .into_iter()
+            .find(|w| {
+                !w.has_css_class("item-drag-handle")
+                    && descendants(w).into_iter().any(|d| {
+                        d.downcast::<gtk::Label>().is_ok_and(|l| {
+                            l.text().contains("very_long_segment")
+                        })
+                    })
+            })
+            .expect("parentdir cell must exist");
+        let db = dir_cell.compute_bounds(&stack).unwrap();
+        let dx = f64::from(db.x() + db.width() * 0.5);
+        let dy = f64::from(db.y() + db.height() * 0.5);
+        click.emit_by_name::<()>("pressed", &[&1i32, &dx, &dy]);
+        click.emit_by_name::<()>("released", &[&1i32, &dx, &dy]);
+        let msgs = drain(&seen);
+        assert!(
+            !msgs.iter().any(|m| matches!(m, Msg::ClickItem { .. })),
+            "clicking parentdir cell must not emit ClickItem: {msgs:?}"
+        );
     });
 }

@@ -1,68 +1,24 @@
-use std::cell::{Cell, RefCell};
+mod editor;
+
+use std::cell::Cell;
 use std::path::Path;
 use std::rc::Rc;
-use std::time::Duration;
 
 use relm4::gtk;
 use relm4::gtk::prelude::*;
 use relm4::gtk::{cairo, gdk, glib, pango};
-use ttfm::types::ItemId;
 
+use self::editor::wire_edit_buffer;
+pub use self::editor::{ActiveTextEditor, TextEditInit};
 use super::super::Tx;
 use super::BuiltPreview;
 use crate::app::Msg;
-use crate::model::drafts::{content_hash, DraftStore};
 use crate::model::preview::{
     clamp_text_font_size, default_large_text_wrap, highlight_source_text,
     line_number_digits, read_text_preview, step_text_font_size,
     FocusPreviewMode, HighlightSpan, PreviewContent, TEXT_FONT_SIZE_DEFAULT,
     TEXT_STEP_BYTES,
 };
-
-const DRAFT_DEBOUNCE_MS: u64 = 350;
-
-pub struct TextEditInit {
-    pub item_id: ItemId,
-    pub base_text: String,
-    pub restored_draft: Option<String>,
-    pub draft_store: DraftStore,
-    pub dirty_dot: gtk::Box,
-}
-
-#[derive(Clone)]
-pub struct ActiveTextEditor {
-    pub item_id: ItemId,
-    pub base_text: String,
-    pub base_hash: u64,
-    pub buffer: gtk::TextBuffer,
-    pub draft_store: DraftStore,
-    pub draft_timer: Rc<RefCell<Option<glib::SourceId>>>,
-}
-
-impl ActiveTextEditor {
-    pub fn current_text(&self) -> String {
-        let (start, end) = (self.buffer.start_iter(), self.buffer.end_iter());
-        self.buffer.text(&start, &end, false).to_string()
-    }
-
-    pub fn cancel_timer(&self) {
-        if let Some(source) = self.draft_timer.borrow_mut().take() {
-            source.remove();
-        }
-    }
-
-    pub fn flush_draft(&self) -> Result<bool, String> {
-        self.cancel_timer();
-        let current = self.current_text();
-        if current == self.base_text {
-            self.draft_store.remove(self.item_id)?;
-            return Ok(false);
-        }
-        self.draft_store
-            .save(self.item_id, self.base_hash, &current)?;
-        Ok(true)
-    }
-}
 
 pub(super) struct TextPreviewSpec<'a> {
     pub(super) text: &'a str,
@@ -457,97 +413,6 @@ fn build_text_toolbar(spec: TextToolbarSpec<'_>) -> gtk::Box {
     }
     bar.append(&more);
     bar
-}
-
-fn wire_edit_buffer(
-    tv: &gtk::TextView,
-    gutter: Option<&gtk::DrawingArea>,
-    font_size: &Rc<Cell<u16>>,
-    source_path: Option<&Path>,
-    init: TextEditInit,
-) -> ActiveTextEditor {
-    let buffer = tv.buffer();
-    let base_hash = content_hash(&init.base_text);
-    buffer.set_enable_undo(true);
-    buffer.begin_irreversible_action();
-    apply_text_buffer_content(
-        &buffer,
-        &init.base_text,
-        source_path,
-        font_size.get(),
-    );
-    buffer.end_irreversible_action();
-
-    if let Some(draft) = init
-        .restored_draft
-        .as_deref()
-        .filter(|draft| *draft != init.base_text)
-    {
-        buffer.begin_user_action();
-        let (mut start, mut end) = (buffer.start_iter(), buffer.end_iter());
-        buffer.delete(&mut start, &mut end);
-        buffer.insert(&mut start, draft);
-        buffer.end_user_action();
-        apply_syntax_highlight(&buffer, draft, source_path);
-        apply_font_size_tag(&buffer, font_size.get());
-        init.dirty_dot.set_visible(true);
-    } else {
-        init.dirty_dot.set_visible(false);
-    }
-
-    let timer: Rc<RefCell<Option<glib::SourceId>>> =
-        Rc::new(RefCell::new(None));
-    let active = ActiveTextEditor {
-        item_id: init.item_id,
-        base_text: init.base_text.clone(),
-        base_hash,
-        buffer: buffer.clone(),
-        draft_store: init.draft_store,
-        draft_timer: timer,
-    };
-
-    let (dot_weak, fs_chg, gutter_weak) = (
-        init.dirty_dot.downgrade(),
-        font_size.clone(),
-        gutter.map(|g| g.downgrade()),
-    );
-    let active_chg = active.clone();
-    buffer.connect_changed(move |buf| {
-        let cur = {
-            let (s, e) = (buf.start_iter(), buf.end_iter());
-            buf.text(&s, &e, false).to_string()
-        };
-        let dirty = cur != active_chg.base_text;
-        if let Some(dot) = dot_weak.upgrade() {
-            dot.set_visible(dirty);
-        }
-        apply_font_size_tag(buf, fs_chg.get());
-        if let Some(g) = gutter_weak.as_ref().and_then(|g| g.upgrade()) {
-            update_gutter_width(&g, buf, fs_chg.get());
-            g.queue_draw();
-        }
-        active_chg.cancel_timer();
-        if !dirty {
-            // Best-effort cleanup inside GTK signal; flush_draft reports errors.
-            let _ = active_chg.draft_store.remove(active_chg.item_id);
-            return;
-        }
-        let timer_slot = active_chg.draft_timer.clone();
-        let timer_cb = timer_slot.clone();
-        let store = active_chg.draft_store.clone();
-        let item_id = active_chg.item_id;
-        let base_hash = active_chg.base_hash;
-        let source = glib::timeout_add_local_once(
-            Duration::from_millis(DRAFT_DEBOUNCE_MS),
-            move || {
-                timer_cb.borrow_mut().take();
-                // Best-effort debounced autosave; flush_draft reports errors.
-                let _ = store.save(item_id, base_hash, &cur);
-            },
-        );
-        timer_slot.borrow_mut().replace(source);
-    });
-    active
 }
 
 pub(super) fn build_text_preview(spec: TextPreviewSpec<'_>) -> BuiltPreview {

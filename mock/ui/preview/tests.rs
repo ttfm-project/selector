@@ -380,3 +380,40 @@ fn large_image_viewer_updates_canvas_cursor_on_zoom() {
         assert!(viewer.canvas.cursor().is_none());
     });
 }
+
+#[test]
+fn text_editor_buffer_has_no_strong_reference_cycle() {
+    use super::{build_text_editor_preview, TextEditInit};
+    use crate::model::drafts::{content_hash, DraftStore};
+    use ttfm::types::ItemId;
+
+    crate::on_gtk_thread(|| {
+        let dir = TempHome::new("preview-editor-no-cycle");
+        let (tx, _rx) = relm4::channel::<Msg>();
+        let font_size = Rc::new(Cell::new(TEXT_FONT_SIZE_DEFAULT));
+        let dirty_dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        let init = TextEditInit {
+            item_id: ItemId::Stored(1),
+            base_text: "hello".into(),
+            base_hash: content_hash("hello"),
+            fingerprint: None,
+            generation: 1,
+            restored_draft: None,
+            draft_store: DraftStore::new(dir.to_path_buf()),
+            dirty_dot,
+        };
+        let built = build_text_editor_preview(
+            None,
+            FocusPreviewMode::Medium,
+            &font_size,
+            &tx,
+            init,
+        );
+        let weak_buf = built.editor.as_ref().unwrap().buffer.downgrade();
+        drop(built);
+        assert!(
+            weak_buf.upgrade().is_none(),
+            "ActiveTextEditor and TextBuffer must not form a reference cycle"
+        );
+    });
+}

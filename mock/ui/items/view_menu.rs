@@ -1,84 +1,29 @@
+mod drawing;
+
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
 use std::rc::Rc;
 
 use relm4::gtk;
 use relm4::gtk::gdk;
 use relm4::gtk::prelude::*;
 
-use super::super::{clear, on_click, set_class, Ctx, Tx};
+use self::drawing::{
+    badge_anchor_ratio, build_chevron_widget, build_mini_slider_widget,
+    compute_badge_x, mini_slider_right_reserve,
+};
+#[cfg(test)]
+use self::drawing::{
+    chevron_is_hovered, mini_indicator_center_y, mini_indicator_shape,
+    mini_tick_height, slider_long_mark_index, MiniIndicatorShape,
+};
+use super::super::{on_click, set_class, Ctx, Tx};
 use crate::app::Msg;
 use crate::model::view_prefs::{
-    clamp_thumb_text_font_size, column_title, normalize_list_columns,
+    clamp_thumb_text_font_size, normalize_list_columns,
     step_thumb_text_font_size, CardSize, DEFAULT_LIST_COLUMNS,
     THUMB_TEXT_FONT_SIZE_DEFAULT, THUMB_TEXT_FONT_SIZE_MAX,
     THUMB_TEXT_FONT_SIZE_MIN,
 };
-
-#[cfg(test)]
-pub fn slider_long_mark_index() -> usize {
-    CardSize::IconLarge.slider_index()
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::ui::items) enum MiniIndicatorShape {
-    Circle,
-    DownTriangle,
-}
-
-pub(in crate::ui::items) fn mini_indicator_shape(
-    list_view: bool,
-) -> MiniIndicatorShape {
-    if list_view {
-        MiniIndicatorShape::DownTriangle
-    } else {
-        MiniIndicatorShape::Circle
-    }
-}
-
-pub(in crate::ui::items) fn mini_tick_height(is_long: bool) -> f64 {
-    if is_long {
-        4.0
-    } else {
-        2.5
-    }
-}
-
-pub(in crate::ui::items) fn mini_indicator_center_y() -> f64 {
-    2.2
-}
-
-pub(in crate::ui::items) fn badge_anchor_ratio(list_view: bool) -> f64 {
-    if list_view {
-        4.0 / 7.0
-    } else {
-        4.5 / 8.0
-    }
-}
-
-pub(in crate::ui::items) fn compute_badge_x(
-    ov_width: i32,
-    badge_width: i32,
-    ratio: f64,
-) -> i32 {
-    let track_start = 10.0;
-    let track_span = (f64::from(ov_width) - 20.0).max(1.0);
-    let center_x = track_start + track_span * ratio;
-    let raw_x = (center_x - f64::from(badge_width) * 0.5).round() as i32;
-    let max_x = (ov_width - badge_width).max(0);
-    raw_x.clamp(0, max_x)
-}
-
-pub(in crate::ui::items) fn mini_slider_right_reserve(
-    show_thumb_font: bool,
-) -> i32 {
-    let base = 52;
-    if show_thumb_font {
-        base + 76
-    } else {
-        base
-    }
-}
 
 struct MenuState {
     collapsed: Cell<bool>,
@@ -90,14 +35,6 @@ struct MenuState {
     columns: RefCell<Vec<String>>,
     syncing: Cell<bool>,
     initialized: Cell<bool>,
-}
-
-pub(in crate::ui::items) fn chevron_is_hovered(
-    collapsed: bool,
-    btn_prelight: bool,
-    bar_hovered: bool,
-) -> bool {
-    btn_prelight || (collapsed && bar_hovered)
 }
 
 pub(in crate::ui::items) struct ViewMenu {
@@ -116,193 +53,6 @@ pub(in crate::ui::items) struct ViewMenu {
     toggle_btn: gtk::Button,
     chevron: gtk::DrawingArea,
     state: Rc<MenuState>,
-}
-
-fn stroke_chevron_path(
-    cr: &gtk::cairo::Context,
-    width: i32,
-    height: i32,
-    collapsed: bool,
-) {
-    let w = f64::from(width);
-    let h = f64::from(height);
-    let pad_y = if collapsed { 1.4 } else { 2.0 };
-    let (x0, x_mid, x1) = (4.0, w * 0.5, (w - 4.0).max(4.0));
-    let (y_start, y_tip) = if collapsed {
-        (pad_y, (h - pad_y).max(pad_y))
-    } else {
-        ((h - pad_y).max(pad_y), pad_y)
-    };
-    cr.move_to(x0, y_start);
-    cr.line_to(x_mid, y_tip);
-    cr.line_to(x1, y_start);
-}
-
-fn draw_toggle_chevron(
-    cr: &gtk::cairo::Context,
-    fg: gdk::RGBA,
-    width: i32,
-    height: i32,
-    collapsed: bool,
-    hovered: bool,
-) {
-    cr.set_line_cap(gtk::cairo::LineCap::Round);
-    cr.set_line_join(gtk::cairo::LineJoin::Round);
-    if hovered {
-        for (alpha, line_w) in [(0.22, 4.2), (0.42, 2.8), (0.98, 1.7)] {
-            cr.set_source_rgba(1.0, 1.0, 1.0, alpha);
-            cr.set_line_width(line_w);
-            stroke_chevron_path(cr, width, height, collapsed);
-            // DrawingArea の draw_func は () を返すため描画エラーは伝播できない。
-            let _ = cr.stroke();
-        }
-        return;
-    }
-    cr.set_source_rgba(
-        f64::from(fg.red()),
-        f64::from(fg.green()),
-        f64::from(fg.blue()),
-        0.72 * f64::from(fg.alpha()),
-    );
-    cr.set_line_width(1.8);
-    stroke_chevron_path(cr, width, height, collapsed);
-    // DrawingArea の draw_func は () を返すため描画エラーは伝播できない。
-    let _ = cr.stroke();
-}
-
-fn build_chevron_widget(
-    toggle_btn: &gtk::Button,
-    state: &Rc<MenuState>,
-) -> gtk::DrawingArea {
-    let area = gtk::DrawingArea::new();
-    area.set_widget_name("items-view-menu-chevron");
-    area.set_content_width(32);
-    area.set_content_height(10);
-    area.set_halign(gtk::Align::Center);
-    area.set_valign(gtk::Align::Center);
-    let btn_weak = toggle_btn.downgrade();
-    let st = state.clone();
-    area.set_draw_func(move |area, cr, w, h| {
-        let btn_prelight = btn_weak.upgrade().is_some_and(|b| {
-            b.state_flags().contains(gtk::StateFlags::PRELIGHT)
-        });
-        let hovered = chevron_is_hovered(
-            st.collapsed.get(),
-            btn_prelight,
-            st.bar_hovered.get(),
-        );
-        draw_toggle_chevron(
-            cr,
-            area.color(),
-            w,
-            h,
-            st.collapsed.get(),
-            hovered,
-        );
-    });
-    let area_weak = area.downgrade();
-    toggle_btn.connect_state_flags_changed(move |_, _| {
-        if let Some(a) = area_weak.upgrade() {
-            a.queue_draw();
-        }
-    });
-    area
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_mini_slider(
-    cr: &gtk::cairo::Context,
-    fg: gdk::RGBA,
-    width: i32,
-    height: i32,
-    steps: usize,
-    active_idx: usize,
-    long_idx: usize,
-    list_view: bool,
-) {
-    let start = 10.0;
-    let span = (f64::from(width) - 20.0).max(1.0);
-    let y_bot = f64::from(height);
-    let (r, g, b, base_a) = (
-        f64::from(fg.red()),
-        f64::from(fg.green()),
-        f64::from(fg.blue()),
-        f64::from(fg.alpha()),
-    );
-    cr.set_line_width(1.0);
-    for idx in 0..=steps {
-        let frac = if steps == 0 {
-            0.0
-        } else {
-            idx as f64 / steps as f64
-        };
-        let x = (start + span * frac).round() + 0.5;
-        let tick_h = mini_tick_height(idx == long_idx);
-        let alpha = if idx == long_idx { 0.36 } else { 0.22 } * base_a;
-        cr.set_source_rgba(r, g, b, alpha);
-        cr.move_to(x, y_bot);
-        cr.line_to(x, (y_bot - tick_h).max(0.0));
-        // DrawingArea の draw_func は () を返すため描画エラーは伝播できない。
-        let _ = cr.stroke();
-    }
-    let active_frac = if steps == 0 {
-        0.0
-    } else {
-        active_idx.min(steps) as f64 / steps as f64
-    };
-    let dot_x = start + span * active_frac;
-    cr.set_source_rgba(r, g, b, 0.62 * base_a);
-    match mini_indicator_shape(list_view) {
-        MiniIndicatorShape::Circle => {
-            let dot_y = mini_indicator_center_y();
-            cr.arc(dot_x, dot_y, 1.9, 0.0, std::f64::consts::TAU);
-        }
-        MiniIndicatorShape::DownTriangle => {
-            cr.move_to(dot_x - 2.3, 0.5);
-            cr.line_to(dot_x + 2.3, 0.5);
-            cr.line_to(dot_x, 4.3);
-            cr.close_path();
-        }
-    }
-    // DrawingArea の draw_func は () を返すため描画エラーは伝播できない。
-    let _ = cr.fill();
-}
-
-fn build_mini_slider_widget(state: &Rc<MenuState>) -> gtk::DrawingArea {
-    let area = gtk::DrawingArea::new();
-    area.set_widget_name("items-view-menu-mini-slider");
-    area.set_hexpand(true);
-    area.set_valign(gtk::Align::End);
-    area.set_content_height(7);
-    area.set_can_target(false);
-    area.set_visible(false);
-    area.set_margin_end(mini_slider_right_reserve(false));
-    let st = state.clone();
-    area.set_draw_func(move |area, cr, w, h| {
-        let list_view = st.list_view.get();
-        let steps = if list_view {
-            CardSize::LIST_ALL.len() - 1
-        } else {
-            CardSize::GRID_ALL.len() - 1
-        };
-        let active = if list_view {
-            st.list_size.get().slider_index()
-        } else {
-            st.grid_size.get().slider_index()
-        };
-        let long_idx = CardSize::IconLarge.slider_index();
-        draw_mini_slider(
-            cr,
-            area.color(),
-            w,
-            h,
-            steps,
-            active,
-            long_idx,
-            list_view,
-        );
-    });
-    area
 }
 
 fn configure_slider_marks(slider: &gtk::Scale, list_view: bool) {
@@ -375,280 +125,6 @@ fn build_thumb_font_controls() -> (gtk::Box, gtk::Button, gtk::Button) {
         THUMB_TEXT_FONT_SIZE_DEFAULT,
     );
     (font_box, dec, inc)
-}
-
-fn move_column(cols: &[String], idx: usize, delta: isize) -> Vec<String> {
-    let next_idx = idx as isize + delta;
-    if idx == 0 || next_idx < 1 || next_idx as usize >= cols.len() {
-        return cols.to_vec();
-    }
-    let mut out = cols.to_vec();
-    out.swap(idx, next_idx as usize);
-    normalize_list_columns(&out)
-}
-
-fn remove_column(cols: &[String], target: &str) -> Vec<String> {
-    if target == "name" {
-        return cols.to_vec();
-    }
-    let out: Vec<String> = cols
-        .iter()
-        .filter(|c| c.as_str() != target)
-        .cloned()
-        .collect();
-    normalize_list_columns(&out)
-}
-
-fn add_column(cols: &[String], col_id: &str) -> Vec<String> {
-    let mut out = cols.to_vec();
-    out.push(col_id.to_string());
-    normalize_list_columns(&out)
-}
-
-fn candidate_columns(
-    ctx: &Ctx,
-    active: &[String],
-    filter: &str,
-) -> Vec<String> {
-    let used: HashSet<&str> = active.iter().map(String::as_str).collect();
-    let needle = filter.trim().to_ascii_lowercase();
-    let mut all = Vec::new();
-    let mut seen = HashSet::new();
-    for base in &DEFAULT_LIST_COLUMNS[1..] {
-        if seen.insert((*base).to_string()) {
-            all.push((*base).to_string());
-        }
-    }
-    for name in ctx.db.all_type_names() {
-        let low = name.trim().to_ascii_lowercase();
-        if !low.is_empty() && low != "name" && seen.insert(low.clone()) {
-            all.push(low);
-        }
-    }
-    all.into_iter()
-        .filter(|c| !used.contains(c.as_str()))
-        .filter(|c| needle.is_empty() || c.contains(&needle))
-        .collect()
-}
-
-fn emit_column_edit(
-    panel_box: &gtk::Box,
-    cols: &Rc<RefCell<Vec<String>>>,
-    has_custom_widths: bool,
-    ctx: &Ctx,
-    filter: &str,
-    next: Vec<String>,
-) {
-    *cols.borrow_mut() = next.clone();
-    ctx.tx.emit(Msg::SetListColumns(next));
-    populate_columns_panel(panel_box, cols, has_custom_widths, ctx, filter);
-}
-
-fn col_action_btn(
-    icon: &str,
-    name: &str,
-    sensitive: bool,
-    on_click: impl Fn() + 'static,
-) -> gtk::Button {
-    let btn = gtk::Button::from_icon_name(icon);
-    btn.add_css_class("flat");
-    btn.set_sensitive(sensitive);
-    btn.set_widget_name(name);
-    btn.connect_clicked(move |_| on_click());
-    btn
-}
-
-fn build_column_row(
-    panel_box: &gtk::Box,
-    cols: &Rc<RefCell<Vec<String>>>,
-    has_custom_widths: bool,
-    ctx: &Ctx,
-    filter: &str,
-    idx: usize,
-    total: usize,
-    col_id: &str,
-) -> gtk::Box {
-    let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-    let label = gtk::Label::new(Some(&column_title(col_id)));
-    label.set_halign(gtk::Align::Start);
-    label.set_hexpand(true);
-    row.append(&label);
-    if col_id == "name" {
-        return row;
-    }
-
-    let (pb, cs, c_ctx, f_str) = (
-        panel_box.clone(),
-        cols.clone(),
-        ctx.clone(),
-        filter.to_string(),
-    );
-    row.append(&col_action_btn(
-        "go-up-symbolic",
-        &format!("col-up-{col_id}"),
-        idx > 1,
-        move || {
-            let next = move_column(&cs.borrow(), idx, -1);
-            emit_column_edit(&pb, &cs, has_custom_widths, &c_ctx, &f_str, next);
-        },
-    ));
-
-    let (pb, cs, c_ctx, f_str) = (
-        panel_box.clone(),
-        cols.clone(),
-        ctx.clone(),
-        filter.to_string(),
-    );
-    row.append(&col_action_btn(
-        "go-down-symbolic",
-        &format!("col-down-{col_id}"),
-        idx + 1 < total,
-        move || {
-            let next = move_column(&cs.borrow(), idx, 1);
-            emit_column_edit(&pb, &cs, has_custom_widths, &c_ctx, &f_str, next);
-        },
-    ));
-
-    let (pb, cs, c_ctx, f_str, id_own) = (
-        panel_box.clone(),
-        cols.clone(),
-        ctx.clone(),
-        filter.to_string(),
-        col_id.to_string(),
-    );
-    row.append(&col_action_btn(
-        "window-close-symbolic",
-        &format!("col-remove-{col_id}"),
-        true,
-        move || {
-            let next = remove_column(&cs.borrow(), &id_own);
-            emit_column_edit(&pb, &cs, has_custom_widths, &c_ctx, &f_str, next);
-        },
-    ));
-    row
-}
-
-pub(in crate::ui::items) fn build_columns_panel(
-    cols: &[String],
-    has_custom_widths: bool,
-    ctx: &Ctx,
-) -> gtk::Box {
-    let panel_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
-    panel_box.add_css_class("list-columns-panel");
-    panel_box.set_size_request(240, -1);
-    let cols_ref = Rc::new(RefCell::new(cols.to_vec()));
-    populate_columns_panel(&panel_box, &cols_ref, has_custom_widths, ctx, "");
-    panel_box
-}
-
-fn populate_columns_panel(
-    panel_box: &gtk::Box,
-    cols: &Rc<RefCell<Vec<String>>>,
-    has_custom_widths: bool,
-    ctx: &Ctx,
-    filter: &str,
-) {
-    clear(panel_box);
-    let current = cols.borrow().clone();
-
-    let heading = gtk::Label::new(Some("表示列（詳細リスト）"));
-    heading.add_css_class("dim-label");
-    heading.set_halign(gtk::Align::Start);
-    panel_box.append(&heading);
-
-    for (idx, col_id) in current.iter().enumerate() {
-        let row = build_column_row(
-            panel_box,
-            cols,
-            has_custom_widths,
-            ctx,
-            filter,
-            idx,
-            current.len(),
-            col_id,
-        );
-        panel_box.append(&row);
-    }
-
-    panel_box.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-    let add_label = gtk::Label::new(Some("列を追加"));
-    add_label.add_css_class("dim-label");
-    add_label.set_halign(gtk::Align::Start);
-    panel_box.append(&add_label);
-
-    let search = gtk::SearchEntry::new();
-    search.set_placeholder_text(Some("Type 名で絞り込み / 追加"));
-    search.set_text(filter);
-    search.set_position(-1);
-    let (pb, cs, c_ctx) = (panel_box.clone(), cols.clone(), ctx.clone());
-    search.connect_search_changed(move |entry| {
-        populate_columns_panel(
-            &pb,
-            &cs,
-            has_custom_widths,
-            &c_ctx,
-            &entry.text(),
-        );
-    });
-    panel_box.append(&search);
-
-    let candidates_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
-    let cands = candidate_columns(ctx, &current, filter);
-    for cand in cands.iter().take(12) {
-        let btn =
-            gtk::Button::with_label(&format!("＋ {}", column_title(cand)));
-        btn.add_css_class("flat");
-        btn.set_halign(gtk::Align::Fill);
-        btn.set_widget_name(&format!("col-add-{cand}"));
-        let (pb, cs, c_ctx, f_str, id_own) = (
-            panel_box.clone(),
-            cols.clone(),
-            ctx.clone(),
-            filter.to_string(),
-            cand.clone(),
-        );
-        btn.connect_clicked(move |_| {
-            let next = add_column(&cs.borrow(), &id_own);
-            emit_column_edit(&pb, &cs, has_custom_widths, &c_ctx, &f_str, next);
-        });
-        candidates_box.append(&btn);
-    }
-    let trimmed = filter.trim().to_ascii_lowercase();
-    if !trimmed.is_empty()
-        && !current.contains(&trimmed)
-        && !cands.contains(&trimmed)
-    {
-        let custom = gtk::Button::with_label(&format!("＋ {trimmed} を追加"));
-        custom.add_css_class("flat");
-        custom.set_widget_name("col-add-custom");
-        let (pb, cs, c_ctx, id_own) =
-            (panel_box.clone(), cols.clone(), ctx.clone(), trimmed);
-        custom.connect_clicked(move |_| {
-            let next = add_column(&cs.borrow(), &id_own);
-            emit_column_edit(&pb, &cs, has_custom_widths, &c_ctx, "", next);
-        });
-        candidates_box.append(&custom);
-    }
-
-    let scroller = gtk::ScrolledWindow::new();
-    scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
-    scroller.set_min_content_height(140);
-    scroller.set_max_content_height(220);
-    scroller.set_child(Some(&candidates_box));
-    panel_box.append(&scroller);
-
-    panel_box.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-    let reset_all = gtk::Button::with_label("全ての列幅をリセット");
-    reset_all.set_widget_name("col-reset-all-widths-btn");
-    reset_all.add_css_class("flat");
-    reset_all.set_halign(gtk::Align::Fill);
-    reset_all.set_sensitive(has_custom_widths);
-    let (panel, tx) = (ctx.panel.clone(), ctx.tx.clone());
-    reset_all.connect_clicked(move |_| {
-        panel.close();
-        tx.emit(Msg::ResetListColumnWidths);
-    });
-    panel_box.append(&reset_all);
 }
 
 impl ViewMenu {
@@ -819,9 +295,9 @@ impl ViewMenu {
         {
             let (state, font_box, dec, inc, tx) = (
                 self.state.clone(),
-                self.thumb_font_box.clone(),
-                self.thumb_font_dec.clone(),
-                self.thumb_font_inc.clone(),
+                self.thumb_font_box.downgrade(),
+                self.thumb_font_dec.downgrade(),
+                self.thumb_font_inc.downgrade(),
                 tx.clone(),
             );
             btn.connect_clicked(move |_| {
@@ -836,7 +312,11 @@ impl ViewMenu {
                 } else {
                     state.grid_size.get()
                 };
-                sync_thumb_font_controls(&font_box, &dec, &inc, size, next);
+                if let (Some(font_box), Some(dec), Some(inc)) =
+                    (font_box.upgrade(), dec.upgrade(), inc.upgrade())
+                {
+                    sync_thumb_font_controls(&font_box, &dec, &inc, size, next);
+                }
                 tx.emit(Msg::SetThumbTextFontSize(next));
             });
         }
@@ -844,18 +324,22 @@ impl ViewMenu {
 
     fn wire_bar_interactions(&self, tx: &Tx) {
         let motion = gtk::EventControllerMotion::new();
-        let (st_e, chev_e) = (self.state.clone(), self.chevron.clone());
+        let (st_e, chev_e) = (self.state.clone(), self.chevron.downgrade());
         motion.connect_enter(move |_, _, _| {
             st_e.bar_hovered.set(true);
             if st_e.collapsed.get() {
-                chev_e.queue_draw();
+                if let Some(chev_e) = chev_e.upgrade() {
+                    chev_e.queue_draw();
+                }
             }
         });
-        let (st_l, chev_l) = (self.state.clone(), self.chevron.clone());
+        let (st_l, chev_l) = (self.state.clone(), self.chevron.downgrade());
         motion.connect_leave(move |_| {
             st_l.bar_hovered.set(false);
             if st_l.collapsed.get() {
-                chev_l.queue_draw();
+                if let Some(chev_l) = chev_l.upgrade() {
+                    chev_l.queue_draw();
+                }
             }
         });
         self.bar.add_controller(motion);
@@ -864,18 +348,36 @@ impl ViewMenu {
         click.set_button(gdk::BUTTON_PRIMARY);
         let (state, bar, controls, badge, mini, btn, chev, tx) = (
             self.state.clone(),
-            self.bar.clone(),
-            self.controls.clone(),
-            self.size_badge.clone(),
-            self.mini_slider.clone(),
-            self.toggle_btn.clone(),
-            self.chevron.clone(),
+            self.bar.downgrade(),
+            self.controls.downgrade(),
+            self.size_badge.downgrade(),
+            self.mini_slider.downgrade(),
+            self.toggle_btn.downgrade(),
+            self.chevron.downgrade(),
             tx.clone(),
         );
         click.connect_released(move |_, _, x, y| {
             if !state.collapsed.get() {
                 return;
             }
+            let (
+                Some(bar),
+                Some(controls),
+                Some(badge),
+                Some(mini),
+                Some(btn),
+                Some(chev),
+            ) = (
+                bar.upgrade(),
+                controls.upgrade(),
+                badge.upgrade(),
+                mini.upgrade(),
+                btn.upgrade(),
+                chev.upgrade(),
+            )
+            else {
+                return;
+            };
             let on_toggle =
                 bar.pick(x, y, gtk::PickFlags::DEFAULT).is_some_and(|w| {
                     w == *btn.upcast_ref::<gtk::Widget>() || w.is_ancestor(&btn)
@@ -894,14 +396,14 @@ impl ViewMenu {
     fn wire_slider(&self, tx: &Tx) {
         let (state, icon, label, badge, ov, mini, font_box, dec, inc, tx) = (
             self.state.clone(),
-            self.size_icon.clone(),
-            self.size_label.clone(),
-            self.size_badge.clone(),
-            self.slider_overlay.clone(),
-            self.mini_slider.clone(),
-            self.thumb_font_box.clone(),
-            self.thumb_font_dec.clone(),
-            self.thumb_font_inc.clone(),
+            self.size_icon.downgrade(),
+            self.size_label.downgrade(),
+            self.size_badge.downgrade(),
+            self.slider_overlay.downgrade(),
+            self.mini_slider.downgrade(),
+            self.thumb_font_box.downgrade(),
+            self.thumb_font_dec.downgrade(),
+            self.thumb_font_inc.downgrade(),
             tx.clone(),
         );
         self.slider.connect_value_changed(move |scale| {
@@ -914,6 +416,28 @@ impl ViewMenu {
                 scale.set_value(idx as f64);
                 state.syncing.set(false);
             }
+            let (
+                Some(icon),
+                Some(label),
+                Some(badge),
+                Some(ov),
+                Some(mini),
+                Some(font_box),
+                Some(dec),
+                Some(inc),
+            ) = (
+                icon.upgrade(),
+                label.upgrade(),
+                badge.upgrade(),
+                ov.upgrade(),
+                mini.upgrade(),
+                font_box.upgrade(),
+                dec.upgrade(),
+                inc.upgrade(),
+            )
+            else {
+                return;
+            };
             let list_view = state.list_view.get();
             if list_view {
                 let next = CardSize::from_list_index(idx);
@@ -960,15 +484,33 @@ impl ViewMenu {
     fn wire_toggle_button(&self, tx: &Tx) {
         let (state, bar, controls, badge, mini, btn, chev, tx) = (
             self.state.clone(),
-            self.bar.clone(),
-            self.controls.clone(),
-            self.size_badge.clone(),
-            self.mini_slider.clone(),
-            self.toggle_btn.clone(),
-            self.chevron.clone(),
+            self.bar.downgrade(),
+            self.controls.downgrade(),
+            self.size_badge.downgrade(),
+            self.mini_slider.downgrade(),
+            self.toggle_btn.downgrade(),
+            self.chevron.downgrade(),
             tx.clone(),
         );
         self.toggle_btn.connect_clicked(move |_| {
+            let (
+                Some(bar),
+                Some(controls),
+                Some(badge),
+                Some(mini),
+                Some(btn),
+                Some(chev),
+            ) = (
+                bar.upgrade(),
+                controls.upgrade(),
+                badge.upgrade(),
+                mini.upgrade(),
+                btn.upgrade(),
+                chev.upgrade(),
+            )
+            else {
+                return;
+            };
             let next = !state.collapsed.get();
             apply_collapsed(
                 &state, &bar, &controls, &badge, &mini, &btn, &chev, next,
@@ -1093,235 +635,4 @@ fn apply_collapsed(
 }
 
 #[cfg(test)]
-mod tests {
-    use relm4::gtk;
-    use relm4::gtk::glib;
-    use relm4::gtk::prelude::*;
-
-    use super::{
-        add_column, badge_anchor_ratio, chevron_is_hovered, compute_badge_x,
-        mini_indicator_center_y, mini_indicator_shape,
-        mini_slider_right_reserve, mini_tick_height, move_column,
-        remove_column, slider_long_mark_index, MiniIndicatorShape, ViewMenu,
-    };
-    use crate::app::Msg;
-    use crate::model::db::Db;
-    use crate::model::view_prefs::CardSize;
-    use crate::ui::overlay::Panel;
-    use crate::ui::Ctx;
-
-    #[test]
-    fn slider_long_mark_index_points_to_icon_large() {
-        assert_eq!(
-            slider_long_mark_index(),
-            CardSize::IconLarge.slider_index()
-        );
-        assert_eq!(slider_long_mark_index(), 2);
-    }
-
-    #[test]
-    fn badge_positioning_and_mini_slider_helpers_follow_view_mode() {
-        assert!((badge_anchor_ratio(false) - (4.5 / 8.0)).abs() < 1e-6);
-        assert!((badge_anchor_ratio(true) - (4.0 / 7.0)).abs() < 1e-6);
-        assert!(compute_badge_x(20, 40, 0.5) == 0);
-        let grid_x = compute_badge_x(300, 40, badge_anchor_ratio(false));
-        let expected_mid = 10.0 + 280.0 * (4.5 / 8.0);
-        assert!((f64::from(grid_x) + 20.0 - expected_mid).abs() <= 1.0);
-        assert!(
-            mini_slider_right_reserve(true) > mini_slider_right_reserve(false)
-        );
-        assert_eq!(mini_indicator_shape(false), MiniIndicatorShape::Circle);
-        assert_eq!(
-            mini_indicator_shape(true),
-            MiniIndicatorShape::DownTriangle
-        );
-        assert!((mini_tick_height(false) - 2.5).abs() < 1e-6);
-        assert!((mini_tick_height(true) - 4.0).abs() < 1e-6);
-        assert!(
-            mini_indicator_center_y() + 1.9 <= 7.0 - mini_tick_height(false)
-        );
-    }
-
-    #[test]
-    fn view_menu_starts_expanded_and_toggles_collapsed_state_with_msg() {
-        use std::cell::RefCell;
-        use std::rc::Rc;
-
-        crate::on_gtk_thread(|| {
-            let db = Db::shared_samples();
-            let (tx, rx) = relm4::channel::<Msg>();
-            let seen = Rc::new(RefCell::new(Vec::new()));
-            let seen_c = seen.clone();
-            glib::MainContext::default().spawn_local(async move {
-                while let Some(msg) = rx.recv().await {
-                    seen_c.borrow_mut().push(msg);
-                }
-            });
-            let overlay = gtk::Overlay::new();
-            let ctx = Ctx {
-                tx,
-                db,
-                panel: Panel::new(&overlay),
-            };
-            let menu = ViewMenu::new(&ctx);
-
-            assert!(menu.controls.is_visible());
-            assert!(menu.size_badge.is_visible());
-            assert!(!menu.size_badge.can_target());
-            assert!(!menu.mini_slider.is_visible());
-            assert!(!menu.mini_slider.can_target());
-            assert_eq!(menu.mini_slider.content_height(), 7);
-            assert!(!menu.bar.has_css_class("items-view-menu-collapsed"));
-            assert!(menu.toggle_btn.has_css_class("items-view-menu-toggle"));
-            assert_eq!(
-                menu.size_icon.icon_name().as_deref(),
-                Some("user-home-symbolic")
-            );
-            assert_eq!(menu.size_label.label(), "大");
-            let first_ctrl = menu.controls.first_child().unwrap();
-            let last_ctrl = menu.controls.last_child().unwrap();
-            assert_eq!(first_ctrl.widget_name(), "items-size-slider-overlay");
-            assert_eq!(last_ctrl.widget_name(), "items-view-toggle");
-            let open_chevron = menu
-                .toggle_btn
-                .child()
-                .and_downcast::<gtk::DrawingArea>()
-                .expect("open toggle must use DrawingArea chevron");
-            assert_eq!(open_chevron.widget_name(), "items-view-menu-chevron");
-            assert_eq!(open_chevron.content_width(), 32);
-            assert_eq!(open_chevron.content_height(), 10);
-
-            menu.toggle_btn.emit_clicked();
-            assert!(!menu.controls.is_visible());
-            assert!(!menu.size_badge.is_visible());
-            assert!(menu.mini_slider.is_visible());
-            assert!(menu.bar.has_css_class("items-view-menu-collapsed"));
-            let chevron = menu
-                .toggle_btn
-                .child()
-                .and_downcast::<gtk::DrawingArea>()
-                .expect("collapsed toggle must keep DrawingArea chevron");
-            assert_eq!(chevron, open_chevron);
-            assert_eq!(chevron.content_width(), 32);
-            assert_eq!(chevron.content_height(), 6);
-            let ctx_main = glib::MainContext::default();
-            while ctx_main.iteration(false) {}
-            assert!(matches!(
-                seen.take().as_slice(),
-                [Msg::SetViewMenuCollapsed(true)]
-            ));
-
-            menu.toggle_btn.emit_clicked();
-            assert!(menu.controls.is_visible());
-            assert!(menu.size_badge.is_visible());
-            assert!(!menu.mini_slider.is_visible());
-            assert!(!menu.bar.has_css_class("items-view-menu-collapsed"));
-            assert_eq!(chevron.content_width(), 32);
-            assert_eq!(chevron.content_height(), 10);
-            while ctx_main.iteration(false) {}
-            assert!(matches!(
-                seen.take().as_slice(),
-                [Msg::SetViewMenuCollapsed(false)]
-            ));
-
-            menu.set_collapsed(true);
-            assert!(!menu.controls.is_visible());
-            assert!(!menu.size_badge.is_visible());
-            while ctx_main.iteration(false) {}
-            assert!(seen.take().is_empty());
-        });
-    }
-
-    #[test]
-    fn column_order_helpers_keep_name_first_and_mutate_others() {
-        let cols = vec![
-            "name".into(),
-            "size".into(),
-            "status".into(),
-            "mtime".into(),
-        ];
-        assert_eq!(move_column(&cols, 0, 1), cols);
-        assert_eq!(move_column(&cols, 1, -1), cols);
-        assert_eq!(
-            move_column(&cols, 2, -1),
-            vec!["name", "status", "size", "mtime"]
-        );
-        assert_eq!(
-            remove_column(&cols, "status"),
-            vec!["name", "size", "mtime"]
-        );
-        assert_eq!(remove_column(&cols, "name"), cols);
-        assert_eq!(
-            add_column(&cols, "project"),
-            vec!["name", "size", "status", "mtime", "project"]
-        );
-    }
-
-    #[test]
-    fn chevron_hover_tracks_whole_bar_only_when_collapsed() {
-        assert!(!chevron_is_hovered(false, false, false));
-        assert!(!chevron_is_hovered(false, false, true));
-        assert!(chevron_is_hovered(false, true, false));
-        assert!(chevron_is_hovered(true, false, true));
-        assert!(chevron_is_hovered(true, true, false));
-        assert!(!chevron_is_hovered(true, false, false));
-    }
-
-    #[test]
-    fn thumb_font_controls_show_on_thumbnail_sizes_and_emit_steps() {
-        use std::cell::RefCell;
-        use std::rc::Rc;
-
-        crate::on_gtk_thread(|| {
-            let db = Db::shared_samples();
-            let (tx, rx) = relm4::channel::<Msg>();
-            let seen = Rc::new(RefCell::new(Vec::new()));
-            let seen_c = seen.clone();
-            glib::MainContext::default().spawn_local(async move {
-                while let Some(msg) = rx.recv().await {
-                    seen_c.borrow_mut().push(msg);
-                }
-            });
-            let overlay = gtk::Overlay::new();
-            let ctx = Ctx {
-                tx,
-                db,
-                panel: Panel::new(&overlay),
-            };
-            let menu = ViewMenu::new(&ctx);
-
-            assert!(!menu.thumb_font_box.is_visible());
-            menu.sync(false, CardSize::Thumb4, CardSize::IconLarge, &[], 12);
-            assert!(menu.thumb_font_box.is_visible());
-            assert!(menu.thumb_font_dec.is_sensitive());
-            assert!(menu.thumb_font_inc.is_sensitive());
-
-            menu.thumb_font_inc.emit_clicked();
-            menu.thumb_font_dec.emit_clicked();
-            menu.thumb_font_dec.emit_clicked();
-            let main = glib::MainContext::default();
-            while main.iteration(false) {}
-            assert!(matches!(
-                seen.take().as_slice(),
-                [
-                    Msg::SetThumbTextFontSize(13),
-                    Msg::SetThumbTextFontSize(12),
-                    Msg::SetThumbTextFontSize(11),
-                ]
-            ));
-
-            menu.sync(false, CardSize::Thumb4, CardSize::IconLarge, &[], 6);
-            assert!(!menu.thumb_font_dec.is_sensitive());
-            assert!(menu.thumb_font_inc.is_sensitive());
-
-            menu.sync(false, CardSize::Thumb4, CardSize::IconLarge, &[], 24);
-            assert!(menu.thumb_font_dec.is_sensitive());
-            assert!(!menu.thumb_font_inc.is_sensitive());
-
-            menu.sync(true, CardSize::Thumb4, CardSize::IconLarge, &[], 12);
-            assert!(!menu.thumb_font_box.is_visible());
-            menu.sync(true, CardSize::Thumb4, CardSize::Thumb3, &[], 12);
-            assert!(menu.thumb_font_box.is_visible());
-        });
-    }
-}
+mod tests;

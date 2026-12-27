@@ -387,17 +387,88 @@ pub fn launch_external_app(
             ))
         }
         ResolvedOpenApp::Command(cmd) => {
-            let mut parts = cmd.split_whitespace();
-            let Some(prog) = parts.next() else {
-                return Err("コマンドが空です".into());
-            };
+            let tokens = parse_command_tokens(cmd)?;
+            let prog = &tokens[0];
+            let args = &tokens[1..];
+            let safe_path = safe_command_path_arg(path);
             std::process::Command::new(prog)
-                .args(parts)
-                .arg(path)
+                .args(args)
+                .arg(safe_path.as_ref())
                 .spawn()
                 .map_err(|e| format!("コマンドを実行できません: {e}"))?;
             Ok(format!("{prog} で開きました: {}", path.display()))
         }
+    }
+}
+
+fn parse_command_tokens(cmd: &str) -> Result<Vec<String>, String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = cmd.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match (quote, ch) {
+            (Some('\''), '\'') => quote = None,
+            (Some('\''), c) => current.push(c),
+            (Some('"'), '"') => quote = None,
+            (Some('"'), '\\') => match chars.peek().copied() {
+                Some(next @ ('"' | '\\')) => {
+                    chars.next();
+                    current.push(next);
+                }
+                _ => current.push('\\'),
+            },
+            (Some('"'), c) => current.push(c),
+            (None, q @ ('\'' | '"')) => {
+                in_token = true;
+                quote = Some(q);
+            }
+            (None, '\\') => {
+                in_token = true;
+                let Some(next) = chars.next() else {
+                    return Err("コマンド末尾のエスケープが未完了です".into());
+                };
+                current.push(next);
+            }
+            (None, c) if c.is_whitespace() => {
+                if in_token {
+                    tokens.push(std::mem::take(&mut current));
+                    in_token = false;
+                }
+            }
+            (None, c) => {
+                in_token = true;
+                current.push(c);
+            }
+            (Some(_), _) => unreachable!(),
+        }
+    }
+    if quote.is_some() {
+        return Err("コマンドの引用符が閉じられていません".into());
+    }
+    if in_token {
+        tokens.push(current);
+    }
+    if tokens.is_empty() {
+        return Err("コマンドが空です".into());
+    }
+    Ok(tokens)
+}
+
+fn safe_command_path_arg(path: &Path) -> std::borrow::Cow<'_, Path> {
+    use std::borrow::Cow;
+    #[cfg(unix)]
+    let leading_dash = {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().starts_with(b"-")
+    };
+    #[cfg(not(unix))]
+    let leading_dash = path.to_str().is_some_and(|s| s.starts_with('-'));
+    if path.is_relative() && leading_dash {
+        Cow::Owned(Path::new(".").join(path))
+    } else {
+        Cow::Borrowed(path)
     }
 }
 
@@ -542,5 +613,28 @@ mod tests {
                 cands.iter().map(|c| &c.label).collect::<Vec<_>>()
             );
         }
+    }
+
+    #[test]
+    fn parse_command_tokens_and_safe_path_handle_quotes_and_leading_dash() {
+        assert_eq!(
+            parse_command_tokens(r#""/opt/My App/ed" --flag 'a b' c\ d"#)
+                .unwrap(),
+            vec!["/opt/My App/ed", "--flag", "a b", "c d"]
+        );
+        assert_eq!(
+            parse_command_tokens(r#"ed "a\"b\\c""#).unwrap(),
+            vec!["ed", "a\"b\\c"]
+        );
+        assert!(parse_command_tokens("   ").is_err());
+        assert!(parse_command_tokens("ed \"unclosed").is_err());
+        assert_eq!(
+            safe_command_path_arg(Path::new("-note.txt")).as_ref(),
+            Path::new("./-note.txt")
+        );
+        assert_eq!(
+            safe_command_path_arg(Path::new("/tmp/-note.txt")).as_ref(),
+            Path::new("/tmp/-note.txt")
+        );
     }
 }

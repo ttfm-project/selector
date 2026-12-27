@@ -1,30 +1,27 @@
+mod edit;
 mod filter;
 mod samples;
 mod tag_query;
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::rc::Rc;
 
 use anyhow::{bail, Result};
 use ttfm::autocomplete::{resolve_ttql_candidates, TtqlRole};
-use ttfm::config::ConfirmMode;
-use ttfm::edit::confirm::ConfirmPrompt;
-use ttfm::edit::{DataInput, EditOp, EditResponse, QueryType, WriteOptions};
+use ttfm::edit::{EditOp, QueryType};
 use ttfm::indexing::Indexer;
 use ttfm::tag::TagRegistry;
-use ttfm::types::{ItemId, Order as SortOrder, Seed};
-use ttfm::{
-    Item, ItemKind, SearchOptions, SearchResponse, Store, TagType, TypedTag,
-};
+use ttfm::types::{Order as SortOrder, Seed};
+use ttfm::{Item, SearchOptions, SearchResponse, Store, TagType, TypedTag};
 
 #[cfg(test)]
 pub(in crate::model) use self::filter::parse_tag_row;
+use self::filter::scan_tag_partitions;
 #[cfg(test)]
 pub use self::filter::Page;
-use self::filter::{dedup_tags, dedup_types, scan_tag_partitions};
 pub use self::filter::{
     DeleteResult, DeleteSummary, TagCursor, TagFilter, TypeEntry, TypeMatch,
 };
@@ -34,11 +31,13 @@ pub(crate) use self::samples::sample_file_bytes;
 use self::samples::{copy_dir_all, sample_template_root, SharedSampleSlot};
 use self::samples::{create_temp_root, write_samples, SAMPLE_TAGS};
 use self::tag_query::{CachedTagQuery, CrossDictCache};
+#[cfg(test)]
 pub(crate) use super::tags::escape_ttql_quoted;
 use super::tags::{
-    definition_key, id_query, parse_tag_title, resolve_type_properties,
-    tag_text, TypeProperties,
+    definition_key, parse_tag_title, resolve_type_properties, tag_text,
+    TypeProperties,
 };
+#[cfg(test)]
 pub(in crate::model) use super::tags::{tag_exact_query, tag_glob_query};
 
 pub const PAGE_SIZE: usize = 60;
@@ -88,6 +87,8 @@ pub struct Db {
     cross_dict_cache: RefCell<CrossDictCache>,
     #[cfg(test)]
     tag_query_count: Cell<usize>,
+    #[cfg(test)]
+    read_only: bool,
 }
 
 fn edit_op<'a>(
@@ -135,6 +136,8 @@ impl Db {
             cross_dict_cache: RefCell::new(CrossDictCache::default()),
             #[cfg(test)]
             tag_query_count: Cell::new(0),
+            #[cfg(test)]
+            read_only: false,
         })
     }
 
@@ -182,10 +185,10 @@ impl Db {
                 return Rc::clone(db);
             }
             let db_dir = sample_template_root().join("db");
-            let db = Rc::new(
-                Self::open_db_dir(db_dir, None)
-                    .expect("shared sample db must open"),
-            );
+            let mut inner = Self::open_db_dir(db_dir, None)
+                .expect("shared sample db must open");
+            inner.read_only = true;
+            let db = Rc::new(inner);
             *slot = Some(Rc::clone(&db));
             db
         })
@@ -193,6 +196,14 @@ impl Db {
 
     pub fn epoch(&self) -> u64 {
         self.epoch.get()
+    }
+
+    pub(self) fn assert_writable(&self) {
+        #[cfg(test)]
+        assert!(
+            !self.read_only,
+            "attempted to mutate Db::shared_samples(); use Db::with_samples()"
+        );
     }
 
     fn invalidate_cache(&self) {
@@ -274,31 +285,6 @@ impl Db {
         names
     }
 
-    pub(crate) fn edit_noconfirm(
-        &self,
-        search: &str,
-        edit: Option<&str>,
-        query_type: QueryType,
-    ) -> Result<EditResponse> {
-        self.invalidate_cache();
-        let op = edit_op(search, edit, query_type)?;
-        let res = ttfm::edit::edit_with_io(
-            &self.store,
-            &self.registry,
-            op,
-            WriteOptions::noconfirm(),
-            &mut Vec::new(),
-            &mut std::io::empty(),
-            &mut std::io::sink(),
-        )?;
-        self.refresh_type_configs();
-        Ok(res)
-    }
-
-    fn seed(&self, search: &str, tag: &str) -> Result<EditResponse> {
-        self.edit_noconfirm(search, Some(tag), QueryType::Tag)
-    }
-
     fn slice_page(
         items: &[Item],
         query: &str,
@@ -374,112 +360,6 @@ impl Db {
 
     pub fn items(&self, query: &str) -> Result<Vec<Item>> {
         Ok(self.search(query, SearchOptions::default())?.results)
-    }
-
-    pub fn edit(
-        &self,
-        search: &str,
-        edit: Option<&str>,
-        query_type: QueryType,
-        prompt: &mut dyn ConfirmPrompt,
-    ) -> Result<EditResponse> {
-        self.edit_with_options(
-            search,
-            edit,
-            query_type,
-            WriteOptions::interactive().on_confirm(ConfirmMode::Always),
-            prompt,
-        )
-    }
-
-    pub fn edit_with_options(
-        &self,
-        search: &str,
-        edit: Option<&str>,
-        query_type: QueryType,
-        options: WriteOptions,
-        prompt: &mut dyn ConfirmPrompt,
-    ) -> Result<EditResponse> {
-        self.invalidate_cache();
-        let op = edit_op(search, edit, query_type)?;
-        let res = ttfm::edit::edit_with_prompt(
-            &self.store,
-            &self.registry,
-            op,
-            options,
-            &mut Vec::new(),
-            prompt,
-        )?;
-        self.refresh_type_configs();
-        Ok(res)
-    }
-
-    pub fn edit_with_data_input(
-        &self,
-        search: &str,
-        edit: Option<&str>,
-        query_type: QueryType,
-        options: WriteOptions,
-        prompt: &mut dyn ConfirmPrompt,
-        input: &mut dyn DataInput,
-    ) -> Result<EditResponse> {
-        self.invalidate_cache();
-        let op = edit_op(search, edit, query_type)?;
-        let res = ttfm::edit::edit_with_input(
-            &self.store,
-            &self.registry,
-            op,
-            options,
-            &mut Vec::new(),
-            prompt,
-            input,
-        )?;
-        self.refresh_type_configs();
-        Ok(res)
-    }
-
-    pub fn replace(
-        &self,
-        old: &str,
-        new: &str,
-        prompt: &mut dyn ConfirmPrompt,
-    ) -> Result<EditResponse> {
-        self.invalidate_cache();
-        let res = ttfm::edit::edit_with_prompt(
-            &self.store,
-            &self.registry,
-            EditOp::Replace { old, new },
-            WriteOptions::interactive().on_confirm(ConfirmMode::Always),
-            &mut Vec::new(),
-            prompt,
-        )?;
-        self.refresh_type_configs();
-        Ok(res)
-    }
-
-    pub fn decal_with_options(
-        &self,
-        from: &str,
-        type_query: &str,
-        to: &str,
-        options: WriteOptions,
-        prompt: &mut dyn ConfirmPrompt,
-    ) -> Result<EditResponse> {
-        self.invalidate_cache();
-        let res = ttfm::edit::edit_with_prompt(
-            &self.store,
-            &self.registry,
-            EditOp::Decal {
-                from,
-                type_query,
-                to,
-            },
-            options,
-            &mut Vec::new(),
-            prompt,
-        )?;
-        self.refresh_type_configs();
-        Ok(res)
     }
 
     pub fn panel_candidates(&self, text: &str) -> Vec<String> {
@@ -617,231 +497,6 @@ impl Db {
     ) -> (Vec<Option<TypedTag>>, bool) {
         self.projection_rows_with_seed(query, offset, None)
     }
-
-    pub fn create_type(&self, tag_type: &TagType) -> Result<bool> {
-        if self.knows_type(tag_type) {
-            return Ok(false);
-        }
-        self.invalidate_cache();
-        let name = tag_type.to_string();
-        let id = ttfm::add_item(&self.store, &self.registry, "type", &name)?;
-        ttfm::rank::set_rank_by_id(
-            &self.store,
-            &self.registry,
-            id,
-            ItemKind::Type,
-            super::rank_adjust::CREATED_ITEM_RANK,
-        )?;
-        self.refresh_type_configs();
-        Ok(true)
-    }
-
-    pub fn create_tag(&self, tag: &TypedTag) -> Result<bool> {
-        if self.is_defined(tag) {
-            return Ok(false);
-        }
-        self.invalidate_cache();
-        let content = tag.to_string();
-        let id = ttfm::add_item(&self.store, &self.registry, "tag", &content)?;
-        ttfm::rank::set_rank_by_id(
-            &self.store,
-            &self.registry,
-            id,
-            ItemKind::Tag,
-            super::rank_adjust::CREATED_ITEM_RANK,
-        )?;
-        Ok(true)
-    }
-
-    /// Count stored items and tag definitions affected by deleting `tags`.
-    pub fn plan_delete_tags(&self, tags: &[TypedTag]) -> Result<DeleteSummary> {
-        let unique = dedup_tags(tags)?;
-        let mut item_ids = HashSet::new();
-        let mut stored_tag_defs = 0;
-        for tag in &unique {
-            for item in self.items(&tag_text(tag))? {
-                if item.id.is_stored() {
-                    item_ids.insert(item.id);
-                }
-            }
-            if self
-                .find_tag_item(tag)
-                .is_some_and(|item| item.id.is_stored())
-            {
-                stored_tag_defs += 1;
-            }
-        }
-        Ok(DeleteSummary {
-            affected_items: item_ids.len(),
-            stored_tag_defs,
-            stored_type_defs: 0,
-        })
-    }
-
-    /// Untag `tags` from all matching items and delete stored tag definitions.
-    pub fn delete_library_tags(
-        &self,
-        tags: &[TypedTag],
-    ) -> Result<DeleteResult> {
-        let unique = dedup_tags(tags)?;
-        let mut out = DeleteResult::default();
-        for tag in &unique {
-            let expr = tag_text(tag);
-            if !self.items(&expr)?.is_empty() {
-                let res =
-                    self.edit_noconfirm(&expr, Some(&expr), QueryType::Untag)?;
-                out.untagged_items += res.updated + res.deleted;
-            }
-            if self
-                .find_tag_item(tag)
-                .is_some_and(|item| item.id.is_stored())
-            {
-                let def_q = tag_exact_query(tag);
-                let res = self.edit_noconfirm(
-                    &def_q,
-                    Some("item_id:"),
-                    QueryType::Untag,
-                )?;
-                out.deleted_defs += res.deleted;
-            }
-        }
-        Ok(out)
-    }
-
-    /// Count items, tag defs, and type defs affected by deleting `types`.
-    pub fn plan_delete_types(
-        &self,
-        types: &[TagType],
-    ) -> Result<DeleteSummary> {
-        let unique = dedup_types(types)?;
-        let mut item_ids = HashSet::new();
-        let mut stored_tag_defs = 0;
-        let mut stored_type_defs = 0;
-        for tag_type in &unique {
-            let name = tag_type.to_string();
-            for item in self.items(&format!("{name}:*"))? {
-                if item.id.is_stored() {
-                    item_ids.insert(item.id);
-                }
-            }
-            for item in self.items(&tag_glob_query(&name, ""))? {
-                if item.item_kind == ItemKind::Tag && item.id.is_stored() {
-                    stored_tag_defs += 1;
-                }
-            }
-            if self
-                .find_type_item(tag_type)
-                .is_some_and(|item| item.id.is_stored())
-            {
-                stored_type_defs += 1;
-            }
-        }
-        Ok(DeleteSummary {
-            affected_items: item_ids.len(),
-            stored_tag_defs,
-            stored_type_defs,
-        })
-    }
-
-    /// Untag `types` from all items and remove stored tag & type definitions.
-    pub fn delete_library_types(
-        &self,
-        types: &[TagType],
-    ) -> Result<DeleteResult> {
-        let unique = dedup_types(types)?;
-        let mut out = DeleteResult::default();
-        for tag_type in &unique {
-            let name = tag_type.to_string();
-            let attached_q = format!("{name}:*");
-            if !self.items(&attached_q)?.is_empty() {
-                let res = self.edit_noconfirm(
-                    &attached_q,
-                    Some(&format!("{name}:")),
-                    QueryType::Untag,
-                )?;
-                out.untagged_items += res.updated + res.deleted;
-            }
-            let tag_defs_q = tag_glob_query(&name, "");
-            let has_tag_defs = self
-                .items(&tag_defs_q)?
-                .iter()
-                .any(|i| i.item_kind == ItemKind::Tag && i.id.is_stored());
-            if has_tag_defs {
-                let res = self.edit_noconfirm(
-                    &tag_defs_q,
-                    Some("item_id:"),
-                    QueryType::Untag,
-                )?;
-                out.deleted_defs += res.deleted;
-            }
-            if self
-                .find_type_item(tag_type)
-                .is_some_and(|item| item.id.is_stored())
-            {
-                let res = self.edit_noconfirm(
-                    &format!("type:{name}"),
-                    Some("item_id:"),
-                    QueryType::Untag,
-                )?;
-                out.deleted_defs += res.deleted;
-            }
-        }
-        Ok(out)
-    }
-
-    /// Untag `tags` from selected `ids` while preserving library definitions.
-    pub fn untag_items_tags(
-        &self,
-        ids: &[ItemId],
-        tags: &[TypedTag],
-    ) -> Result<usize> {
-        let unique = dedup_tags(tags)?;
-        if ids.is_empty() {
-            return Ok(0);
-        }
-        let search = id_query(ids);
-        let edit = unique.iter().map(tag_text).collect::<Vec<_>>().join(" ");
-        let res =
-            self.edit_noconfirm(&search, Some(&edit), QueryType::Untag)?;
-        Ok(res.updated + res.deleted)
-    }
-
-    /// Untag all tags of `types` from selected `ids` while keeping defs.
-    pub fn untag_items_types(
-        &self,
-        ids: &[ItemId],
-        types: &[TagType],
-    ) -> Result<usize> {
-        let unique = dedup_types(types)?;
-        if ids.is_empty() {
-            return Ok(0);
-        }
-        let search = id_query(ids);
-        let edit = unique
-            .iter()
-            .map(|ty| format!("{ty}:"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let res =
-            self.edit_noconfirm(&search, Some(&edit), QueryType::Untag)?;
-        Ok(res.updated + res.deleted)
-    }
-
-    pub fn register(&self, paths: &[PathBuf]) -> Result<Vec<ItemId>> {
-        self.invalidate_cache();
-        Indexer::new(&self.store, &self.registry).run(paths, None, false)?;
-        self.ids_of(paths)
-    }
-
-    pub fn ids_of(&self, paths: &[PathBuf]) -> Result<Vec<ItemId>> {
-        let mut ids = Vec::new();
-        for path in paths {
-            let escaped = escape_ttql_quoted(&path.to_string_lossy(), false);
-            let query = format!("path:\"{escaped}\"");
-            ids.extend(self.items(&query)?.first().map(|item| item.id));
-        }
-        Ok(ids)
-    }
 }
 
 impl Drop for Db {
@@ -856,119 +511,4 @@ impl Drop for Db {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::rc::Rc;
-
-    use ttfm::{ItemKind, TagType};
-
-    use super::samples::{sample_file_bytes, SharedSampleSlot};
-    use super::Db;
-    use crate::model::tags::parse_tag;
-
-    #[test]
-    fn shared_samples_tls_slot_has_no_destructor() {
-        assert!(!std::mem::needs_drop::<SharedSampleSlot>());
-    }
-
-    #[test]
-    fn with_samples_isolates_copies_and_shared_samples_reuses_instance() {
-        let a = Db::with_samples().unwrap();
-        let b = Db::with_samples().unwrap();
-        let seeded = parse_tag("project:selector").unwrap();
-        assert!(a.knows_tag(&seeded));
-        assert!(b.knows_tag(&seeded));
-
-        let iso_mood = TagType::from("iso_mood");
-        let iso_tag = parse_tag("project:iso_only").unwrap();
-        assert!(a.create_type(&iso_mood).unwrap());
-        assert!(a.create_tag(&iso_tag).unwrap());
-        assert!(a.knows_type(&iso_mood));
-        assert!(a.knows_tag(&iso_tag));
-        assert!(!b.knows_type(&iso_mood));
-        assert!(!b.knows_tag(&iso_tag));
-
-        let s1 = Db::shared_samples();
-        let s2 = Db::shared_samples();
-        assert!(Rc::ptr_eq(&s1, &s2));
-        assert!(s1.knows_tag(&seeded));
-    }
-
-    #[test]
-    fn find_tag_item_and_find_type_item_return_full_items() {
-        let db = Db::with_samples().unwrap();
-        let proj = parse_tag("project:selector").unwrap();
-        assert!(db.find_tag_item(&proj).is_none());
-
-        let beta = parse_tag("project:beta").unwrap();
-        assert!(db.create_tag(&beta).unwrap());
-        let found = db.find_tag_item(&beta).unwrap();
-        assert_eq!(found.item_kind, ItemKind::Tag);
-        assert!(found.id.is_stored());
-        assert_eq!(db.tag_rank(&beta), Some(found.rank));
-
-        let missing = parse_tag("project:does_not_exist").unwrap();
-        assert!(db.find_tag_item(&missing).is_none());
-        assert!(db.tag_rank(&missing).is_none());
-
-        let mood = TagType::from("mood");
-        assert!(db.find_type_item(&mood).is_none());
-        assert!(db.create_type(&mood).unwrap());
-        let found_type = db.find_type_item(&mood).unwrap();
-        assert_eq!(found_type.item_kind, ItemKind::Type);
-        assert!(found_type.id.is_stored());
-    }
-
-    #[test]
-    fn sample_file_bytes_produce_valid_png_jpg_and_multiline_text() {
-        let png = sample_file_bytes("photos/cat.png");
-        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
-
-        let jpg = sample_file_bytes("photos/sea.jpg");
-        assert!(jpg.starts_with(&[0xFF, 0xD8, 0xFF]));
-        assert!(jpg.ends_with(&[0xFF, 0xD9]));
-
-        let readme = sample_file_bytes("selector/README.md");
-        let text = std::str::from_utf8(&readme).unwrap();
-        assert!(text.lines().count() >= 10);
-        assert!(text.contains("TTFM Selector"));
-
-        crate::on_gtk_thread(move || {
-            use relm4::gtk::prelude::*;
-            use relm4::gtk::{gdk, gio};
-
-            let dir = crate::test_support::TempHome::new("sample-img-decode");
-            let png_path = dir.join("cat.png");
-            let jpg_path = dir.join("sea.jpg");
-            std::fs::write(&png_path, png).unwrap();
-            std::fs::write(&jpg_path, jpg).unwrap();
-
-            let png_tex =
-                gdk::Texture::from_file(&gio::File::for_path(&png_path))
-                    .expect("sample PNG must decode");
-            assert_eq!((png_tex.width(), png_tex.height()), (128, 96));
-
-            let jpg_tex =
-                gdk::Texture::from_file(&gio::File::for_path(&jpg_path))
-                    .expect("sample JPEG must decode");
-            assert_eq!((jpg_tex.width(), jpg_tex.height()), (128, 96));
-
-            let pano_path = dir.join("panorama.jpg");
-            let tower_path = dir.join("tower.jpg");
-            std::fs::write(
-                &pano_path,
-                sample_file_bytes("photos/panorama.jpg"),
-            )
-            .unwrap();
-            std::fs::write(&tower_path, sample_file_bytes("photos/tower.jpg"))
-                .unwrap();
-            let pano_tex =
-                gdk::Texture::from_file(&gio::File::for_path(&pano_path))
-                    .expect("sample panorama JPEG must decode");
-            assert_eq!((pano_tex.width(), pano_tex.height()), (4000, 1200));
-            let tower_tex =
-                gdk::Texture::from_file(&gio::File::for_path(&tower_path))
-                    .expect("sample tower JPEG must decode");
-            assert_eq!((tower_tex.width(), tower_tex.height()), (1200, 4000));
-        });
-    }
-}
+mod tests;

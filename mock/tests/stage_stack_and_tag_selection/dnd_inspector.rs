@@ -31,7 +31,7 @@ fn run_system_expander_arrow_and_rubberband() {
     let _win = crate::test_window(960, 620, &overlay);
 
     side.show_inspector(0, Vec::new(), 1);
-    pump(Duration::from_millis(30));
+    pump_layout();
 
     // 1. Expander arrow (including left edge) clears Paned separator,
     // and "システム" starts expanded by default.
@@ -67,7 +67,7 @@ fn run_system_expander_arrow_and_rubberband() {
     }
 
     // 2. Default-expanded "システム" lets gap drag select system tags.
-    pump(Duration::from_millis(20));
+    pump_layout();
 
     let sys_box = exp.child().expect("system expander child must exist");
     let sys_flow = descendants(&sys_box)
@@ -97,7 +97,7 @@ fn run_system_expander_arrow_and_rubberband() {
         let target = (vadj.value() + f64::from(flow_pt.y()) - 40.0)
             .clamp(vadj.lower(), (vadj.upper() - vadj.page_size()).max(0.0));
         vadj.set_value(target);
-        pump(Duration::from_millis(20));
+        pump_layout();
     }
 
     let b0 = sys_chips[0].compute_bounds(sc_w).unwrap();
@@ -121,7 +121,7 @@ fn run_system_expander_arrow_and_rubberband() {
         &[&(end_x - gap_x), &(end_y - gap_y)],
     );
     drag.emit_by_name::<()>("drag-end", &[&0.0_f64, &0.0_f64]);
-    pump(Duration::from_millis(20));
+    pump_once();
 
     assert!(sys_chips[0].has_css_class("tag-chip-selected"));
     assert!(sys_chips[1].has_css_class("tag-chip-selected"));
@@ -154,7 +154,7 @@ fn run_selected_frames_and_system_collapse() {
     let _win = crate::test_window(360, 680, &overlay);
 
     side.show_inspector(0, Vec::new(), 1);
-    pump(Duration::from_millis(30));
+    pump_layout();
 
     // 1. System section starts expanded with system chips loaded.
     let sys_exp = named_widget(&side.inspector, "system-tags-expander")
@@ -176,7 +176,7 @@ fn run_selected_frames_and_system_collapse() {
     let attached = vec![(album, 1), (todo, 1), (kind, 1)];
     side.set_focused(true);
     side.show_inspector(1, attached.clone(), 1);
-    pump(Duration::from_millis(30));
+    pump_layout();
 
     let tags_frame = named_widget(&side.inspector, "selected-tags-frame");
     let tags_exp = named_widget(&tags_frame, "selected-tags-expander")
@@ -188,7 +188,7 @@ fn run_selected_frames_and_system_collapse() {
 
     // 3. Collapsing unmaps attached chips, keeps #side-add-attach mapped.
     tags_exp.set_expanded(false);
-    pump(Duration::from_millis(20));
+    pump_layout();
     let exp_body = tags_exp.child().unwrap();
     let attached_todo = descendants(&exp_body)
         .into_iter()
@@ -206,7 +206,7 @@ fn run_selected_frames_and_system_collapse() {
         .expect("single finder-entry must exist");
     finder_entry.set_text("project:brandnew");
     side.show_inspector(1, attached.clone(), 1);
-    pump(Duration::from_millis(20));
+    pump_layout();
     let add_attach = named_widget(&tags_frame, "side-add-attach");
     assert!(add_attach.is_visible() && add_attach.is_mapped());
     assert!(add_attach.is_ancestor(&tags_frame));
@@ -215,7 +215,7 @@ fn run_selected_frames_and_system_collapse() {
     // 4. Drag over visible tags skips collapsed attached chips.
     finder_entry.set_text("");
     side.show_inspector(1, attached.clone(), 1);
-    pump(Duration::from_millis(20));
+    pump_layout();
     let attached_todo = descendants(&exp_body)
         .into_iter()
         .find(|w| {
@@ -246,7 +246,7 @@ fn run_selected_frames_and_system_collapse() {
         &[&(end_x - start_x), &(end_y - start_y)],
     );
     drag.emit_by_name::<()>("drag-end", &[&0.0_f64, &0.0_f64]);
-    pump(Duration::from_millis(20));
+    pump_layout();
     assert!(lib_chip.has_css_class("tag-chip-selected"));
     assert!(!attached_todo.has_css_class("tag-chip-selected"));
 
@@ -254,12 +254,12 @@ fn run_selected_frames_and_system_collapse() {
     tags_exp.set_expanded(true);
     side.show_types_tab();
     side.show_inspector(1, attached, 1);
-    pump(Duration::from_millis(20));
+    pump_layout();
     assert!(tags_exp.is_expanded());
     let types_lbl = tags_exp.label().unwrap_or_default();
     assert!(types_lbl.contains("1 件") && types_lbl.contains("3"));
     tags_exp.set_expanded(false);
-    pump(Duration::from_millis(10));
+    pump_layout();
     assert!(!tags_exp.is_expanded());
 
     // 6. Exiting focus resets the selected expander to expanded.
@@ -320,7 +320,7 @@ fn run_right_pane_dnd_selected_unselected() {
     let proj = parse_tag("project:selector").unwrap();
     side.set_focused(true);
     side.show_inspector(1, vec![(todo.clone(), 1)], 1);
-    pump(Duration::from_millis(30));
+    pump_once();
 
     let tags_frame = named_widget(&side.inspector, "selected-tags-frame");
     let tags_exp = named_widget(&tags_frame, "selected-tags-expander")
@@ -343,7 +343,7 @@ fn run_right_pane_dnd_selected_unselected() {
 
     // b. Collapsed #selected-tags-frame still emits Zone::SideSelected.
     tags_exp.set_expanded(false);
-    pump(Duration::from_millis(15));
+    pump_layout();
     emit_drop(&tags_frame, Payload::Tag(proj.clone(), Origin::Library));
     let msgs = drain(&seen);
     assert!(
@@ -357,7 +357,7 @@ fn run_right_pane_dnd_selected_unselected() {
 
     // c. Expanded attached chip drop emits Chip(_, Origin::Inspector).
     tags_exp.set_expanded(true);
-    pump(Duration::from_millis(15));
+    pump_once();
     let exp_body = tags_exp.child().unwrap();
     let todo_chip = descendants(&exp_body)
         .into_iter()
@@ -425,158 +425,6 @@ fn run_right_pane_dnd_selected_unselected() {
         side_tag_drop_action(&ins_p, true),
         Some(SideTagAction::Ignore)
     );
-}
-
-#[test]
-fn fixed_and_intrinsic_attributes_appear_in_selected_frame_and_system_list() {
-    crate::on_gtk_thread(run_fixed_intrinsic_attributes);
-}
-
-fn run_fixed_intrinsic_attributes() {
-    use ttfm::edit::QueryType;
-    use AlwaysConfirm as Yes;
-
-    let (ctx, overlay, _seen) = setup_mutable();
-    let side = Side::new(&ctx);
-    overlay.set_child(Some(&side.inspector));
-    let _win = crate::test_window(360, 680, &overlay);
-
-    let item = ctx.db.items("name:main.rs").unwrap()[0].clone();
-    let all_tags = item_all_tags(&item);
-    let has_type =
-        |t: &str| all_tags.iter().any(|tag| tag.tag_type().as_str() == t);
-    for req in ["item_id", "item_kind", "origin", "rank", "size", "mtime"] {
-        assert!(has_type(req), "missing {req} in {all_tags:?}");
-    }
-    let mut texts: Vec<String> =
-        all_tags.iter().map(|t| t.to_string()).collect();
-    texts.sort();
-    let mut dedup = texts.clone();
-    dedup.dedup();
-    assert_eq!(texts.len(), dedup.len(), "duplicate tags in item_all_tags");
-
-    let counts: Vec<(TypedTag, usize)> =
-        all_tags.iter().cloned().map(|t| (t, 1)).collect();
-    side.set_focused(true);
-    side.show_inspector(1, counts, 1);
-    pump(Duration::from_millis(30));
-
-    let tags_frame = named_widget(&side.inspector, "selected-tags-frame");
-    let chip_by_prefix = |prefix: &str| -> gtk::Widget {
-        descendants(&tags_frame)
-            .into_iter()
-            .find(|w| {
-                (w.has_css_class("tag-chip")
-                    || w.has_css_class("tag-chip-forbidden"))
-                    && w.tooltip_text().is_some_and(|t| t.starts_with(prefix))
-            })
-            .unwrap_or_else(|| panic!("missing chip {prefix}"))
-    };
-
-    for prefix in ["item_kind:", "origin:", "size:"] {
-        let chip = chip_by_prefix(prefix);
-        assert!(
-            chip.has_css_class("tag-chip-forbidden"),
-            "{prefix} must have tag-chip-forbidden"
-        );
-        right_click_widget(&chip);
-        pump(Duration::from_millis(15));
-        let labels = panel_button_labels(&overlay);
-        assert!(
-            !labels.contains(&"タグを外す".to_string()),
-            "{prefix} menu must omit untag: {labels:?}"
-        );
-        ctx.panel.close();
-    }
-    let item_id_chip = chip_by_prefix("item_id:");
-    assert!(item_id_chip.has_css_class("tag-chip"));
-    assert!(!item_id_chip.has_css_class("tag-chip-unremovable"));
-    assert!(!item_id_chip.has_css_class("tag-chip-forbidden"));
-    right_click_widget(&item_id_chip);
-    pump(Duration::from_millis(15));
-    let id_labels = panel_button_labels(&overlay);
-    assert!(
-        !id_labels.contains(&"タグを編集".to_string()),
-        "item_id: menu must omit edit: {id_labels:?}"
-    );
-    assert!(
-        id_labels.contains(&"タグを外す".to_string()),
-        "item_id: menu must include untag: {id_labels:?}"
-    );
-    ctx.panel.close();
-
-    let path_chip = chip_by_prefix("path:");
-    assert!(path_chip.has_css_class("tag-chip"));
-    assert!(!path_chip.has_css_class("tag-chip-unremovable"));
-    assert!(!path_chip.has_css_class("tag-chip-forbidden"));
-    right_click_widget(&path_chip);
-    pump(Duration::from_millis(15));
-    let path_labels = panel_button_labels(&overlay);
-    assert_eq!(path_labels.first().map(String::as_str), Some("タグを編集"));
-    assert!(
-        path_labels.contains(&"タグを外す".to_string()),
-        "path: menu must include untag: {path_labels:?}"
-    );
-    ctx.panel.close();
-
-    let mtime_chip = chip_by_prefix("mtime:");
-    assert!(mtime_chip.has_css_class("tag-chip"));
-    assert!(mtime_chip.has_css_class("tag-chip-unremovable"));
-    assert!(!mtime_chip.has_css_class("tag-chip-forbidden"));
-    right_click_widget(&mtime_chip);
-    pump(Duration::from_millis(15));
-    let mtime_labels = panel_button_labels(&overlay);
-    assert_eq!(mtime_labels.first().map(String::as_str), Some("タグを編集"));
-    assert!(
-        !mtime_labels.contains(&"タグを外す".to_string()),
-        "mtime: menu must omit untag: {mtime_labels:?}"
-    );
-    ctx.panel.close();
-    let rank_chip = chip_by_prefix("rank:");
-    assert!(rank_chip.has_css_class("tag-chip"));
-    assert!(!rank_chip.has_css_class("tag-chip-forbidden"));
-
-    side.show_types_tab();
-    side.show_inspector(
-        1,
-        all_tags.iter().cloned().map(|t| (t, 1)).collect(),
-        1,
-    );
-    pump(Duration::from_millis(20));
-    let types_frame = named_widget(&side.inspector, "selected-tags-frame");
-    let type_labels = visible_label_texts(&types_frame);
-    for req in ["item_id", "item_kind", "origin", "rank", "size", "mtime"] {
-        assert!(
-            type_labels.iter().any(|l| l.starts_with(req)),
-            "missing type {req} in {type_labels:?}"
-        );
-    }
-
-    let mut sys_texts = Vec::new();
-    let mut cursor = Some(TagCursor::default());
-    while let Some(at) = cursor {
-        let page = ctx.db.system_tag_page(&TagFilter::default(), at);
-        sys_texts.extend(page.entries.iter().map(|t| t.to_string()));
-        cursor = page.next;
-    }
-    assert!(sys_texts.contains(&"item_kind:file".to_string()));
-    assert!(sys_texts.contains(&"origin:file".to_string()));
-    assert!(sys_texts.contains(&"rank:0".to_string()));
-    assert!(sys_texts.iter().any(|s| s.starts_with("item_id:")));
-    assert!(sys_texts.iter().any(|s| s.starts_with("size:")));
-    assert!(sys_texts.iter().any(|s| s.starts_with("mtime:")));
-
-    let mut yes = Yes;
-    ctx.db
-        .edit("name:main.rs", Some("rank:5"), QueryType::Tag, &mut yes)
-        .unwrap();
-    let rank_page = ctx
-        .db
-        .system_tag_page(&TagFilter::new("rank", ""), TagCursor::default());
-    let ranks: Vec<String> =
-        rank_page.entries.iter().map(|t| t.to_string()).collect();
-    assert!(ranks.contains(&"rank:0".to_string()), "{ranks:?}");
-    assert!(ranks.contains(&"rank:5".to_string()), "{ranks:?}");
 }
 
 #[test]
@@ -679,10 +527,15 @@ fn run_drop_targets_pre_accept() {
 
 #[test]
 fn type_chips_use_colon_and_tab_finder_dnd_filters_with_exact_highlight() {
-    crate::on_gtk_thread(run_type_chips_and_tab_finder_dnd);
+    let db = Db::with_samples().unwrap();
+    let todo_extra = parse_tag("status:todo_extra").unwrap();
+    assert!(db.create_tag(&todo_extra).unwrap());
+    crate::on_gtk_thread(move || {
+        run_type_chips_and_tab_finder_dnd(db, todo_extra)
+    });
 }
 
-fn run_type_chips_and_tab_finder_dnd() {
+fn run_type_chips_and_tab_finder_dnd(db: Db, todo_extra: ttfm::TypedTag) {
     use relm4::gtk::glib::translate::ToGlibPtr;
 
     let emit_drop = |widget: &gtk::Widget, payload: Payload| {
@@ -714,19 +567,17 @@ fn run_type_chips_and_tab_finder_dnd() {
         assert_ne!(accepted, 0);
     };
 
-    let (ctx, overlay, seen) = setup_mutable();
-    let todo_extra = parse_tag("status:todo_extra").unwrap();
-    assert!(ctx.db.create_tag(&todo_extra).unwrap());
+    let (ctx, overlay, seen) = setup_with_db(db);
     let side = Side::new(&ctx);
     overlay.set_child(Some(&side.inspector));
     let _win = crate::test_window(360, 680, &overlay);
 
     side.show_inspector(0, Vec::new(), 1);
-    pump(Duration::from_millis(25));
+    pump_layout();
 
     // 1. Type chips render with trailing colon and without strategy hints.
     side.show_types_tab();
-    pump(Duration::from_millis(25));
+    pump_once();
     let type_labels: Vec<gtk::Label> = descendants(side.inspector.upcast_ref())
         .into_iter()
         .filter(|w| w.is_visible() && w.has_css_class("tag-chip"))
@@ -792,7 +643,7 @@ fn run_type_chips_and_tab_finder_dnd() {
     // 3. Tag / Tags -> Type toggle adds Type chip(s) without toggling mode
     // or changing Finder.
     side.show_tags_tab();
-    pump(Duration::from_millis(20));
+    pump_once();
     drain(&seen);
     emit_drop(&type_toggle, tag_lib.clone());
     let msgs = drain(&seen);
@@ -802,7 +653,7 @@ fn run_type_chips_and_tab_finder_dnd() {
     )));
     let cut_single = extract_cut_types(&tag_lib).unwrap();
     let cut_id_1 = side.add_cut_types(cut_single).unwrap();
-    pump(Duration::from_millis(25));
+    pump_once();
     assert_eq!(side.tab(), SideTab::Tags);
     assert_eq!(finder_entry.text(), "");
     assert!(cut_frame.is_visible());
@@ -827,7 +678,7 @@ fn run_type_chips_and_tab_finder_dnd() {
         vec![TagType::from("status"), TagType::from("project")]
     );
     let cut_id_2 = side.add_cut_types(cut_stack).unwrap();
-    pump(Duration::from_millis(25));
+    pump_once();
     let stack_chip = descendants(&cut_frame)
         .into_iter()
         .find(|w| w.has_css_class("stack-chip"))
@@ -875,7 +726,7 @@ fn run_type_chips_and_tab_finder_dnd() {
     side.show_types_tab();
     finder_entry.set_text("name");
     side.show_inspector(0, Vec::new(), 1);
-    pump(Duration::from_millis(25));
+    pump_layout();
     let filtered_types: Vec<gtk::Label> =
         descendants(side.inspector.upcast_ref())
             .into_iter()
@@ -893,7 +744,7 @@ fn run_type_chips_and_tab_finder_dnd() {
 
     finder_entry.set_text("todo");
     side.show_inspector(0, Vec::new(), 1);
-    pump(Duration::from_millis(25));
+    pump_layout();
     let indirect_status = descendants(side.inspector.upcast_ref())
         .into_iter()
         .filter(|w| w.is_visible() && w.has_css_class("tag-chip"))
@@ -926,7 +777,7 @@ fn run_type_chips_and_tab_finder_dnd() {
     let query =
         side_filter_drop_target(&type_status_p, &Zone::SideFinder).unwrap();
     side.apply_finder_filter(&query);
-    pump(Duration::from_millis(25));
+    pump_once();
     assert_eq!(side.tab(), SideTab::Tags);
     assert_eq!(finder_entry.text(), "status:");
 
@@ -943,12 +794,12 @@ fn run_type_chips_and_tab_finder_dnd() {
     )));
     let query = side_filter_drop_target(&todo_p, &Zone::SideFinder).unwrap();
     side.apply_finder_filter(&query);
-    pump(Duration::from_millis(25));
+    pump_once();
     assert_eq!(side.tab(), SideTab::Types);
     assert_eq!(finder_entry.text(), "status:todo");
 
     side.show_tags_tab();
-    pump(Duration::from_millis(25));
+    pump_once();
     let exact_todo = find_tag_chip(&side.inspector, "status:todo");
     let extra_todo = find_tag_chip(&side.inspector, "status:todo_extra");
     assert!(exact_todo.has_css_class("tag-chip-exact"));
@@ -966,7 +817,7 @@ fn run_type_chips_and_tab_finder_dnd() {
     // Focused attached tag in #selected-tags-frame also gets exact class.
     side.set_focused(true);
     side.show_inspector(1, vec![(todo, 1)], 2);
-    pump(Duration::from_millis(25));
+    pump_once();
     let frame = named_widget(&side.inspector, "selected-tags-frame");
     let frame_todo = find_tag_chip(&side.inspector, "status:todo");
     assert!(frame_todo.is_ancestor(&frame));
@@ -983,7 +834,7 @@ fn run_type_tab_scissors_and_preview() {
     let side = Side::new(&ctx);
     overlay.set_child(Some(&side.inspector));
     let _win = crate::test_window(360, 680, &overlay);
-    pump(Duration::from_millis(25));
+    pump_once();
 
     let type_toggle = named_widget(&side.inspector, "side-type-toggle");
     let stack = descendants(&type_toggle)
@@ -1001,7 +852,7 @@ fn run_type_tab_scissors_and_preview() {
     set_active_drag(Some(Payload::Tag(todo.clone(), Origin::Library)));
     assert_eq!(stack.visible_child_name().as_deref(), Some("scissors"));
     assert!(type_toggle.has_css_class("side-type-scissors"));
-    pump(Duration::from_millis(10));
+    pump_layout();
     let during_single = type_toggle.compute_bounds(&side.inspector).unwrap();
     assert!(
         (during_single.x() - before.x()).abs() < 0.5
@@ -1024,7 +875,7 @@ fn run_type_tab_scissors_and_preview() {
     )));
     assert_eq!(stack.visible_child_name().as_deref(), Some("scissors"));
     assert!(type_toggle.has_css_class("side-type-scissors"));
-    pump(Duration::from_millis(10));
+    pump_layout();
     let during_multi = type_toggle.compute_bounds(&side.inspector).unwrap();
     assert!((during_multi.x() - before.x()).abs() < 0.5);
     preview_type_tab_hover(true);
@@ -1086,14 +937,14 @@ fn run_stage_pinned_auto_demote() {
         .unwrap();
     shelf.record_temp(Staged::single_type(TagType::from("status")));
     side.show_stage(&shelf, false);
-    pump(Duration::from_millis(25));
+    pump_once();
 
     let chips = stage_chip_buttons(&side.stage);
     assert_eq!(chips.len(), 2);
 
     // Pinned chip "アイテムとして表示" emits SetQuery + DemoteStage.
     right_click_widget(chips[0].upcast_ref());
-    pump(Duration::from_millis(20));
+    pump_once();
     assert_eq!(
         panel_button_labels(&overlay),
         vec!["固定解除", "アイテムとして表示", "コピー"]
@@ -1111,7 +962,7 @@ fn run_stage_pinned_auto_demote() {
 
     // Temp chip "アイテムとして表示" does not emit DemoteStage.
     right_click_widget(chips[1].upcast_ref());
-    pump(Duration::from_millis(20));
+    pump_once();
     drain(&seen);
     click_panel_button(&overlay, "アイテムとして表示");
     let msgs = drain(&seen);
@@ -1132,115 +983,4 @@ fn run_stage_pinned_auto_demote() {
     assert!(!shelf.is_explicit(pin_id));
     assert_eq!(shelf.temp()[0].id, pin_id);
     assert_eq!(shelf.temp()[0].rank, 15);
-}
-
-#[test]
-fn focus_card_shows_type_properties_only_for_tag_and_type_definitions() {
-    crate::on_gtk_thread(run_focus_card_type_properties);
-}
-
-fn run_focus_card_type_properties() {
-    use ttfm::edit::QueryType;
-    use AlwaysConfirm as Yes;
-
-    let (ctx, overlay, _seen) = setup_mutable();
-    let items_ui = Items::new(&ctx);
-    overlay.set_child(Some(&items_ui.root));
-    let _win = crate::test_window(900, 600, &overlay);
-
-    let prop_badges = || -> Option<Vec<String>> {
-        let props = descendants(items_ui.root.upcast_ref())
-            .into_iter()
-            .find(|w| w.widget_name() == "focus-type-props")?;
-        let labels = descendants(&props)
-            .into_iter()
-            .filter_map(|w| w.downcast::<gtk::Label>().ok())
-            .map(|l| l.label().to_string())
-            .collect();
-        Some(labels)
-    };
-
-    let size_item = virtual_type_item(&TagType::from("size"));
-    items_ui.show(false, false, &[size_item], None, None);
-    pump(Duration::from_millis(20));
-    assert_eq!(
-        prop_badges().as_deref(),
-        Some(
-            [
-                "戦略: 編集不可".to_string(),
-                "区分: 組み込み".to_string(),
-                "型: integer".to_string(),
-            ]
-            .as_slice()
-        )
-    );
-
-    let filename_item = virtual_type_item(&TagType::from("filename"));
-    items_ui.show(false, false, &[filename_item], None, None);
-    pump(Duration::from_millis(20));
-    assert_eq!(
-        prop_badges().as_deref(),
-        Some(
-            [
-                "戦略: Relocate".to_string(),
-                "区分: 組み込み".to_string(),
-                "型: string".to_string(),
-            ]
-            .as_slice()
-        )
-    );
-
-    let proj_item = virtual_type_item(&TagType::from("project"));
-    items_ui.show(false, false, std::slice::from_ref(&proj_item), None, None);
-    pump(Duration::from_millis(20));
-    assert_eq!(
-        prop_badges().as_deref(),
-        Some(
-            [
-                "戦略: Append".to_string(),
-                "区分: ユーザー定義".to_string(),
-                "型: string".to_string(),
-            ]
-            .as_slice()
-        )
-    );
-
-    let mut yes = Yes;
-    ctx.db
-        .edit(
-            "type:project",
-            Some("strategy:replace"),
-            QueryType::Tag,
-            &mut yes,
-        )
-        .unwrap();
-    let proj_updated = ctx
-        .db
-        .find_type_item(&TagType::from("project"))
-        .unwrap_or(proj_item);
-    items_ui.show(false, false, &[proj_updated], None, None);
-    pump(Duration::from_millis(20));
-    let updated_badges = prop_badges().unwrap();
-    assert!(updated_badges.contains(&"戦略: Replace".to_string()));
-    assert!(updated_badges.contains(&"区分: ユーザー定義".to_string()));
-
-    let tag_item = virtual_tag_item(&parse_tag("status:todo").unwrap());
-    items_ui.show(false, false, &[tag_item], None, None);
-    pump(Duration::from_millis(20));
-    let tag_badges = prop_badges().unwrap();
-    assert!(tag_badges.contains(&"戦略: Append".to_string()));
-    assert!(tag_badges.contains(&"区分: ユーザー定義".to_string()));
-
-    let file_item = ctx.db.items("name:main.rs").unwrap()[0].clone();
-    items_ui.show(false, false, &[file_item], None, None);
-    pump(Duration::from_millis(20));
-    assert_eq!(prop_badges(), None);
-
-    let type_stack = vec![
-        virtual_type_item(&TagType::from("project")),
-        virtual_type_item(&TagType::from("status")),
-    ];
-    items_ui.show(false, false, &type_stack, None, None);
-    pump(Duration::from_millis(20));
-    assert_eq!(prop_badges(), None);
 }

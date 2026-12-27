@@ -27,18 +27,17 @@ pub(super) fn pump(duration: Duration) {
     }
 }
 
+pub(super) fn pump_once() {
+    let main = glib::MainContext::default();
+    while main.iteration(false) {}
+}
+
+pub(super) fn pump_layout() {
+    pump(Duration::from_millis(25));
+}
+
 pub(super) fn descendants(root: &gtk::Widget) -> Vec<gtk::Widget> {
-    let mut found = vec![root.clone()];
-    let mut index = 0;
-    while index < found.len() {
-        let mut child = found[index].first_child();
-        while let Some(widget) = child {
-            child = widget.next_sibling();
-            found.push(widget);
-        }
-        index += 1;
-    }
-    found
+    crate::widget_descendants(root)
 }
 
 pub(super) fn named(root: &impl IsA<gtk::Widget>, name: &str) -> gtk::Widget {

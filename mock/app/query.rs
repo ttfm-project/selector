@@ -36,7 +36,7 @@ fn tag_in_query(token: &str) -> Option<TypedTag> {
 }
 
 impl App {
-    pub(super) fn active_query(&self) -> &str {
+    pub(crate) fn active_query(&self) -> &str {
         self.delete_preview
             .as_ref()
             .and_then(|p| p.preview_query.as_deref())
@@ -54,6 +54,16 @@ impl App {
         found.map_err(|error| format!("検索に失敗しました: {error}"))
     }
 
+    pub(super) fn prune_stale_all_selection(&mut self) {
+        if self.all_selection.active
+            && !self
+                .all_selection
+                .is_valid_for(self.active_query(), self.db.epoch())
+        {
+            self.clear_selection();
+        }
+    }
+
     pub(super) fn search(&mut self, n: usize) -> Outcome {
         let query = self.active_query().to_string();
         let order = self.list.order();
@@ -67,10 +77,7 @@ impl App {
             db_epoch,
         });
         self.list.set_items(&self.items, self.has_more);
-        let items = &self.items;
-        if self.focus_items.is_empty() {
-            self.focus.retain(|id| items.iter().any(|i| i.id == *id));
-        }
+        self.prune_stale_all_selection();
         self.missing = if self.delete_preview.is_some() {
             None
         } else {
@@ -134,9 +141,15 @@ impl App {
             return Err("TTQL構文エラー: クエリを確認してください".into());
         }
         self.clear_focus();
-        self.all_selection.clear();
-        self.list.clear_selection();
-        self.note(format!("クエリ実行: {}", self.query.committed));
+        self.clear_selection();
+        if let Some(warning) = self.query.take_history_warning() {
+            self.note(format!(
+                "クエリ実行: {} ({warning})",
+                self.query.committed
+            ));
+        } else {
+            self.note(format!("クエリ実行: {}", self.query.committed));
+        }
         if self.can_keep_loaded_query() {
             return Ok(());
         }

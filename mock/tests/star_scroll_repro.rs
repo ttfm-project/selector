@@ -8,7 +8,7 @@ use relm4::gtk::prelude::*;
 use ttfm::types::{Order, SType};
 use ttfm::{Item, SearchOptions};
 
-use super::helpers::{pump, ScopedCss};
+use super::helpers::{pump_once, ScopedCss};
 use crate::app::Msg;
 use crate::model::db::{Db, PAGE_SIZE};
 use crate::model::view_prefs::CardSize;
@@ -18,7 +18,7 @@ use crate::ui::Ctx;
 
 #[test]
 fn star_query_pages_to_completion_quickly() {
-    let db = Db::with_samples().unwrap();
+    let db = Db::shared_samples();
     let mut offset = 0;
     let mut pages = 0;
     let start = Instant::now();
@@ -41,114 +41,6 @@ fn star_query_pages_to_completion_quickly() {
         start.elapsed().as_secs_f64() < 4.0,
         "paging *:* took too long: {:?}",
         start.elapsed()
-    );
-}
-
-#[test]
-fn scrolling_star_query_in_grid_view_does_not_flood_or_stall() {
-    crate::on_gtk_thread(run_scrolling_star_query);
-}
-
-fn run_scrolling_star_query() {
-    let db = Db::shared_samples();
-    let (tx, rx) = relm4::channel::<Msg>();
-    let overlay = gtk::Overlay::new();
-    let ctx = Ctx {
-        tx,
-        db: db.clone(),
-        panel: Panel::new(&overlay),
-    };
-    let items_ui = Rc::new(Items::new(&ctx));
-    overlay.set_child(Some(&items_ui.root));
-    let _win = crate::test_window(1200, 780, &overlay);
-
-    let first = db
-        .search(
-            "*:*",
-            SearchOptions {
-                n: Some(PAGE_SIZE),
-                offset: Some(0),
-                order: vec![Order::desc(SType::Rank)],
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    let loaded = Rc::new(std::cell::RefCell::new(first.results));
-    let has_more = Rc::new(Cell::new(first.has_more));
-    items_ui.set_items(&loaded.borrow(), has_more.get());
-    items_ui.show(false, false, &[], None, None);
-
-    let scroller = items_ui
-        .root
-        .last_child()
-        .and_downcast::<gtk::Overlay>()
-        .unwrap()
-        .child()
-        .and_downcast::<gtk::Stack>()
-        .unwrap()
-        .visible_child()
-        .and_downcast::<gtk::ScrolledWindow>()
-        .unwrap();
-
-    let vadj = scroller.vadjustment();
-    crate::pump_until(Duration::from_millis(300), || {
-        vadj.upper() > vadj.page_size()
-    });
-    pump(Duration::from_millis(20));
-    let next_page_msgs = Rc::new(Cell::new(0usize));
-    {
-        let (loaded, has_more, db, items_ui, count_ref) = (
-            loaded.clone(),
-            has_more.clone(),
-            db.clone(),
-            items_ui.clone(),
-            next_page_msgs.clone(),
-        );
-        glib::MainContext::default().spawn_local(async move {
-            while let Some(msg) = rx.recv().await {
-                if matches!(msg, Msg::NextPage) {
-                    count_ref.set(count_ref.get() + 1);
-                    if has_more.get() {
-                        let offset = loaded.borrow().len();
-                        let res = db
-                            .search(
-                                "*:*",
-                                SearchOptions {
-                                    n: Some(PAGE_SIZE),
-                                    offset: Some(offset),
-                                    order: vec![Order::desc(SType::Rank)],
-                                    ..Default::default()
-                                },
-                            )
-                            .unwrap();
-                        loaded.borrow_mut().extend(res.results);
-                        has_more.set(res.has_more);
-                        items_ui.set_items(&loaded.borrow(), has_more.get());
-                        items_ui.show(false, false, &[], None, None);
-                    }
-                }
-            }
-        });
-    }
-
-    let t0 = Instant::now();
-    for _ in 0..20 {
-        let upper = vadj.upper();
-        let page = vadj.page_size();
-        vadj.set_value((upper - page).max(0.0));
-        pump(Duration::from_millis(25));
-    }
-    let elapsed = t0.elapsed();
-    drop(_win);
-    assert!(!has_more.get(), "should reach the end of *:*");
-    assert!(
-        next_page_msgs.get() <= 20,
-        "flooded NextPage: {}",
-        next_page_msgs.get()
-    );
-    assert!(
-        elapsed.as_secs_f64() < 4.0,
-        "scrolling *:* stalled: {elapsed:?}"
     );
 }
 
@@ -218,11 +110,11 @@ fn assert_fills_viewport(
 }
 
 #[test]
-fn small_icon_repeated_home_query_loads_full_items() {
-    crate::on_gtk_thread(run_small_icon_repeated_home);
+fn star_query_grid_scroll_and_small_icon_repeated_home() {
+    crate::on_gtk_thread(run_star_grid_scroll_and_small_icon_home);
 }
 
-fn run_small_icon_repeated_home() {
+fn run_star_grid_scroll_and_small_icon_home() {
     let _css = ScopedCss::load();
     let db = Db::shared_samples();
     let (all_items, _) = star_page(&db, 0, None);
@@ -243,9 +135,6 @@ fn run_small_icon_repeated_home() {
     let items_ui = Rc::new(Items::new(&ctx));
     overlay.set_child(Some(&items_ui.root));
     let _win = crate::test_window(1200, 780, &overlay);
-
-    items_ui.set_grid_size(CardSize::IconSmall);
-    items_ui.show(false, false, &[], None, None);
 
     let scroller = items_ui
         .root
@@ -279,6 +168,10 @@ fn run_small_icon_repeated_home() {
         items_ui.set_items(&loaded.borrow(), more);
     };
 
+    // Phase 1: IconSmall repeated home query fills viewport without flooding.
+    items_ui.set_grid_size(CardSize::IconSmall);
+    items_ui.show(false, false, &[], None, None);
+
     reset_to_home();
     let baseline =
         assert_fills_viewport("initial load", &loaded, &has_more, &vadj);
@@ -301,17 +194,46 @@ fn run_small_icon_repeated_home() {
     *loaded.borrow_mut() = filtered;
     has_more.set(false);
     items_ui.set_items(&loaded.borrow(), false);
-    pump(Duration::from_millis(50));
+    pump_once();
 
     reset_to_home();
     let after_filter =
         assert_fills_viewport("from filtered query", &loaded, &has_more, &vadj);
     assert_eq!(after_filter, baseline);
 
+    let phase1_msgs = next_page_msgs.get();
+    assert!(phase1_msgs <= 30, "flooded NextPage: {phase1_msgs}");
+
+    // Phase 2: IconLarge grid scroll reaches the end quickly without flooding.
+    items_ui.set_grid_size(CardSize::IconLarge);
+    reset_to_home();
+    items_ui.show(false, false, &[], None, None);
+    crate::pump_until(Duration::from_millis(300), || {
+        vadj.upper() > vadj.page_size()
+    });
+    pump_once();
+
+    let t0 = Instant::now();
+    for _ in 0..20 {
+        let prev_len = loaded.borrow().len();
+        let prev_upper = vadj.upper();
+        let page = vadj.page_size();
+        vadj.set_value((prev_upper - page).max(0.0));
+        crate::pump_until(Duration::from_millis(25), || {
+            (loaded.borrow().len() > prev_len && vadj.upper() > prev_upper)
+                || !has_more.get()
+        });
+        if !has_more.get() {
+            break;
+        }
+    }
+    let elapsed = t0.elapsed();
+    let phase2_msgs = next_page_msgs.get() - phase1_msgs;
     drop(_win);
+    assert!(!has_more.get(), "should reach the end of *:*");
+    assert!(phase2_msgs <= 20, "flooded NextPage: {phase2_msgs}");
     assert!(
-        next_page_msgs.get() <= 30,
-        "flooded NextPage: {}",
-        next_page_msgs.get()
+        elapsed.as_secs_f64() < 4.0,
+        "scrolling *:* stalled: {elapsed:?}"
     );
 }

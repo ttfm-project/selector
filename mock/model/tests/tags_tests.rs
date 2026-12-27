@@ -42,7 +42,15 @@ mod definable_tag_tests {
 
     #[test]
     fn partial_forbidden_or_pattern_tags_are_not_definable() {
-        for text in ["project:", "project", "size:1MB", "project:a*", ""] {
+        for text in [
+            "project:",
+            "project",
+            "size:1MB",
+            "project:a*",
+            "pro*:x",
+            "9lives:x",
+            "",
+        ] {
             assert!(definable_tag(text).is_err(), "{text}");
         }
     }

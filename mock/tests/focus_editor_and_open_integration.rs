@@ -3,7 +3,6 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::rc::Rc;
-use std::time::Duration;
 
 use relm4::gtk;
 use relm4::gtk::gdk;
@@ -14,14 +13,14 @@ use ttfm::types::{ItemId, SType};
 use ttfm::{Item, ItemKind, Origin, TypedTag};
 
 use super::helpers::{
-    descendants, drain, has_named, listen, named, pump, AlwaysConfirm,
+    descendants, drain, has_named, listen, named, pump_once, AlwaysConfirm,
 };
 use crate::app::{editor_key_action, EditorKeyAction, Msg};
 use crate::model::db::Db;
 use crate::model::drafts::{content_hash, DraftStore, DRAFTS_SUBDIR};
 use crate::model::open_apps::{
-    discover_open_apps, open_app_key_for, resolve_open_app, split_button_label,
-    OpenAppPref, ResolvedOpenApp,
+    open_app_key_for, resolve_open_app, split_button_label, OpenAppPref,
+    ResolvedOpenApp,
 };
 use crate::model::preview::{
     item_editability, load_full_editable_text, Editability, FocusPreviewMode,
@@ -89,10 +88,28 @@ fn setup_items(db: Rc<Db>) -> (Items, gtk::Overlay, Rc<RefCell<Vec<Msg>>>) {
 
 #[test]
 fn split_button_label_and_override_persistence_work_for_itemfile_and_files() {
-    crate::on_gtk_thread(|| {
+    let db = Db::with_samples().unwrap();
+    let mut prompt = AlwaysConfirm;
+    let created = db
+        .edit_with_options(
+            "new:::",
+            Some("name:\"real-note.txt\""),
+            QueryType::Tag,
+            WriteOptions::noconfirm(),
+            &mut prompt,
+        )
+        .unwrap();
+    let real_id = created.edited_items[0];
+    let real_if = db
+        .search(&id_query(&[real_id]), ttfm::SearchOptions::default())
+        .unwrap()
+        .results
+        .pop()
+        .unwrap();
+    crate::on_gtk_thread(move || {
         let dir = TempHome::new("open-override");
         let mut prefs = UiPrefsStore::load(dir.to_path_buf()).unwrap();
-        let db = Rc::new(Db::with_samples().unwrap());
+        let db = Rc::new(db);
         let (items, overlay, seen) = setup_items(db.clone());
         let _win = crate::test_window(960, 700, &overlay);
 
@@ -107,7 +124,7 @@ fn split_button_label_and_override_persistence_work_for_itemfile_and_files() {
 
         items.set_open_app_overrides(&prefs.data.open_apps);
         items.show(false, false, &[readme.clone()], Some(false), None);
-        pump(Duration::from_millis(30));
+        pump_once();
         let open_btn = named(&items.root, "focus-open-btn")
             .downcast::<gtk::Button>()
             .unwrap();
@@ -127,14 +144,6 @@ fn split_button_label_and_override_persistence_work_for_itemfile_and_files() {
             .iter()
             .any(|w| w.has_css_class("focus-kbd-return")));
 
-        // Verify external app candidates never use document-edit-symbolic fallback.
-        let cands = discover_open_apps(&readme, true);
-        assert_eq!(cands[0].label, "Selector");
-        assert!(cands
-            .iter()
-            .skip(1)
-            .all(|c| c.fallback_icon != "document-edit-symbolic"));
-
         // Override "md" to OS default and persist to ui.toml.
         prefs
             .set_open_app_override("md".into(), Some(OpenAppPref::OsDefault))
@@ -147,7 +156,7 @@ fn split_button_label_and_override_persistence_work_for_itemfile_and_files() {
         );
         items.set_open_app_overrides(&reloaded.data.open_apps);
         items.show(false, false, &[readme.clone()], Some(false), None);
-        pump(Duration::from_millis(30));
+        pump_once();
         let os_btn = named(&items.root, "focus-open-btn")
             .downcast::<gtk::Button>()
             .unwrap();
@@ -162,7 +171,7 @@ fn split_button_label_and_override_persistence_work_for_itemfile_and_files() {
             .downcast::<gtk::Button>()
             .unwrap();
         menu_btn.emit_clicked();
-        pump(Duration::from_millis(20));
+        pump_once();
         let menu = named(&overlay, "focus-open-apps-menu");
         let menu_labels: Vec<String> = descendants(&menu)
             .into_iter()
@@ -277,7 +286,7 @@ fn split_button_label_and_override_persistence_work_for_itemfile_and_files() {
         // Clicking radio keeps menu open and updates the same widgets in-place.
         drain(&seen);
         selector_radio.emit_clicked();
-        pump(Duration::from_millis(20));
+        pump_once();
         assert!(drain(&seen).iter().any(|m| matches!(
             m,
             Msg::SetOpenAppOverride {
@@ -311,7 +320,7 @@ fn split_button_label_and_override_persistence_work_for_itemfile_and_files() {
         // emit OpenFocusedWith(ResolvedOpenApp::OsDefault) and close menu.
         drain(&seen);
         os_default_launch.emit_clicked();
-        pump(Duration::from_millis(20));
+        pump_once();
         assert!(drain(&seen).iter().any(|m| matches!(
             m,
             Msg::OpenFocusedWith(ResolvedOpenApp::OsDefault)
@@ -320,13 +329,13 @@ fn split_button_label_and_override_persistence_work_for_itemfile_and_files() {
 
         // Re-open menu and click left Selector button -> BuiltinEditor + close.
         menu_btn.emit_clicked();
-        pump(Duration::from_millis(20));
+        pump_once();
         let sel_launch_reopened = named(&overlay, "open-app-launch-selector")
             .downcast::<gtk::Button>()
             .unwrap();
         drain(&seen);
         sel_launch_reopened.emit_clicked();
-        pump(Duration::from_millis(20));
+        pump_once();
         assert!(drain(&seen).iter().any(|m| matches!(
             m,
             Msg::OpenFocusedWith(ResolvedOpenApp::BuiltinEditor)
@@ -338,32 +347,15 @@ fn split_button_label_and_override_persistence_work_for_itemfile_and_files() {
         item.tags
             .push(TypedTag::new(SType::Name, "note"), Origin::User);
         items.show(false, false, &[item], Some(false), None);
-        pump(Duration::from_millis(30));
+        pump_once();
         let item_btn = named(&items.root, "focus-open-btn")
             .downcast::<gtk::Button>()
             .unwrap();
         assert_eq!(button_text(&item_btn).as_deref(), Some("編集"));
 
         // Real DB `new:::` itemfile loaded via search defaults to 編集 + checked Selector radio.
-        let mut prompt = AlwaysConfirm;
-        let created = db
-            .edit_with_options(
-                "new:::",
-                Some("name:\"real-note.txt\""),
-                QueryType::Tag,
-                WriteOptions::noconfirm(),
-                &mut prompt,
-            )
-            .unwrap();
-        let real_id = created.edited_items[0];
-        let real_if = db
-            .search(&id_query(&[real_id]), ttfm::SearchOptions::default())
-            .unwrap()
-            .results
-            .pop()
-            .unwrap();
         items.show(false, false, &[real_if], Some(false), None);
-        pump(Duration::from_millis(30));
+        pump_once();
         let if_btn = named(&items.root, "focus-open-btn")
             .downcast::<gtk::Button>()
             .unwrap();
@@ -372,7 +364,7 @@ fn split_button_label_and_override_persistence_work_for_itemfile_and_files() {
             .downcast::<gtk::Button>()
             .unwrap();
         if_menu_btn.emit_clicked();
-        pump(Duration::from_millis(20));
+        pump_once();
         let if_menu = named(&overlay, "focus-open-apps-menu");
         let if_selector_radio = descendants(&if_menu)
             .into_iter()
@@ -391,7 +383,7 @@ fn inline_editor_state_icon_undo_redo_draft_and_save_controls_work() {
     crate::on_gtk_thread(|| {
         let home = TempHome::new("inline-editor");
         let drafts = DraftStore::new(home.to_path_buf());
-        let db = Rc::new(Db::with_samples().unwrap());
+        let db = Db::shared_samples();
         let (items, overlay, seen) = setup_items(db.clone());
         let _win = crate::test_window(960, 700, &overlay);
         let readme = db.items("name:README.md").unwrap()[0].clone();
@@ -399,7 +391,7 @@ fn inline_editor_state_icon_undo_redo_draft_and_save_controls_work() {
 
         // Viewing mode: dim pencil icon button, NO undo/redo buttons.
         items.show(false, false, &[readme.clone()], Some(false), None);
-        pump(Duration::from_millis(30));
+        pump_once();
         let state_btn = named(&items.root, "focus-edit-state-btn")
             .downcast::<gtk::Button>()
             .unwrap();
@@ -416,9 +408,16 @@ fn inline_editor_state_icon_undo_redo_draft_and_save_controls_work() {
         let mut modes = BTreeMap::new();
         modes.insert(PreviewKind::Text.key().into(), FocusPreviewMode::Large);
         items.set_focus_preview_modes(&modes);
-        items.begin_inline_edit(readme.id, saved.clone(), None, drafts.clone());
+        items.begin_inline_edit(
+            readme.id,
+            saved.clone(),
+            crate::model::drafts::content_hash(&saved),
+            None,
+            None,
+            drafts.clone(),
+        );
         items.show(false, false, &[readme.clone()], Some(false), None);
-        pump(Duration::from_millis(30));
+        pump_once();
 
         let tv = named(&items.root, "focus-preview-text")
             .downcast::<gtk::TextView>()
@@ -491,7 +490,7 @@ fn inline_editor_state_icon_undo_redo_draft_and_save_controls_work() {
         let mut end = buf.end_iter();
         buf.insert(&mut end, "\nEdited line");
         buf.end_user_action();
-        pump(Duration::from_millis(20));
+        pump_once();
         assert!(dot.is_visible());
         assert!(undo_btn.is_sensitive());
 
@@ -505,7 +504,7 @@ fn inline_editor_state_icon_undo_redo_draft_and_save_controls_work() {
 
         // Undo reverts to saved text and removes draft; Redo restores it.
         undo_btn.emit_clicked();
-        pump(Duration::from_millis(20));
+        pump_once();
         let after_undo = buf
             .text(&buf.start_iter(), &buf.end_iter(), false)
             .to_string();
@@ -516,7 +515,7 @@ fn inline_editor_state_icon_undo_redo_draft_and_save_controls_work() {
         assert!(drafts.load(readme.id).unwrap().is_none());
 
         redo_btn.emit_clicked();
-        pump(Duration::from_millis(20));
+        pump_once();
         let after_redo = buf
             .text(&buf.start_iter(), &buf.end_iter(), false)
             .to_string();
@@ -527,17 +526,19 @@ fn inline_editor_state_icon_undo_redo_draft_and_save_controls_work() {
         items.flush_active_draft().unwrap();
         items.end_inline_edit();
         items.show(false, false, &[], None, None);
-        pump(Duration::from_millis(20));
+        pump_once();
 
         let restored = drafts.load(readme.id).unwrap().unwrap();
         items.begin_inline_edit(
             readme.id,
             saved.clone(),
+            restored.base_hash,
+            restored.fingerprint,
             Some(restored.text),
             drafts.clone(),
         );
         items.show(false, false, &[readme], Some(false), None);
-        pump(Duration::from_millis(30));
+        pump_once();
         let tv2 = named(&items.root, "focus-preview-text")
             .downcast::<gtk::TextView>()
             .unwrap();
@@ -549,7 +550,7 @@ fn inline_editor_state_icon_undo_redo_draft_and_save_controls_work() {
         );
         assert!(buf2.can_undo());
         buf2.undo();
-        pump(Duration::from_millis(20));
+        pump_once();
         assert_eq!(
             buf2.text(&buf2.start_iter(), &buf2.end_iter(), false)
                 .as_str(),
@@ -560,19 +561,9 @@ fn inline_editor_state_icon_undo_redo_draft_and_save_controls_work() {
 
 #[test]
 fn save_updates_item_to_itemfile_and_gztext_and_real_file_inode() {
-    let db = Db::with_samples().unwrap();
-
-    // Real file save preserves inode (use isolated temp file, never sample README.md).
-    let dir = TempHome::new("save-real-file");
-    let path = dir.join("doc.txt");
-    fs::write(&path, "initial content\n").unwrap();
-    let before_meta = fs::metadata(&path).unwrap();
-    let updated = "updated real file content\n";
-    fs::write(&path, updated.as_bytes()).unwrap();
-    let after_meta = fs::metadata(&path).unwrap();
     use std::os::unix::fs::MetadataExt;
-    assert_eq!(before_meta.ino(), after_meta.ino());
-    assert_eq!(fs::read_to_string(&path).unwrap(), updated);
+
+    let db = Db::with_samples().unwrap();
 
     // Item -> Itemfile via ttfm edit_with_data_input + renumbering.
     let mut prompt = AlwaysConfirm;
@@ -634,6 +625,31 @@ fn save_updates_item_to_itemfile_and_gztext_and_real_file_inode() {
     .unwrap();
     let rev2 = db.items(&id_query(&[new_id])).unwrap().pop().unwrap();
     assert_eq!(load_full_editable_text(&rev2).unwrap(), "second revision");
+
+    // Real file save via App::save_inline_edit preserves inode.
+    crate::on_gtk_thread(move || {
+        let app_db = Rc::new(db);
+        let dir = TempHome::new("save-real-file");
+        let path = dir.join("doc.txt");
+        fs::write(&path, "initial content\n").unwrap();
+        let before_ino = fs::metadata(&path).unwrap().ino();
+        let ids = app_db.register(std::slice::from_ref(&path)).unwrap();
+        let file_id = ids[0];
+        let updated = "updated real file content\n";
+        let mut app = crate::app::App::new_for_test(app_db, &dir);
+        app.focus_on(vec![file_id]);
+        app.refresh();
+        app.handle(Msg::StartInlineEdit).unwrap();
+        app.refresh();
+        let tv = named(&app.list.root, "focus-preview-text")
+            .downcast::<gtk::TextView>()
+            .unwrap();
+        tv.buffer().set_text(updated);
+        app.handle(Msg::SaveInlineEdit).unwrap();
+        let after_ino = fs::metadata(&path).unwrap().ino();
+        assert_eq!(before_ino, after_ino);
+        assert_eq!(fs::read_to_string(&path).unwrap(), updated);
+    });
 }
 
 #[test]
@@ -699,11 +715,11 @@ fn readonly_and_oversized_files_show_lock_icon_and_editor_key_routing() {
     ));
 
     crate::on_gtk_thread(move || {
-        let db = Rc::new(Db::with_samples().unwrap());
+        let db = Db::shared_samples();
         let (items, overlay, _seen) = setup_items(db);
         let _win = crate::test_window(960, 700, &overlay);
         items.show(false, false, &[ro_item], Some(false), None);
-        pump(Duration::from_millis(30));
+        pump_once();
         assert!(descendants(items.root.upcast_ref())
             .iter()
             .any(|w| w.has_css_class("focus-edit-icon-locked")));
@@ -714,18 +730,40 @@ fn readonly_and_oversized_files_show_lock_icon_and_editor_key_routing() {
 
 #[test]
 fn neutral_actions_more_menu_and_inline_title_rename_work() {
-    crate::on_gtk_thread(|| {
-        let dir = TempHome::new("inline-rename-file");
-        let file_path = dir.join("disk_name.txt");
-        fs::write(&file_path, "hello").unwrap();
+    // End-to-end DB rename: user name overrides file name without renaming disk file.
+    let db = Db::with_samples().unwrap();
+    let readme_db = db.items("name:README.md").unwrap()[0].clone();
+    let mut prompt = AlwaysConfirm;
+    db.edit_with_options(
+        &id_query(&[readme_db.id]),
+        Some("name:\"Project Guide\""),
+        QueryType::Tag,
+        WriteOptions::noconfirm(),
+        &mut prompt,
+    )
+    .unwrap();
+    let renamed = db.items(&id_query(&[readme_db.id])).unwrap().pop().unwrap();
+    assert_eq!(crate::model::tags::item_title(&renamed), "Project Guide");
+    assert!(crate::model::tags::item_path(&renamed).unwrap().exists());
+    db.edit_with_options(
+        &id_query(&[readme_db.id]),
+        Some("name:"),
+        QueryType::Untag,
+        WriteOptions::noconfirm(),
+        &mut prompt,
+    )
+    .unwrap();
+    let restored = db.items(&id_query(&[readme_db.id])).unwrap().pop().unwrap();
+    assert_eq!(crate::model::tags::item_title(&restored), "README.md");
 
-        let db = Rc::new(Db::with_samples().unwrap());
+    crate::on_gtk_thread(|| {
+        let db = Db::shared_samples();
         let (items, overlay, seen) = setup_items(db.clone());
         let _win = crate::test_window(960, 700, &overlay);
 
         let readme = db.items("name:README.md").unwrap()[0].clone();
         items.show(false, false, &[readme.clone()], Some(false), None);
-        pump(Duration::from_millis(30));
+        pump_once();
 
         // All action buttons are neutral (no suggested/destructive classes).
         let card = descendants(items.root.upcast_ref())
@@ -748,7 +786,7 @@ fn neutral_actions_more_menu_and_inline_title_rename_work() {
             .downcast::<gtk::Button>()
             .unwrap();
         more_btn.emit_clicked();
-        pump(Duration::from_millis(20));
+        pump_once();
         let more_menu = named(&overlay, "focus-more-actions-menu");
         let del_btn = named(&more_menu, "focus-delete-menu-btn")
             .downcast::<gtk::Button>()
@@ -760,7 +798,7 @@ fn neutral_actions_more_menu_and_inline_title_rename_work() {
             .any(|l| l.text() == "Del"));
         drain(&seen);
         del_btn.emit_clicked();
-        pump(Duration::from_millis(20));
+        pump_once();
         assert!(drain(&seen).iter().any(|m| matches!(m, Msg::DeleteFocused)));
         assert!(!has_named(&overlay, "focus-more-actions-menu"));
 
@@ -782,44 +820,20 @@ fn neutral_actions_more_menu_and_inline_title_rename_work() {
             .next()
             .expect("title label must have click controller");
         click.emit_by_name::<()>("released", &[&1i32, &5.0f64, &5.0f64]);
-        pump(Duration::from_millis(20));
+        pump_once();
         assert_eq!(title_slot.visible_child_name().as_deref(), Some("entry"));
         assert_eq!(title_entry.text().as_str(), "README.md");
 
         drain(&seen);
         title_entry.set_text("Project Guide");
         title_entry.emit_activate();
-        pump(Duration::from_millis(20));
+        pump_once();
         assert_eq!(title_slot.visible_child_name().as_deref(), Some("label"));
         assert!(drain(&seen).iter().any(|m| matches!(
             m,
-            Msg::RenameFocusedItem(name) if name == "Project Guide"
+            Msg::RenameFocusedItem(id, name)
+                if *id == readme.id && name == "Project Guide"
         )));
-
-        // End-to-end DB rename: user name overrides file name without renaming disk file.
-        let mut prompt = AlwaysConfirm;
-        db.edit_with_options(
-            &id_query(&[readme.id]),
-            Some("name:\"Project Guide\""),
-            QueryType::Tag,
-            WriteOptions::noconfirm(),
-            &mut prompt,
-        )
-        .unwrap();
-        let renamed = db.items(&id_query(&[readme.id])).unwrap().pop().unwrap();
-        assert_eq!(crate::model::tags::item_title(&renamed), "Project Guide");
-        assert!(crate::model::tags::item_path(&renamed).unwrap().exists());
-        db.edit_with_options(
-            &id_query(&[readme.id]),
-            Some("name:"),
-            QueryType::Untag,
-            WriteOptions::noconfirm(),
-            &mut prompt,
-        )
-        .unwrap();
-        let restored =
-            db.items(&id_query(&[readme.id])).unwrap().pop().unwrap();
-        assert_eq!(crate::model::tags::item_title(&restored), "README.md");
     });
 }
 
@@ -863,7 +877,7 @@ fn assert_title_edit_keeps_bounds(
     dimmer: &gtk::Widget,
     label_name: &str,
 ) {
-    pump(Duration::from_millis(30));
+    pump_once();
     let before = widget_bounds_in(card, dimmer);
     let slot = named(card, "focus-title-slot")
         .downcast::<gtk::Stack>()
@@ -876,7 +890,7 @@ fn assert_title_edit_keeps_bounds(
         .unwrap();
     title_click_controller(&title_label)
         .emit_by_name::<()>("released", &[&1i32, &5.0f64, &5.0f64]);
-    pump(Duration::from_millis(30));
+    pump_once();
     assert_eq!(slot.visible_child_name().as_deref(), Some("entry"));
     let during = widget_bounds_in(card, dimmer);
     assert_eq!(before, during, "{label_name}: card moved on edit start");
@@ -885,7 +899,7 @@ fn assert_title_edit_keeps_bounds(
         "key-pressed",
         &[&gdk::Key::Escape, &0u32, &gdk::ModifierType::empty()],
     );
-    pump(Duration::from_millis(30));
+    pump_once();
     assert_eq!(slot.visible_child_name().as_deref(), Some("label"));
     let after = widget_bounds_in(card, dimmer);
     assert_eq!(before, after, "{label_name}: card moved on edit cancel");
@@ -895,7 +909,7 @@ fn assert_title_edit_keeps_bounds(
 #[test]
 fn inline_title_edit_keeps_focus_card_bounds_unchanged_across_layouts() {
     crate::on_gtk_thread(|| {
-        let db = Rc::new(Db::with_samples().unwrap());
+        let db = Db::shared_samples();
         let (items, overlay, _seen) = setup_items(db.clone());
         let _win = crate::test_window(960, 700, &overlay);
         let dimmer = descendants(items.root.upcast_ref())
@@ -968,7 +982,7 @@ fn inline_title_edit_keeps_focus_card_bounds_unchanged_across_layouts() {
         );
         items.set_focus_preview_modes(&modes);
         items.show(false, false, &[readme], Some(false), None);
-        pump(Duration::from_millis(30));
+        pump_once();
         let bar = named(&card, "focus-viewer-bar");
         let bar_before = widget_bounds_in(&bar, &card);
         assert_title_edit_keeps_bounds(

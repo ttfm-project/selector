@@ -12,6 +12,7 @@ pub struct DraftEntry {
     pub item_id: String,
     pub base_hash: u64,
     pub text: String,
+    pub fingerprint: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -19,6 +20,8 @@ struct SerializedDraft {
     item_id: String,
     base_hash_hex: String,
     text: String,
+    #[serde(default)]
+    fingerprint: Option<String>,
 }
 
 /// Deterministic 64-bit FNV-1a hash of UTF-8 text content.
@@ -82,6 +85,7 @@ impl DraftStore {
             item_id: raw.item_id,
             base_hash,
             text: raw.text,
+            fingerprint: raw.fingerprint,
         }))
     }
 
@@ -90,6 +94,7 @@ impl DraftStore {
         id: ItemId,
         base_hash: u64,
         text: &str,
+        fingerprint: Option<&str>,
     ) -> Result<(), String> {
         let Some(path) = self.path_for(id) else {
             return Ok(());
@@ -103,6 +108,7 @@ impl DraftStore {
             item_id: id.to_string(),
             base_hash_hex: format!("{base_hash:016x}"),
             text: text.to_string(),
+            fingerprint: fingerprint.map(str::to_string),
         };
         let encoded = toml::to_string(&entry)
             .map_err(|e| format!("下書きを書き出せません: {e}"))?;
@@ -166,20 +172,31 @@ mod tests {
         assert!(store.load(id).unwrap().is_none());
 
         store
-            .save(id, content_hash("orig"), "edited\nline2")
+            .save(id, content_hash("orig"), "edited\nline2", Some("path:/a"))
             .unwrap();
         assert!(home.join(DRAFTS_SUBDIR).join(draft_filename(id)).is_file());
         assert!(store.has_draft(id));
         let loaded = store.load(id).unwrap().unwrap();
         assert_eq!(loaded.base_hash, content_hash("orig"));
         assert_eq!(loaded.text, "edited\nline2");
+        assert_eq!(loaded.fingerprint.as_deref(), Some("path:/a"));
+
+        // Legacy TOML without `fingerprint` still loads cleanly.
+        let legacy = "item_id = \"User(7)\"\n\
+            base_hash_hex = \"000000000000002a\"\n\
+            text = \"legacy\"\n";
+        fs::write(home.join(DRAFTS_SUBDIR).join(draft_filename(id)), legacy)
+            .unwrap();
+        let loaded_legacy = store.load(id).unwrap().unwrap();
+        assert_eq!(loaded_legacy.fingerprint, None);
+        assert_eq!(loaded_legacy.text, "legacy");
 
         store.remove(id).unwrap();
         assert!(!store.has_draft(id));
         store.remove(id).unwrap();
 
         let detached = DraftStore::detached();
-        detached.save(id, 1, "ignored").unwrap();
+        detached.save(id, 1, "ignored", None).unwrap();
         assert!(detached.load(id).unwrap().is_none());
     }
 }

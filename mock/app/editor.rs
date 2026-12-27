@@ -53,6 +53,24 @@ fn resolve_saved_id(old_id: ItemId, resp: &ttfm::edit::EditResponse) -> ItemId {
         .unwrap_or(old_id)
 }
 
+fn item_draft_fingerprint(item: &Item) -> String {
+    if let Some(path) = item_path(item) {
+        let canon = fs::canonicalize(&path).unwrap_or(path);
+        return format!("path:{}", canon.display());
+    }
+    format!("item_kind:{:?}", item.item_kind)
+}
+
+fn draft_matches_item(
+    draft: &crate::model::drafts::DraftEntry,
+    fp: &str,
+    saved: &str,
+) -> bool {
+    draft.fingerprint.as_deref().is_none_or(|saved_fp| {
+        saved_fp == fp || draft.base_hash == content_hash(saved)
+    })
+}
+
 impl App {
     pub(super) fn flush_active_draft_note(&self) {
         if let Err(err) = self.list.flush_active_draft() {
@@ -61,6 +79,10 @@ impl App {
     }
 
     pub(super) fn maybe_restore_draft_for_focus(&mut self) {
+        if self.delete_preview.is_some() {
+            self.list.end_inline_edit();
+            return;
+        }
         let focused = self.focused_items();
         let [only] = focused.as_slice() else {
             self.list.end_inline_edit();
@@ -94,6 +116,11 @@ impl App {
                 return;
             }
         };
+        let fp = item_draft_fingerprint(only);
+        if !draft_matches_item(&draft, &fp, &saved) {
+            self.list.end_inline_edit();
+            return;
+        }
         if draft.text == saved {
             // Remove stale draft matching the saved content.
             let _ = self.drafts.remove(only.id);
@@ -103,32 +130,23 @@ impl App {
         self.list.begin_inline_edit(
             only.id,
             saved,
+            draft.base_hash,
+            Some(fp),
             Some(draft.text),
             self.drafts.clone(),
         );
     }
 
     pub(super) fn preserve_draft_across_mode_switch(&mut self) {
-        let Some((item_id, _, current)) = self.list.active_editor_text() else {
-            return;
-        };
+        // Live editor text, base_text, and base_hash are preserved by
+        // `Items::show_focus` across card rebuilds; flush to disk as safety.
         self.flush_active_draft_note();
-        let focused = self.focused_items();
-        let Some(only) = focused.first().filter(|i| i.id == item_id) else {
-            return;
-        };
-        if let Ok(saved) = load_full_editable_text(only) {
-            let restored = (current != saved).then_some(current);
-            self.list.begin_inline_edit(
-                item_id,
-                saved,
-                restored,
-                self.drafts.clone(),
-            );
-        }
     }
 
     pub(super) fn start_inline_edit(&mut self) -> Outcome {
+        if self.delete_preview.is_some() {
+            return Ok(());
+        }
         let focused = self.focused_items();
         let [only] = focused.as_slice() else {
             return Ok(());
@@ -141,14 +159,20 @@ impl App {
             }
         }
         let saved = load_full_editable_text(only)?;
-        let restored = self
+        let fp = item_draft_fingerprint(only);
+        let loaded = self
             .drafts
             .load(only.id)?
-            .map(|d| d.text)
-            .filter(|t| *t != saved);
+            .filter(|d| draft_matches_item(d, &fp, &saved) && d.text != saved);
+        let (base_hash, restored) = match loaded {
+            Some(draft) => (draft.base_hash, Some(draft.text)),
+            None => (content_hash(&saved), None),
+        };
         self.list.begin_inline_edit(
             only.id,
             saved,
+            base_hash,
+            Some(fp),
             restored,
             self.drafts.clone(),
         );
@@ -234,6 +258,9 @@ impl App {
         target: ResolvedOpenApp,
     ) -> Outcome {
         if target == ResolvedOpenApp::BuiltinEditor {
+            if self.delete_preview.is_some() {
+                return Ok(());
+            }
             return self.start_inline_edit();
         }
         let focused = self.focused_items();

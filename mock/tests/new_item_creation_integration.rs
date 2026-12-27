@@ -1,7 +1,6 @@
 use std::cell::RefCell;
 use std::fs;
 use std::rc::Rc;
-use std::time::Duration;
 
 use relm4::gtk;
 use relm4::gtk::gdk;
@@ -11,7 +10,7 @@ use ttfm::edit::{QueryType, WriteOptions};
 use ttfm::types::SType;
 use ttfm::{ItemKind, TypedTag};
 
-use super::helpers::{descendants, drain, listen, pump, AlwaysConfirm};
+use super::helpers::{descendants, drain, listen, pump_once, AlwaysConfirm};
 use crate::app::{blocked_by_delete_preview, blocked_by_focus, Msg};
 use crate::model::db::Db;
 use crate::model::new_item::{
@@ -455,14 +454,15 @@ fn blank_area_right_click_respects_cards_trash_and_focus_modes() {
         true
     ));
 
-    crate::on_gtk_thread(|| {
-        let db = Rc::new(Db::with_samples().unwrap());
+    let db = Db::with_samples().unwrap();
+    crate::on_gtk_thread(move || {
+        let db = Rc::new(db);
         let (items, overlay, seen) = setup_items(db.clone());
         let _win = crate::test_window(900, 600, &overlay);
         let one = db.items("name:cat.png").unwrap();
         items.set_items(&one, false);
         items.show(false, false, &[], None, None);
-        pump(Duration::from_millis(40));
+        pump_once();
 
         let stack = descendants(items.root.upcast_ref())
             .into_iter()
@@ -502,7 +502,7 @@ fn blank_area_right_click_respects_cards_trash_and_focus_modes() {
 
         // Trash / delete preview mode does NOT emit OpenCreateMenu.
         items.show(false, true, &[], None, None);
-        pump(Duration::from_millis(20));
+        pump_once();
         drain(&seen);
         secondary.emit_by_name::<()>("pressed", &[&1i32, &bx, &by]);
         let msgs = drain(&seen);

@@ -91,7 +91,10 @@ pub(super) fn startup_in(home: Result<PathBuf, String>) -> Startup {
     };
     let query = QueryBar::with_history(stores.history, initial);
     let fallback = || QueryBar::new(initial);
-    let query = or_note(query, fallback, &mut problems);
+    let mut query = or_note(query, fallback, &mut problems);
+    if let Some(warning) = query.take_history_warning() {
+        problems.push(warning);
+    }
     Startup {
         favorites,
         query,

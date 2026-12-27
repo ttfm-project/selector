@@ -1,13 +1,12 @@
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::time::Duration;
 
 use relm4::gtk;
 use relm4::gtk::glib;
 use relm4::gtk::prelude::*;
 use ttfm::TagType;
 
-use super::helpers::{collect, drain, named, pump};
+use super::helpers::{collect, drain, named, pump_once};
 use crate::app::{ChipTarget, Msg, QueryApplyMode, SingleChip};
 use crate::assert_replace_mode_icon;
 use crate::model::db::Db;
@@ -76,7 +75,7 @@ fn click_mode_prefs_persist_and_reload() {
 #[test]
 fn right_pane_click_modes_diff_and_nest_work_end_to_end() {
     crate::on_gtk_thread(|| {
-        let db = Rc::new(Db::with_samples().unwrap());
+        let db = Db::shared_samples();
         let (tx, rx) = relm4::channel::<Msg>();
         let overlay = gtk::Overlay::new();
         let ctx = Ctx {
@@ -96,7 +95,7 @@ fn right_pane_click_modes_diff_and_nest_work_end_to_end() {
             alt: ClickMode::Nest,
         });
         side.show_inspector(0, Vec::new(), 1);
-        pump(Duration::from_millis(30));
+        pump_once();
 
         let mode_btn = named(&side.inspector, "side-click-mode")
             .downcast::<gtk::Button>()
@@ -157,7 +156,7 @@ fn right_pane_click_modes_diff_and_nest_work_end_to_end() {
 #[test]
 fn type_mode_auto_syncs_and_resets_on_manual_turn_off() {
     crate::on_gtk_thread(|| {
-        let db = Rc::new(Db::with_samples().unwrap());
+        let db = Db::shared_samples();
         let (tx, _rx) = relm4::channel::<Msg>();
         let overlay = gtk::Overlay::new();
         let ctx = Ctx {
@@ -174,7 +173,7 @@ fn type_mode_auto_syncs_and_resets_on_manual_turn_off() {
             alt: ClickMode::Nest,
         });
         side.show_inspector(0, Vec::new(), 1);
-        pump(Duration::from_millis(20));
+        pump_once();
 
         let type_toggle = named(&side.inspector, "side-type-toggle")
             .downcast::<gtk::ToggleButton>()
@@ -232,7 +231,7 @@ fn type_mode_auto_syncs_and_resets_on_manual_turn_off() {
 #[test]
 fn func_mode_oneshot_and_query_block_wrap_work() {
     crate::on_gtk_thread(|| {
-        let db = Rc::new(Db::with_samples().unwrap());
+        let db = Db::shared_samples();
         let (tx, rx) = relm4::channel::<Msg>();
         let overlay = gtk::Overlay::new();
         let ctx = Ctx {
@@ -248,7 +247,7 @@ fn func_mode_oneshot_and_query_block_wrap_work() {
         overlay.set_child(Some(&side.inspector));
         let _win = crate::test_window(420, 620, &overlay);
         side.show_inspector(0, Vec::new(), 1);
-        pump(Duration::from_millis(30));
+        pump_once();
 
         let func_btn = named(&side.inspector, "side-func-mode")
             .downcast::<gtk::Button>()
@@ -302,7 +301,7 @@ fn func_mode_oneshot_and_query_block_wrap_work() {
 #[test]
 fn click_deselect_works_for_and_diff_and_nest() {
     crate::on_gtk_thread(|| {
-        let db = Rc::new(Db::with_samples().unwrap());
+        let db = Db::shared_samples();
         let (tx, rx) = relm4::channel::<Msg>();
         let overlay = gtk::Overlay::new();
         let ctx = Ctx {
@@ -327,7 +326,7 @@ fn click_deselect_works_for_and_diff_and_nest() {
             alt: ClickMode::And,
         });
         side.show_inspector(0, Vec::new(), 1);
-        pump(Duration::from_millis(20));
+        pump_once();
 
         let todo = parse_tag("status:todo").unwrap();
         let done = parse_tag("status:done").unwrap();
@@ -457,7 +456,7 @@ fn click_deselect_works_for_and_diff_and_nest() {
 #[test]
 fn func_chips_sync_query_highlights_and_click_deselect() {
     crate::on_gtk_thread(|| {
-        let db = Rc::new(Db::with_samples().unwrap());
+        let db = Db::shared_samples();
         let (tx, rx) = relm4::channel::<Msg>();
         let overlay = gtk::Overlay::new();
         let ctx = Ctx {
@@ -472,7 +471,7 @@ fn func_chips_sync_query_highlights_and_click_deselect() {
         overlay.set_child(Some(&side.inspector));
         let _win = crate::test_window(420, 620, &overlay);
         side.show_inspector(0, Vec::new(), 1);
-        pump(Duration::from_millis(20));
+        pump_once();
 
         let func_btn = named(&side.inspector, "side-func-mode")
             .downcast::<gtk::Button>()
@@ -614,7 +613,7 @@ fn func_chips_sync_query_highlights_and_click_deselect() {
 #[test]
 fn query_bar_func_block_uses_symbol_and_menus_show_full_names() {
     crate::on_gtk_thread(|| {
-        let db = Rc::new(Db::with_samples().unwrap());
+        let db = Db::shared_samples();
         let (tx, rx) = relm4::channel::<Msg>();
         let overlay = gtk::Overlay::new();
         let panel = Panel::new(&overlay);
@@ -633,7 +632,7 @@ fn query_bar_func_block_uses_symbol_and_menus_show_full_names() {
         let mut qbar = QueryBar::new(STAR_QUERY);
         assert!(qbar.submit("sum(size:)").unwrap());
         bar.show(&qbar);
-        pump(Duration::from_millis(20));
+        pump_once();
 
         let mut stack = vec![bar.header.clone().upcast::<gtk::Widget>()];
         let mut func_root = None;

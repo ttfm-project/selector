@@ -1,3 +1,10 @@
+//! Domain model layer (no GTK widget ownership except thumbnail/preview codecs).
+//!
+//! - Storage & queries: `db` (`edit`, `filter`, `samples`, `tag_query`), `query` (`chips`, `tokens`), `history`, `drafts`
+//! - Tags & operations: `tags` (`defs`, `focus`), `decal`, `dir_drop`, `drop_plan`, `rank_adjust`, `new_item`
+//! - Workspace & prefs: `favorites`, `pane_layout`, `side_mode`, `stage`, `dnd`, `ui_prefs`, `view_prefs`
+//! - Media & presentation: `identicon`, `open_apps`, `preview`, `templates`, `thumbnail`
+
 pub mod db;
 pub mod decal;
 pub mod dir_drop;

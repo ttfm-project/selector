@@ -1,150 +1,52 @@
+mod preview;
+
 use ttfm::edit::QueryType;
 use ttfm::types::{ItemId, SType};
 use ttfm::{ItemKind, Origin, TagType, TypedTag};
 
+pub(crate) use self::preview::{
+    delete_preview_banner_icon, delete_preview_banner_texts,
+    delete_preview_query, DeletePreview, DeleteTargetKind,
+};
 use super::{App, Outcome};
 use crate::model::db::{DeleteResult, DeleteSummary, PAGE_SIZE};
 use crate::model::rank_adjust::{apply_edit_rank_boost, now_unix_secs};
 use crate::model::tags::{
     build_replace_old_query, can_untag, escape_ttql_quoted, id_query,
-    is_editable, item_title, tag_text,
+    is_editable, item_edit_query, item_title, tag_exact_search_query, tag_text,
 };
 use crate::ui::dialogs::Prompt;
 use crate::ui::dnd::Origin as DndOrigin;
-use crate::ui::items::DeleteBannerIcon;
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum DeleteTargetKind {
-    Items,
-    Tags(Vec<TypedTag>),
-    Types(Vec<TagType>),
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct DeletePreview {
-    pub(super) target: DeleteTargetKind,
-    pub(super) summary: DeleteSummary,
-    pub(super) preview_query: Option<String>,
-}
-
-pub(crate) fn delete_preview_query(
-    target: &DeleteTargetKind,
-) -> Option<String> {
-    match target {
-        DeleteTargetKind::Items => None,
-        DeleteTargetKind::Tags(tags) => {
-            Some(tags.iter().map(tag_text).collect::<Vec<_>>().join(" | "))
-        }
-        DeleteTargetKind::Types(types) => Some(
-            types
-                .iter()
-                .map(|ty| format!("{ty}:*"))
-                .collect::<Vec<_>>()
-                .join(" | "),
-        ),
-    }
-}
-
-pub(crate) fn delete_preview_banner_icon(
-    target: &DeleteTargetKind,
-) -> DeleteBannerIcon {
-    match target {
-        DeleteTargetKind::Items => DeleteBannerIcon::Items,
-        DeleteTargetKind::Tags(_) => DeleteBannerIcon::Tags,
-        DeleteTargetKind::Types(_) => DeleteBannerIcon::Types,
-    }
-}
-
-fn library_banner_texts(
-    kind_noun: &str,
-    def_counts: String,
-    kept_note: &str,
-    names: &str,
-    summary: DeleteSummary,
-    selected: usize,
-) -> (String, String, bool) {
-    if summary.affected_items == 0 {
-        return (
-            format!("{kind_noun} {names} を削除する"),
-            format!("対象アイテム: 0 件 / {def_counts}"),
-            true,
-        );
-    }
-    let btn = format!(
-        "選択した {selected} 件のアイテムから{kind_noun} {names} を除去"
-    );
-    if selected >= summary.affected_items {
-        let detail = format!(
-            "対象アイテム: {} 件 / {def_counts}\
-             （{names} {kind_noun}は完全に消去されます）",
-            summary.affected_items
-        );
-        return (btn, detail, true);
-    }
-    if selected > 0 {
-        let detail = format!(
-            "選択中: {selected} / {} 件（{kept_note}）",
-            summary.affected_items
-        );
-        return (btn, detail, true);
-    }
-    let detail = format!(
-        "選択中: 0 / {} 件（対象アイテムを選択してください）",
-        summary.affected_items
-    );
-    (btn, detail, false)
-}
-
-pub(crate) fn delete_preview_banner_texts(
-    target: &DeleteTargetKind,
-    summary: DeleteSummary,
-    selected_count: usize,
-) -> (String, String, bool) {
-    match target {
-        DeleteTargetKind::Items => (
-            format!("選択した {selected_count} 件のアイテムを削除する"),
-            format!("削除対象: {selected_count} 件"),
-            selected_count > 0,
-        ),
-        DeleteTargetKind::Tags(tags) => {
-            let names = tags
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ");
-            let defs = format!("定義削除: {} 件", summary.stored_tag_defs);
-            library_banner_texts(
-                "タグ",
-                defs,
-                "タグ定義は残ります",
-                &names,
-                summary,
-                selected_count,
-            )
-        }
-        DeleteTargetKind::Types(types) => {
-            let names = types
-                .iter()
-                .map(|ty| format!("{ty}:"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let defs = format!(
-                "タグ定義: {} 件 / Type 定義: {} 件",
-                summary.stored_tag_defs, summary.stored_type_defs
-            );
-            library_banner_texts(
-                "タイプ",
-                defs,
-                "Type 定義は残ります",
-                &names,
-                summary,
-                selected_count,
-            )
-        }
-    }
-}
 
 impl App {
+    pub(super) fn search_query_for_targets(
+        &self,
+        targets: &[ItemId],
+    ) -> String {
+        let mut parts = Vec::new();
+        let mut normal = Vec::new();
+        for id in targets {
+            let def_query = self
+                .focus_items
+                .iter()
+                .chain(self.items.iter())
+                .find(|i| i.id == *id)
+                .filter(|i| {
+                    matches!(i.item_kind, ItemKind::Tag | ItemKind::Type)
+                })
+                .and_then(item_edit_query);
+            if let Some(q) = def_query {
+                parts.push(q);
+            } else {
+                normal.push(*id);
+            }
+        }
+        if !normal.is_empty() {
+            parts.push(id_query(&normal));
+        }
+        parts.join(" | ")
+    }
+
     fn run_edit(
         &mut self,
         targets: &[ItemId],
@@ -153,15 +55,22 @@ impl App {
         if targets.is_empty() {
             return Err("対象のアイテムを選択してください".into());
         }
-        let search = id_query(targets);
+        let search = self.search_query_for_targets(targets);
         let (mut changed, mut deleted) = (0, 0);
         for (query_type, edit) in steps {
             let mut prompt = Prompt(&self.modal);
             let edit = Some(edit.as_str());
-            let response = self
-                .db
-                .edit(&search, edit, *query_type, &mut prompt)
-                .map_err(|error| format!("編集に失敗しました: {error}"))?;
+            let response =
+                match self.db.edit(&search, edit, *query_type, &mut prompt) {
+                    Ok(res) => res,
+                    Err(error) => {
+                        if changed > 0 {
+                            // Reload so earlier completed steps stay reflected.
+                            let _ = self.reload();
+                        }
+                        return Err(format!("編集に失敗しました: {error}"));
+                    }
+                };
             changed += response.updated + response.fs_ops + response.deleted;
             deleted += response.deleted;
         }
@@ -186,10 +95,19 @@ impl App {
                 self.note(format!("ランク更新に失敗しました: {err}"));
             }
         }
+        if deleted > 0 {
+            let alive =
+                super::focus::fetch_items_by_ids(&self.db, targets).ok();
+            for &id in targets {
+                let kept = alive.as_ref().map(|v| v.iter().any(|i| i.id == id));
+                if !kept.unwrap_or(!deletes_items) {
+                    let _ = self.drafts.remove(id);
+                }
+            }
+        }
         if deleted > 0 || !self.has_focus() {
             self.clear_focus();
-            self.all_selection.clear();
-            self.list.clear_selection();
+            self.clear_selection();
         }
         self.note(format!("編集完了: {changed} 件 (うち削除 {deleted} 件)"));
         self.reload()?;
@@ -201,8 +119,8 @@ impl App {
         if ids.is_empty() {
             return Ok(());
         }
-        let found = self.db.items(&id_query(&ids));
-        let found = found.map_err(|error| error.to_string())?;
+        let found = super::focus::fetch_items_by_ids(&self.db, &ids)
+            .map_err(|error| error.to_string())?;
         let present: Vec<ItemId> = found.iter().map(|item| item.id).collect();
         self.staged.retain_existing_items(&present);
         Ok(())
@@ -215,7 +133,10 @@ impl App {
         remove: &[TypedTag],
     ) -> Outcome {
         let joined = |tags: &[TypedTag]| {
-            tags.iter().map(tag_text).collect::<Vec<_>>().join(" ")
+            tags.iter()
+                .map(tag_exact_search_query)
+                .collect::<Vec<_>>()
+                .join(" ")
         };
         let steps = [(QueryType::Tag, add), (QueryType::Untag, remove)];
         let steps: Vec<(QueryType, String)> = steps
@@ -341,24 +262,20 @@ impl App {
             .effective_count(self.list.selected().len())
     }
 
-    fn matching_total_count(&self) -> Result<usize, String> {
-        if let Some(preview) = &self.delete_preview {
-            if !matches!(preview.target, DeleteTargetKind::Items) {
-                return Ok(preview.summary.affected_items);
-            }
-        }
-        let found = self
-            .db
-            .items(self.active_query())
-            .map_err(|error| format!("検索に失敗しました: {error}"))?;
-        Ok(found.len())
-    }
-
-    pub(super) fn resolve_selected_item_ids(
+    pub(crate) fn resolve_selected_item_ids(
         &self,
     ) -> Result<Vec<ItemId>, String> {
         if !self.all_selection.active {
             return Ok(self.list.selected());
+        }
+        if !self
+            .all_selection
+            .is_valid_for(self.active_query(), self.db.epoch())
+        {
+            return Ok(Vec::new());
+        }
+        if let Some(ids) = self.all_selection.resolved_ids() {
+            return Ok(ids);
         }
         let found = self
             .db
@@ -371,13 +288,47 @@ impl App {
             .collect())
     }
 
+    fn load_all_items_for_query(
+        &self,
+        query: &str,
+        stored_only: bool,
+    ) -> Result<Vec<(ItemId, String)>, String> {
+        let found = self
+            .db
+            .items(query)
+            .map_err(|error| format!("検索に失敗しました: {error}"))?;
+        Ok(found
+            .into_iter()
+            .filter(|item| !stored_only || item.id.is_stored())
+            .map(|item| (item.id, item_title(&item)))
+            .collect())
+    }
+
     pub(super) fn select_all_items(&mut self) -> Outcome {
         if self.has_focus() {
             return Ok(());
         }
-        let total = self.matching_total_count()?;
-        self.all_selection.activate(total);
+        let query = self.active_query().to_string();
+        let epoch = self.db.epoch();
+        let (total, all_items) = match &self.delete_preview {
+            Some(preview)
+                if !matches!(preview.target, DeleteTargetKind::Items) =>
+            {
+                let items = self.load_all_items_for_query(&query, true)?;
+                (preview.summary.affected_items, Some(items))
+            }
+            _ => {
+                let items = self.load_all_items_for_query(&query, false)?;
+                let count = items.len();
+                (count, Some(items))
+            }
+        };
+        self.all_selection
+            .activate_for(query, epoch, total, all_items);
         self.list.select_all();
+        if let Some(pairs) = self.all_selection.resolved_items() {
+            self.staged.sync_selected_items(pairs);
+        }
         Ok(())
     }
 
@@ -407,8 +358,7 @@ impl App {
             return Ok(());
         }
         self.clear_focus();
-        self.all_selection.clear();
-        self.list.clear_selection();
+        self.clear_selection();
         self.side.clear_tag_selection();
         self.side.clear_type_selection();
         let preview_query = delete_preview_query(&target);
@@ -422,7 +372,14 @@ impl App {
             summary.affected_items
         ));
         self.search(PAGE_SIZE)?;
-        self.all_selection.activate(summary.affected_items);
+        let query = self.active_query().to_string();
+        let items = self.load_all_items_for_query(&query, true)?;
+        self.all_selection.activate_for(
+            query,
+            self.db.epoch(),
+            summary.affected_items,
+            Some(items),
+        );
         self.list.select_all();
         Ok(())
     }
@@ -446,9 +403,14 @@ impl App {
         } else {
             Vec::new()
         };
+        let is_items_delete = matches!(preview.target, DeleteTargetKind::Items);
+        let before_epoch = self.db.epoch();
         self.delete_preview = None;
-        self.all_selection.clear();
-        match preview.target {
+        self.sync_mode_flags(self.has_focus(), false);
+        if !is_items_delete {
+            self.all_selection.clear();
+        }
+        let res = (|| match preview.target {
             DeleteTargetKind::Items => self.delete(&ids),
             DeleteTargetKind::Tags(tags) => {
                 if selected_count >= preview.summary.affected_items {
@@ -480,16 +442,32 @@ impl App {
                     self.finish_partial_untag("Type", n)
                 }
             }
+        })();
+        if is_items_delete {
+            self.clear_selection();
         }
+        if res.is_err() {
+            self.clear_focus();
+            self.clear_selection();
+            self.side.clear_tag_selection();
+            self.side.clear_type_selection();
+            if preview.preview_query.is_some()
+                || self.db.epoch() != before_epoch
+            {
+                let _ = self.reload();
+                let _ = self.drop_missing_staged_items();
+            }
+        }
+        res
     }
 
     pub(super) fn cancel_delete_preview(&mut self) -> Outcome {
         let Some(preview) = self.delete_preview.take() else {
             return Ok(());
         };
+        self.sync_mode_flags(self.has_focus(), false);
         self.clear_focus();
-        self.all_selection.clear();
-        self.list.clear_selection();
+        self.clear_selection();
         self.note("削除をキャンセルしました");
         if preview.preview_query.is_some() {
             self.search(PAGE_SIZE)
@@ -500,8 +478,7 @@ impl App {
 
     fn finish_partial_untag(&mut self, kind: &str, untagged: usize) -> Outcome {
         self.clear_focus();
-        self.all_selection.clear();
-        self.list.clear_selection();
+        self.clear_selection();
         self.side.clear_tag_selection();
         self.side.clear_type_selection();
         self.note(format!("{kind}を除去しました ({untagged} 件 / 定義は保持)"));
@@ -514,8 +491,7 @@ impl App {
         kind: &str,
         result: DeleteResult,
     ) -> Outcome {
-        self.all_selection.clear();
-        self.list.clear_selection();
+        self.clear_selection();
         self.side.clear_tag_selection();
         self.side.clear_type_selection();
         if result.deleted_defs > 0 || !self.has_focus() {
@@ -529,15 +505,22 @@ impl App {
         self.drop_missing_staged_items()
     }
 
-    pub(super) fn rename_focused_item(&mut self, raw: String) -> Outcome {
+    pub(super) fn rename_focused_item(
+        &mut self,
+        target_id: ItemId,
+        raw: String,
+    ) -> Outcome {
         let focused = self.focused_items();
         let [only] = focused.as_slice() else {
             return Ok(());
         };
-        if !only.id.is_stored() {
+        if !only.id.is_stored() || only.id != target_id {
             return Ok(());
         }
-        let target_id = only.id;
+        let Some(search_q) = item_edit_query(only) else {
+            return Ok(());
+        };
+        let is_def = matches!(only.item_kind, ItemKind::Tag | ItemKind::Type);
         let trimmed = raw.trim();
         let (query, qtype, ok_note) = if trimmed.is_empty() {
             if only.item_kind == ItemKind::Item {
@@ -566,9 +549,13 @@ impl App {
                 format!("名前を変更しました: {trimmed}"),
             )
         };
-        self.db
-            .edit_noconfirm(&id_query(&[target_id]), Some(&query), qtype)
+        let resp = self
+            .db
+            .edit_noconfirm(&search_q, Some(&query), qtype)
             .map_err(|err| format!("名前を変更できません: {err}"))?;
+        if resp.updated + resp.fs_ops + resp.deleted == 0 {
+            return Err("名前を変更できませんでした".into());
+        }
         if let Err(err) =
             apply_edit_rank_boost(&self.db, &[target_id], now_unix_secs())
         {
@@ -577,7 +564,9 @@ impl App {
             self.note(ok_note);
         }
         self.reload()?;
-        self.focus_on(vec![target_id]);
+        if !is_def {
+            self.focus_on(vec![target_id]);
+        }
         Ok(())
     }
 }

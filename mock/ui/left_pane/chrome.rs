@@ -23,7 +23,32 @@ pub(super) struct Renamer {
     pub(super) entry: gtk::Entry,
 }
 
+#[derive(Clone)]
+struct WeakRenamer {
+    inner: Weak<Inner>,
+    index: usize,
+    entry: glib::WeakRef<gtk::Entry>,
+}
+
+impl WeakRenamer {
+    fn upgrade(&self) -> Option<Renamer> {
+        Some(Renamer {
+            inner: self.inner.clone(),
+            index: self.index,
+            entry: self.entry.upgrade()?,
+        })
+    }
+}
+
 impl Renamer {
+    fn downgrade(&self) -> WeakRenamer {
+        WeakRenamer {
+            inner: self.inner.clone(),
+            index: self.index,
+            entry: self.entry.downgrade(),
+        }
+    }
+
     fn key(&self, key: gdk::Key) -> glib::Propagation {
         if key != gdk::Key::Escape {
             return glib::Propagation::Proceed;
@@ -55,16 +80,28 @@ impl Renamer {
     }
 
     pub(super) fn watch(&self) {
-        let renamer = self.clone();
-        self.entry.connect_activate(move |_| renamer.finish(true));
+        let renamer = self.downgrade();
+        self.entry.connect_activate(move |_| {
+            if let Some(renamer) = renamer.upgrade() {
+                renamer.finish(true);
+            }
+        });
         let keys = gtk::EventControllerKey::new();
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-        let renamer = self.clone();
-        keys.connect_key_pressed(move |_, key, _, _| renamer.key(key));
+        let renamer = self.downgrade();
+        keys.connect_key_pressed(move |_, key, _, _| {
+            renamer
+                .upgrade()
+                .map_or(glib::Propagation::Proceed, |r| r.key(key))
+        });
         self.entry.add_controller(keys);
         let focus = gtk::EventControllerFocus::new();
-        let renamer = self.clone();
-        focus.connect_leave(move |_| renamer.finish(true));
+        let renamer = self.downgrade();
+        focus.connect_leave(move |_| {
+            if let Some(renamer) = renamer.upgrade() {
+                renamer.finish(true);
+            }
+        });
         self.entry.add_controller(focus);
     }
 }

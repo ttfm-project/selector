@@ -9,8 +9,9 @@ use crate::model::new_item::{
     creation_menu_header, creation_menu_items, def_inherited_tags,
     default_name_for_choice, filter_create_type_candidates,
     parse_tag_or_type_input, plan_creation_branches, tag_or_type_mode_for,
-    unwritable_file_notice, validate_branch_dirs, CreateChoice, CreateExecPlan,
-    CreationBranch, ParsedTagOrType, TagOrTypeMode, PROVISIONAL_ITEM_NAME,
+    unwritable_file_notice, validate_branch_dirs, validate_creation_filename,
+    CreateChoice, CreateExecPlan, CreationBranch, ParsedTagOrType,
+    TagOrTypeMode, PROVISIONAL_ITEM_NAME,
 };
 use crate::model::open_apps::{resolve_gicon_image, template_icon};
 use crate::model::tags::{
@@ -172,11 +173,13 @@ fn fill_type_candidate_buttons(
             lbl.set_halign(gtk::Align::Start);
             lbl.set_xalign(0.0);
         }
-        let target = entry.clone();
+        let target = entry.downgrade();
         btn.connect_clicked(move |_| {
-            target.set_text(&format!("{ty}:"));
-            target.grab_focus();
-            target.set_position(-1);
+            if let Some(target) = target.upgrade() {
+                target.set_text(&format!("{ty}:"));
+                target.grab_focus();
+                target.set_position(-1);
+            }
         });
         cand_list.append(&btn);
     }
@@ -274,6 +277,8 @@ impl App {
         let entry = gtk::Entry::new();
         entry.set_placeholder_text(Some(PROVISIONAL_ITEM_NAME));
         entry.set_text(&default_name_for_choice(branch, choice));
+        let modal_ok = self.modal.downgrade();
+        entry.connect_activate(move |_| modal_ok.submit(0));
         form.append(&entry);
         self.modal.ask("新規作成", &form, &["作成".to_string()])?;
         Some(entry.text().to_string())
@@ -337,19 +342,27 @@ impl App {
 
         let (db_cb, status_cb, list_cb, scroll_cb) = (
             self.db.clone(),
-            status.clone(),
-            cand_list.clone(),
-            cand_scroll.clone(),
+            status.downgrade(),
+            cand_list.downgrade(),
+            cand_scroll.downgrade(),
         );
         entry.connect_changed(move |e| {
-            status_cb.set_text(&tag_or_type_status_text(
-                &db_cb,
-                &e.text(),
-                mode,
-            ));
-            fill_type_candidate_buttons(&list_cb, &scroll_cb, e, &all_types);
+            if let Some(status_cb) = status_cb.upgrade() {
+                status_cb.set_text(&tag_or_type_status_text(
+                    &db_cb,
+                    &e.text(),
+                    mode,
+                ));
+            }
+            if let (Some(list_cb), Some(scroll_cb)) =
+                (list_cb.upgrade(), scroll_cb.upgrade())
+            {
+                fill_type_candidate_buttons(
+                    &list_cb, &scroll_cb, e, &all_types,
+                );
+            }
         });
-        let modal_ok = self.modal.clone();
+        let modal_ok = self.modal.downgrade();
         entry.connect_activate(move |_| modal_ok.submit(0));
 
         self.modal
@@ -436,6 +449,11 @@ impl App {
         let Some(name_input) = self.ask_creation_name(&branch, &choice) else {
             return Ok(());
         };
+        if matches!(choice, CreateChoice::TextFile | CreateChoice::Template(_))
+            && branch.parentdir.is_some()
+        {
+            validate_creation_filename(&name_input).map_err(str::to_string)?;
+        }
         let plan = build_create_spec(&branch, &choice, &name_input);
         let mut prompt = Prompt(&self.modal);
         let opts = WriteOptions::interactive().on_confirm(ConfirmMode::Never);

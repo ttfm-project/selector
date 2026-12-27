@@ -1,16 +1,27 @@
+//! Application layer orchestrating Relm4 messages, domain state, and UI.
+//!
+//! Submodules:
+//! - `msg`: message enums (`Msg`, `LeftPaneMsg`, query-chip targets)
+//! - `state`: shared UI/selection state (`AppMode`, `LoadedQuery`, `AllSelection`)
+//! - `drops`: drag-and-drop execution and drop-planning helpers
+//! - `create` / `edit` / `editor` / `focus` / `left_pane` / `query` / `refresh` / `routing` / `startup`
+
 mod create;
+pub(crate) mod drops;
 mod edit;
 mod editor;
 mod focus;
 mod left_pane;
+mod msg;
 mod query;
+mod refresh;
 mod routing;
 mod startup;
+mod state;
 #[cfg(test)]
 mod tests;
 
-use std::cell::Cell;
-use std::collections::HashSet;
+#[cfg(test)]
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -18,7 +29,7 @@ use relm4::gtk;
 use relm4::gtk::prelude::*;
 use relm4::{ComponentParts, ComponentSender, RelmApp, SimpleComponent};
 use ttfm::types::ItemId;
-use ttfm::{Item, TagType, TypedTag};
+use ttfm::{Item, TypedTag};
 
 pub(crate) use self::edit::{
     delete_preview_banner_icon, delete_preview_banner_texts, DeletePreview,
@@ -30,253 +41,36 @@ pub(crate) use self::focus::{
     configure_status_label, copy_image_to_clipboard, copy_text_to_clipboard,
     inspector_targets_for, resolve_focused_items, set_status_note,
 };
+pub use self::msg::{ChipTarget, LeftPaneMsg, Msg, QueryApplyMode, SingleChip};
 pub(crate) use self::routing::{
     blocked_by_delete_preview, blocked_by_focus, should_auto_clear_finder,
 };
 #[cfg(test)]
 pub(crate) use self::routing::{
-    editor_key_action, focus_key_action, is_click_inside_preview_area,
-    key_action, EditorKeyAction, KeyAction,
+    editor_key_action, focus_key_action, key_action, EditorKeyAction, KeyAction,
 };
 use self::routing::{layout, route_keys, route_outside_side_clicks};
 use self::startup::{startup, Startup};
+pub use self::state::Outcome;
+pub(crate) use self::state::{AllSelection, AppMode, LoadedQuery};
 use crate::model::db::Db;
 use crate::model::drafts::DraftStore;
 use crate::model::favorites::FavoritesStore;
-use crate::model::new_item::CreateChoice;
-use crate::model::open_apps::{OpenAppPref, ResolvedOpenApp};
-use crate::model::pane_layout::{PaneArea, PaneSplit};
-use crate::model::preview::{
-    focus_nav_for, step_focus_id, FocusPreviewMode, PreviewKind,
-};
-use crate::model::query::{
-    analyze_query_chips, ChipQueryRole, QueryBar, QueryFunc, STAR_QUERY,
-};
+use crate::model::preview::{focus_nav_for, step_focus_id};
+use crate::model::query::{QueryBar, STAR_QUERY};
 use crate::model::rank_adjust::{decay_rank_boosts, now_unix_secs};
 pub use crate::model::stage::{StageClickOutcome, StageId, StageShelf, Staged};
-use crate::model::tags::{definable_tag, definable_type, tag_text};
-use crate::model::ui_prefs::{ClickMode, ClickModePrefs, UiPrefsStore};
-use crate::model::view_prefs::{
-    CardSize, DefaultItemKind, ItemIconMode, ThumbDisplayMode, ThumbItemKind,
-};
+use crate::model::tags::{definable_tag, definable_type};
+use crate::model::ui_prefs::UiPrefsStore;
 use crate::ui::bar::Bar;
 use crate::ui::dialogs::Settings;
-use crate::ui::dnd::{Origin as DndOrigin, Payload, Zone};
 use crate::ui::items::Items;
 use crate::ui::left_pane::LeftPane;
 use crate::ui::overlay::{Modal, Panel};
-use crate::ui::side::{Side, SideAddKind, TagList};
+use crate::ui::side::{Side, SideAddKind};
 use crate::ui::{style, Ctx};
 
-pub type Outcome = Result<(), String>;
-
 const HISTORY_TAIL: usize = 32;
-
-#[derive(Clone, Debug)]
-pub enum LeftPaneMsg {
-    SelectHistory(usize),
-    ScrollHistory(isize, usize),
-    ToggleFavorite(String),
-    RegisterFavorite(String, Option<usize>),
-    RemoveFavorite(usize),
-    PinFavorite(usize, Option<usize>),
-    UnpinFavorite(usize),
-    RenameFavorite(usize, String),
-    StartRenameFavorite(usize),
-    SetQueryIcon(String, Option<String>),
-    SetQuerySymbol(String, String),
-    OpenIconPicker(usize),
-    OpenHistoryIconPicker(String),
-    SelectPinSet(usize),
-    StepPinSet(isize),
-    CreatePinSet,
-    StartRenamePinSet,
-    RenamePinSet(usize, String),
-    OpenPinSetIconPicker,
-    SetPinSetIcon(usize, Option<String>),
-    SetPinSetSymbol(usize, String),
-    DeletePinSet(usize),
-    StartEditHome,
-    SetHome(String),
-    TogglePaneFocus(PaneArea),
-    SetLeftPaneSplit(PaneSplit),
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum ChipTarget {
-    Tags(Vec<TypedTag>),
-    Types(Vec<TagType>),
-}
-
-impl ChipTarget {
-    pub fn is_empty(&self) -> bool {
-        match self {
-            Self::Tags(tags) => tags.is_empty(),
-            Self::Types(types) => types.is_empty(),
-        }
-    }
-
-    pub fn operands(&self) -> Vec<String> {
-        match self {
-            Self::Tags(tags) => tags.iter().map(tag_text).collect(),
-            Self::Types(types) => {
-                types.iter().map(|t| format!("{t}:")).collect()
-            }
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum SingleChip {
-    Tag(TypedTag),
-    Type(TagType),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum QueryApplyMode {
-    Replace,
-    And,
-    Or,
-    Diff,
-    Nest,
-}
-
-#[derive(Clone, Debug)]
-pub enum Msg {
-    SetQuery(String),
-    AppendQuery(String, String),
-    ReplaceBlock(usize, String),
-    DeleteBlock(usize),
-    SelectBlock(usize, bool),
-    WrapBlocks,
-    ToggleRawMode,
-    UpdateDraft(String),
-    CommitDraft,
-    LeftPane(LeftPaneMsg),
-    ToggleView,
-    SetViewMenuCollapsed(bool),
-    SetGridCardSize(CardSize),
-    SetListCardSize(CardSize),
-    SetItemIconMode(ItemIconMode),
-    SetDefaultItemIcon(DefaultItemKind, Option<String>),
-    SetDefaultItemSymbol(DefaultItemKind, String),
-    SetThumbDisplayMode(ThumbItemKind, ThumbDisplayMode),
-    SetThumbTextFontSize(u16),
-    SetListColumns(Vec<String>),
-    SetListColumnWidth(String, Option<i32>),
-    ResetListColumnWidths,
-    Reload,
-    NextPage,
-    ClickItem {
-        id: ItemId,
-        ctrl: bool,
-        shift: bool,
-    },
-    ClickBackground,
-    SelectionChanged,
-    SelectAll,
-    OpenFocused,
-    DeleteFocused,
-    ConfirmDeletePreview,
-    CancelDeletePreview,
-    ToggleTrash,
-    Enter,
-    Escape,
-    CreateTag(TypedTag),
-    StartEditTag {
-        tag: TypedTag,
-        origin: DndOrigin,
-    },
-    EditSelectedTag,
-    CommitEditTag {
-        old: TypedTag,
-        new: TypedTag,
-        origin: DndOrigin,
-    },
-    TagEditError(String),
-    MoreTags(TagList),
-    SideAdd(SideAddKind, String),
-    TagSelectionChanged(Vec<TypedTag>),
-    TypeSelectionChanged(Vec<TagType>),
-    PromoteStage(StageId),
-    StageTempItems(Vec<ItemId>),
-    StageTempTags(Vec<TypedTag>),
-    StageTempTypes(Vec<TagType>),
-    ApplyChipQuery {
-        mode: QueryApplyMode,
-        target: ChipTarget,
-    },
-    ApplyFuncQuery {
-        mode: ClickMode,
-        operands: Vec<String>,
-    },
-    UpdateClickModePrefs(ClickModePrefs),
-    RemoveChipQuery {
-        role: ChipQueryRole,
-        func: Option<QueryFunc>,
-        chip: SingleChip,
-    },
-    ClearSideQuery,
-    StagedClicked(StageId),
-    StageAddToSelection(StageId),
-    FocusItems(Vec<ItemId>),
-    FocusTag(TypedTag),
-    FocusType(TagType),
-    CopyText(String),
-    CopySelection,
-    UndoQuery,
-    RedoQuery,
-    ToggleStagePin(StageId),
-    DemoteStage(StageId),
-    RemoveCutType(u64),
-    ClearUnpinnedFinder,
-    ToggleFocusedStagePin,
-    SetFocusPreviewMode(PreviewKind, FocusPreviewMode),
-    SetFocusTextFontSize(u16),
-    StartInlineEdit,
-    SaveInlineEdit,
-    OpenFocusedWith(ResolvedOpenApp),
-    RenameFocusedItem(String),
-    SetOpenAppOverride {
-        key: String,
-        pref: Option<OpenAppPref>,
-    },
-    StepFocus(isize),
-    Dropped(Payload, Zone),
-    FilesDropped(Vec<PathBuf>),
-    OpenSettings,
-    OpenFirstRun,
-    OpenCreateMenu {
-        x: f64,
-        y: f64,
-    },
-    CreateNewItem(CreateChoice),
-    Refresh,
-}
-
-#[derive(Clone, Default)]
-pub(crate) struct AppMode {
-    pub(crate) focus: Rc<Cell<bool>>,
-    pub(crate) delete_preview: Rc<Cell<bool>>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct LoadedQuery {
-    pub(crate) query: String,
-    pub(crate) order: Vec<ttfm::types::Order>,
-    pub(crate) db_epoch: u64,
-}
-
-impl LoadedQuery {
-    pub(crate) fn matches(
-        &self,
-        query: &str,
-        order: &[ttfm::types::Order],
-        db_epoch: u64,
-    ) -> bool {
-        self.query == query && self.order == order && self.db_epoch == db_epoch
-    }
-}
 
 pub struct App {
     pub(crate) db: Rc<Db>,
@@ -305,69 +99,14 @@ pub struct App {
     tags_epoch: u64,
     settings: Settings,
     delete_preview: Option<DeletePreview>,
-    all_selection: AllSelection,
+    pub(crate) all_selection: AllSelection,
     mode: AppMode,
     #[cfg(test)]
     templates_dir_override: Option<PathBuf>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct AllSelection {
-    pub(crate) active: bool,
-    pub(crate) total: usize,
-    pub(crate) excluded: HashSet<ItemId>,
-}
-
-impl AllSelection {
-    pub(crate) fn activate(&mut self, total: usize) {
-        self.active = total > 0;
-        self.total = total;
-        self.excluded.clear();
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.active = false;
-        self.total = 0;
-        self.excluded.clear();
-    }
-
-    pub(crate) fn sync_loaded(
-        &mut self,
-        loaded: &[Item],
-        selected_loaded: &[ItemId],
-    ) {
-        if !self.active {
-            return;
-        }
-        let sel: HashSet<ItemId> = selected_loaded.iter().copied().collect();
-        for item in loaded {
-            if sel.contains(&item.id) {
-                self.excluded.remove(&item.id);
-            } else {
-                self.excluded.insert(item.id);
-            }
-        }
-        if self.effective_count(selected_loaded.len()) == 0 {
-            self.clear();
-        }
-    }
-
-    pub(crate) fn effective_count(&self, selected_loaded_len: usize) -> usize {
-        if self.active {
-            self.total.saturating_sub(self.excluded.len())
-        } else {
-            selected_loaded_len
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn is_unexcluded_all(&self) -> bool {
-        self.active && self.excluded.is_empty()
-    }
-}
-
 impl App {
-    fn handle(&mut self, msg: Msg) -> Outcome {
+    pub(crate) fn handle(&mut self, msg: Msg) -> Outcome {
         if blocked_by_delete_preview(&msg, self.delete_preview.is_some())
             || blocked_by_focus(&msg, self.has_focus())
         {
@@ -414,8 +153,10 @@ impl App {
             Msg::CommitDraft => self.commit_draft(),
             Msg::LeftPane(msg) => self.handle_left_pane(msg),
             Msg::ToggleView => {
-                self.list_view = !self.list_view;
-                self.ui_prefs.set_list_view(self.list_view)
+                let next = !self.list_view;
+                self.ui_prefs.set_list_view(next)?;
+                self.list_view = next;
+                Ok(())
             }
             Msg::SetViewMenuCollapsed(collapsed) => {
                 self.ui_prefs.set_view_menu_collapsed(collapsed)
@@ -460,13 +201,26 @@ impl App {
             }
             Msg::Escape => self.handle_escape(),
             Msg::SelectAll => self.select_all_items(),
+            Msg::ClearAllSelection => {
+                self.all_selection.clear();
+                Ok(())
+            }
             Msg::SelectionChanged => {
                 let selected = self.list.selected();
                 self.all_selection.sync_loaded(&self.items, &selected);
-                let pairs: Vec<(ItemId, String)> = selected
-                    .into_iter()
-                    .map(|id| (id, self.item_title_by_id(id)))
-                    .collect();
+                let pairs = if self
+                    .all_selection
+                    .is_valid_for(self.active_query(), self.db.epoch())
+                {
+                    self.all_selection.resolved_items().unwrap_or_else(|| {
+                        let ids = self
+                            .resolve_selected_item_ids()
+                            .unwrap_or(selected);
+                        self.item_titles_by_ids(&ids)
+                    })
+                } else {
+                    self.item_titles_by_ids(&selected)
+                };
                 self.staged.sync_selected_items(pairs);
                 Ok(())
             }
@@ -532,10 +286,19 @@ impl App {
                 Ok(())
             }
             Msg::StageTempItems(ids) => {
-                let pairs: Vec<(ItemId, String)> = ids
-                    .into_iter()
-                    .map(|id| (id, self.item_title_by_id(id)))
-                    .collect();
+                let pairs = if self
+                    .all_selection
+                    .is_valid_for(self.active_query(), self.db.epoch())
+                    && ids == self.list.selected()
+                {
+                    self.all_selection.resolved_items().unwrap_or_else(|| {
+                        let resolved =
+                            self.resolve_selected_item_ids().unwrap_or(ids);
+                        self.item_titles_by_ids(&resolved)
+                    })
+                } else {
+                    self.item_titles_by_ids(&ids)
+                };
                 self.staged.record_temp(Staged::Items(pairs));
                 Ok(())
             }
@@ -619,7 +382,9 @@ impl App {
             Msg::StartInlineEdit => self.start_inline_edit(),
             Msg::SaveInlineEdit => self.save_inline_edit(),
             Msg::OpenFocusedWith(target) => self.open_focused_with(target),
-            Msg::RenameFocusedItem(name) => self.rename_focused_item(name),
+            Msg::RenameFocusedItem(id, name) => {
+                self.rename_focused_item(id, name)
+            }
             Msg::SetOpenAppOverride { key, pref } => {
                 self.set_open_app_override(key, pref)
             }
@@ -641,8 +406,7 @@ impl App {
                 return Ok(());
             }
             if self.effective_selected_count() > 0 {
-                self.all_selection.clear();
-                self.list.clear_selection();
+                self.clear_selection();
                 return Ok(());
             }
             if self.side.clear_finder_if_unpinned() {
@@ -683,139 +447,41 @@ impl App {
         }
         Ok(())
     }
-
-    fn sync_mode_flags(&self, has_focus: bool, in_preview: bool) {
-        self.mode.focus.set(has_focus);
-        self.mode.delete_preview.set(in_preview);
-        crate::ui::dnd::set_focus_active(has_focus);
-        crate::ui::dnd::set_drag_blocked(in_preview);
-        self.bar.set_locked(has_focus || in_preview);
-    }
-
-    fn refresh(&mut self) {
-        let has_focus = self.has_focus();
-        let in_preview = self.delete_preview.is_some();
-        self.sync_mode_flags(has_focus, in_preview);
-        let selected_count = self.effective_selected_count();
-        if let Some(preview) = &self.delete_preview {
-            if let Some(query) = &preview.preview_query {
-                self.bar.show(&QueryBar::new(query));
-            } else {
-                self.bar.show(&self.query);
-            }
-            let icon = delete_preview_banner_icon(&preview.target);
-            let (btn_text, detail, can_confirm) = delete_preview_banner_texts(
-                &preview.target,
-                preview.summary,
-                selected_count,
-            );
-            self.list.show_delete_preview(Some((
-                icon,
-                &btn_text,
-                &detail,
-                can_confirm,
-            )));
-        } else {
-            self.bar.show(&self.query);
-            self.list.show_delete_preview(None);
-        }
-        let focused = self.focused_items();
-        let stage_pin = self.focused_stage_pin(&focused);
-        self.list
-            .set_focus_preview_modes(&self.ui_prefs.data.focus_preview_modes);
-        self.list.set_focus_preview_enabled(
-            &self.ui_prefs.data.focus_preview_enabled,
-        );
-        self.list
-            .set_focus_text_font_size(self.ui_prefs.data.focus_text_font_size);
-        self.list
-            .set_open_app_overrides(&self.ui_prefs.data.open_apps);
-        self.list
-            .set_view_menu_collapsed(self.ui_prefs.data.view_menu_collapsed);
-        self.list.set_grid_size(self.ui_prefs.data.grid_card_size);
-        self.list.set_list_size(self.ui_prefs.data.list_card_size);
-        self.list
-            .set_icon_mode(self.ui_prefs.data.item_icon_mode.clone());
-        self.list
-            .set_default_item_icons(&self.ui_prefs.data.default_item_icons);
-        self.list
-            .set_thumb_display_modes(&self.ui_prefs.data.thumb_display_modes);
-        self.list
-            .set_thumb_text_font_size(self.ui_prefs.data.thumb_text_font_size);
-        self.list.set_list_columns(&self.ui_prefs.data.list_columns);
-        self.list
-            .set_list_column_widths(&self.ui_prefs.data.list_column_widths);
-        self.list.set_favorites(&self.favorites);
-        self.list.set_focus_nav(focus_nav_for(
-            &self.items,
-            &focused,
-            self.has_more,
-        ));
-        self.list.show(
-            self.list_view,
-            in_preview,
-            &focused,
-            stage_pin,
-            self.missing.clone(),
-        );
-        let was_focused = self.side.is_focused();
-        if has_focus && !was_focused {
-            self.selected_tags.clear();
-        }
-        let query_chips = analyze_query_chips(self.active_query());
-        self.side.set_focused(has_focus);
-        self.side.set_preview_readonly(in_preview);
-        self.side.sync_query_chips(&query_chips);
-        if !has_focus && !in_preview {
-            self.selected_tags = query_chips.or_tags;
-            if was_focused {
-                self.sync_staged_or_chips();
-            }
-        }
-        let targets = self.inspector_targets();
-        let tags = self.target_tags(&targets);
-        self.side
-            .show_inspector(targets.len(), tags, self.tags_epoch);
-        self.side.show_stage(&self.staged, in_preview);
-        self.left_pane.show(&self.favorites, &self.query);
-    }
 }
 
-impl SimpleComponent for App {
-    type Input = Msg;
-    type Output = ();
-    type Init = ();
-    type Root = gtk::ApplicationWindow;
-    type Widgets = ();
-
-    fn init_root() -> Self::Root {
-        let window = gtk::ApplicationWindow::new(&relm4::main_application());
-        window.set_title(Some("TTFM Selector (Mock)"));
-        window.set_default_size(1200, 780);
-        window
+impl App {
+    #[cfg(test)]
+    pub(crate) fn new_for_test(db: Rc<Db>, home: &std::path::Path) -> Self {
+        let window = gtk::ApplicationWindow::builder().build();
+        let (tx, _rx) = relm4::channel::<Msg>();
+        let started = startup::startup_in(Ok(home.to_path_buf()));
+        let mut model = Self::build_app(db, window, tx, started, false);
+        model.reload().expect("test app reload must succeed");
+        model.refresh();
+        model
     }
 
-    fn init(
-        _init: Self::Init,
-        window: Self::Root,
-        sender: ComponentSender<Self>,
-    ) -> ComponentParts<Self> {
-        style::load_css();
-        crate::ui::install_default_icon_theme();
-        let db = Db::with_samples().expect("the sample data must be creatable");
-        let tx = sender.input_sender().clone();
+    fn build_app(
+        db: Rc<Db>,
+        window: gtk::ApplicationWindow,
+        tx: relm4::Sender<Msg>,
+        started: Startup,
+        with_titlebar: bool,
+    ) -> Self {
         let status = gtk::Label::new(Some("準備完了"));
         let overlay = gtk::Overlay::new();
         let panel = Panel::new(&overlay);
         let ctx = Ctx {
             tx: tx.clone(),
-            db: Rc::new(db),
+            db,
             panel: panel.clone(),
         };
         let (list, side, bar) =
             (Items::new(&ctx), Side::new(&ctx), Bar::new(&ctx));
         let left_pane = LeftPane::new(&ctx);
-        window.set_titlebar(Some(&bar.header));
+        if with_titlebar {
+            window.set_titlebar(Some(&bar.header));
+        }
         let content = layout(&list, &side, &left_pane, &status);
         overlay.set_child(Some(&content));
         window.set_child(Some(&overlay));
@@ -829,6 +495,7 @@ impl SimpleComponent for App {
             &list.root,
             &side.inspector,
             &ctx,
+            &modal,
             &mode.delete_preview,
         );
         let Startup {
@@ -837,7 +504,7 @@ impl SimpleComponent for App {
             ui_prefs,
             drafts,
             problems,
-        } = startup();
+        } = started;
         let settings = Settings {
             show_left_pane_headers: ui_prefs.data.show_headers,
             keep_zero_rank_stage: ui_prefs.data.keep_zero_rank_stage,
@@ -859,8 +526,12 @@ impl SimpleComponent for App {
         list.set_open_app_overrides(&ui_prefs.data.open_apps);
         list.set_favorites(&favorites);
         let flush_draft = list.draft_flusher();
-        let modal_close = modal.clone();
+        let panel_close = panel.downgrade();
+        let modal_close = modal.downgrade();
         window.connect_close_request(move |_| {
+            if let Some(panel) = panel_close.upgrade() {
+                panel.close();
+            }
             modal_close.cancel();
             flush_draft();
             gtk::glib::Propagation::Proceed
@@ -868,7 +539,7 @@ impl SimpleComponent for App {
         let initial_list_view = ui_prefs.data.list_view;
         let mut staged = StageShelf::default();
         staged.set_keep_zero_rank(ui_prefs.data.keep_zero_rank_stage);
-        let mut model = App {
+        let model = App {
             db: ctx.db,
             window,
             bar,
@@ -900,14 +571,49 @@ impl SimpleComponent for App {
             #[cfg(test)]
             templates_dir_override: None,
         };
+        if !problems.is_empty() {
+            model.note(problems.join(" / "));
+        }
+        model
+    }
+}
+
+impl SimpleComponent for App {
+    type Input = Msg;
+    type Output = ();
+    type Init = ();
+    type Root = gtk::ApplicationWindow;
+    type Widgets = ();
+
+    fn init_root() -> Self::Root {
+        let window = gtk::ApplicationWindow::new(&relm4::main_application());
+        window.set_title(Some("TTFM Selector (Mock)"));
+        window.set_default_size(1200, 780);
+        window
+    }
+
+    fn init(
+        _init: Self::Init,
+        window: Self::Root,
+        sender: ComponentSender<Self>,
+    ) -> ComponentParts<Self> {
+        style::load_css();
+        crate::ui::install_default_icon_theme();
+        let db = Rc::new(
+            Db::with_samples().expect("the sample data must be creatable"),
+        );
+        let tx = sender.input_sender().clone();
+        let started = startup();
+        let startup_problems = started.problems.clone();
+        let mut model = Self::build_app(db, window, tx, started, true);
         if let Err(err) = decay_rank_boosts(&model.db, now_unix_secs()) {
             model.note(err);
         }
         if let Err(message) = model.reload() {
             model.note(message);
         }
-        if !problems.is_empty() {
-            model.note(problems.join(" / "));
+        if !startup_problems.is_empty() {
+            model.note(startup_problems.join(" / "));
         }
         model.refresh();
         ComponentParts { model, widgets: () }

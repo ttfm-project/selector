@@ -5,7 +5,7 @@ mod shelf;
 
 pub(super) use std::cell::RefCell;
 pub(super) use std::rc::Rc;
-pub(super) use std::time::{Duration, Instant};
+pub(super) use std::time::Duration;
 
 pub(super) use relm4::gtk;
 pub(super) use relm4::gtk::prelude::*;
@@ -14,40 +14,36 @@ pub(super) use ttfm::types::{ItemId, SType};
 pub(super) use ttfm::{Item, SearchOptions, TagType, TypedTag};
 
 pub(super) use super::helpers::{
-    descendants, drain, listen, named as named_widget, pump, AlwaysConfirm,
-    ScopedCss,
+    descendants, drain, listen, named as named_widget, pump, pump_layout,
+    pump_once, AlwaysConfirm, ScopedCss,
 };
-pub(super) use crate::app::{
-    blocked_by_delete_preview, blocked_by_focus, inspector_targets_for,
-    is_click_inside_preview_area, key_action, resolve_focused_items,
-    ChipTarget, KeyAction, LeftPaneMsg, Msg, QueryApplyMode, SingleChip,
-    StageClickOutcome, StageShelf, Staged,
-};
-pub(super) use crate::assert_replace_mode_icon;
-pub(super) use crate::drops::{
+pub(super) use crate::app::drops::{
     should_auto_demote_stage_drop, side_filter_drop_target,
     side_tag_drop_action, staged_payload_id, SideTagAction,
 };
-pub(super) use crate::model::db::{Db, TagCursor, TagFilter, TAG_PAGE};
+pub(super) use crate::app::{
+    inspector_targets_for, key_action, resolve_focused_items, ChipTarget,
+    KeyAction, Msg, QueryApplyMode, SingleChip, StageShelf, Staged,
+};
+pub(super) use crate::assert_replace_mode_icon;
+pub(super) use crate::model::db::{Db, TagCursor};
 pub(super) use crate::model::query::{
     analyze_query_chips, remove_or_tag, remove_or_type, ChipQueryRole,
     QueryBar, STAR_QUERY,
 };
 pub(super) use crate::model::tags::{
-    format_tag_display, item_all_tags, item_title, parse_tag, virtual_tag_item,
+    format_tag_display, item_title, parse_tag, virtual_tag_item,
     virtual_type_item,
 };
-pub(super) use crate::model::ui_prefs::UiPrefsStore;
-pub(super) use crate::test_support::TempHome;
 pub(super) use crate::ui::bar::Bar;
 pub(super) use crate::ui::dnd::{
-    active_drag, can_accept_drop, extract_cut_types, is_drag_blocked,
-    is_focus_active, preview_type_tab_hover, set_active_badge, set_active_drag,
+    active_drag, can_accept_drop, extract_cut_types, is_focus_active,
+    preview_type_tab_hover, set_active_badge, set_active_drag,
     set_focus_active, Origin, Payload, Zone,
 };
 pub(super) use crate::ui::items::{DeleteBannerIcon, Items};
 pub(super) use crate::ui::overlay::Panel;
-pub(super) use crate::ui::side::{ClickMods, Side, SideTab, TagList};
+pub(super) use crate::ui::side::{ClickMods, Side, SideTab};
 pub(super) use crate::ui::style::MOCK_CSS;
 pub(super) use crate::ui::Ctx;
 
@@ -64,8 +60,10 @@ pub(super) fn setup() -> (Ctx, gtk::Overlay, Rc<RefCell<Vec<Msg>>>) {
     (ctx, overlay, seen)
 }
 
-pub(super) fn setup_mutable() -> (Ctx, gtk::Overlay, Rc<RefCell<Vec<Msg>>>) {
-    let db = Rc::new(Db::with_samples().unwrap());
+pub(super) fn setup_with_db(
+    db: Db,
+) -> (Ctx, gtk::Overlay, Rc<RefCell<Vec<Msg>>>) {
+    let db = Rc::new(db);
     let (tx, rx) = relm4::channel::<Msg>();
     let overlay = gtk::Overlay::new();
     let ctx = Ctx {
@@ -220,20 +218,6 @@ pub(super) fn click_panel_button(overlay: &gtk::Overlay, label: &str) {
         .find(|b| b.label().as_deref() == Some(label))
         .unwrap_or_else(|| panic!("panel button '{label}' must exist"));
     btn.emit_clicked();
-}
-
-pub(super) fn find_motion_controller(
-    widget: &gtk::Widget,
-) -> gtk::EventControllerMotion {
-    let ctrls = widget.observe_controllers();
-    for index in 0..ctrls.n_items() {
-        let item = ctrls.item(index);
-        if let Some(motion) = item.and_downcast::<gtk::EventControllerMotion>()
-        {
-            return motion;
-        }
-    }
-    panic!("missing EventControllerMotion");
 }
 
 pub(super) fn attached_wrap_counts(frame: &gtk::Widget) -> (usize, usize) {

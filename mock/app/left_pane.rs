@@ -51,6 +51,7 @@ impl App {
             return Ok(());
         }
         self.leave();
+        self.clear_selection();
         self.note(format!("クエリ実行: {}", self.query.committed));
         self.search(PAGE_SIZE)
     }

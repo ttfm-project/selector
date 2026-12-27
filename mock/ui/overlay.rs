@@ -31,17 +31,57 @@ fn clear_focus(widget: &impl IsA<gtk::Widget>) {
 // modal dialog are drawn inside the main window.
 #[derive(Clone)]
 pub struct Panel {
-    overlay: gtk::Overlay,
+    overlay: glib::WeakRef<gtk::Overlay>,
     backdrop: gtk::Box,
     card: gtk::Box,
-    anchor: Rc<RefCell<Option<gtk::Widget>>>,
-    dismissed: Rc<RefCell<Option<gtk::Widget>>>,
+    anchor: Rc<RefCell<glib::WeakRef<gtk::Widget>>>,
+    dismissed: Rc<RefCell<glib::WeakRef<gtk::Widget>>>,
     closed: Rc<RefCell<Vec<Rc<dyn Fn()>>>>,
     inline_cancel: Rc<RefCell<Option<Rc<dyn Fn()>>>>,
     suspended: Rc<Cell<bool>>,
 }
 
+#[derive(Clone)]
+pub struct WeakPanel {
+    overlay: glib::WeakRef<gtk::Overlay>,
+    backdrop: glib::WeakRef<gtk::Box>,
+    card: glib::WeakRef<gtk::Box>,
+    anchor: std::rc::Weak<RefCell<glib::WeakRef<gtk::Widget>>>,
+    dismissed: std::rc::Weak<RefCell<glib::WeakRef<gtk::Widget>>>,
+    closed: std::rc::Weak<RefCell<Vec<Rc<dyn Fn()>>>>,
+    inline_cancel: std::rc::Weak<RefCell<Option<Rc<dyn Fn()>>>>,
+    suspended: std::rc::Weak<Cell<bool>>,
+}
+
+impl WeakPanel {
+    pub fn upgrade(&self) -> Option<Panel> {
+        Some(Panel {
+            overlay: self.overlay.clone(),
+            backdrop: self.backdrop.upgrade()?,
+            card: self.card.upgrade()?,
+            anchor: self.anchor.upgrade()?,
+            dismissed: self.dismissed.upgrade()?,
+            closed: self.closed.upgrade()?,
+            inline_cancel: self.inline_cancel.upgrade()?,
+            suspended: self.suspended.upgrade()?,
+        })
+    }
+}
+
 impl Panel {
+    pub fn downgrade(&self) -> WeakPanel {
+        WeakPanel {
+            overlay: self.overlay.clone(),
+            backdrop: self.backdrop.downgrade(),
+            card: self.card.downgrade(),
+            anchor: Rc::downgrade(&self.anchor),
+            dismissed: Rc::downgrade(&self.dismissed),
+            closed: Rc::downgrade(&self.closed),
+            inline_cancel: Rc::downgrade(&self.inline_cancel),
+            suspended: Rc::downgrade(&self.suspended),
+        }
+    }
+
     pub fn new(overlay: &gtk::Overlay) -> Self {
         let backdrop = backdrop(overlay, "panel-backdrop");
         let card = gtk::Box::new(gtk::Orientation::Vertical, 4);
@@ -51,7 +91,7 @@ impl Panel {
         card.set_visible(false);
         overlay.add_overlay(&card);
         let panel = Self {
-            overlay: overlay.clone(),
+            overlay: overlay.downgrade(),
             backdrop,
             card,
             anchor: Rc::default(),
@@ -62,11 +102,13 @@ impl Panel {
         };
         let press = gtk::GestureClick::new();
         press.set_button(0);
-        let closing = panel.clone();
+        let closing = panel.downgrade();
         press.connect_pressed(move |gesture, _, _, _| {
             gesture.set_state(gtk::EventSequenceState::Claimed);
-            clear_focus(&closing.backdrop);
-            closing.close();
+            if let Some(closing) = closing.upgrade() {
+                clear_focus(&closing.backdrop);
+                closing.close();
+            }
         });
         panel.backdrop.add_controller(press);
         panel
@@ -95,8 +137,8 @@ impl Panel {
     pub fn close(&self) {
         let was_open = self.is_open();
         self.suspended.set(false);
-        self.anchor.take();
-        self.dismissed.take();
+        self.anchor.replace(glib::WeakRef::new());
+        self.dismissed.replace(glib::WeakRef::new());
         clear(&self.card);
         self.card.set_opacity(1.0);
         self.card.set_can_target(true);
@@ -119,8 +161,8 @@ impl Panel {
         container: &impl IsA<gtk::Widget>,
     ) -> bool {
         let container = container.as_ref();
-        self.anchor.borrow().as_ref().is_some_and(|anchor| {
-            anchor == container || anchor.is_ancestor(container)
+        self.anchor.borrow().upgrade().is_some_and(|anchor| {
+            &anchor == container || anchor.is_ancestor(container)
         })
     }
 
@@ -142,7 +184,7 @@ impl Panel {
     // panel and remembers its anchor: pressing the anchor again must not
     // reopen the panel it has just closed.
     pub fn dismiss(&self) {
-        let anchor = self.anchor.take();
+        let anchor = self.anchor.replace(glib::WeakRef::new());
         self.close();
         self.dismissed.replace(anchor);
     }
@@ -154,8 +196,9 @@ impl Panel {
         open_fn: impl FnOnce(&Self, &gtk::Widget, &gtk::Widget),
     ) -> bool {
         let anchor = anchor.as_ref();
-        let closes = self.dismissed.take().as_ref() == Some(anchor)
-            || self.anchor.borrow().as_ref() == Some(anchor);
+        let dismissed = self.dismissed.replace(glib::WeakRef::new());
+        let closes = dismissed.upgrade().as_ref() == Some(anchor)
+            || self.anchor.borrow().upgrade().as_ref() == Some(anchor);
         if closes {
             self.close();
             return false;
@@ -273,22 +316,28 @@ impl Panel {
         with_backdrop: bool,
     ) {
         self.close();
-        self.anchor.replace(Some(anchor.as_ref().clone()));
+        self.anchor.replace(anchor.as_ref().downgrade());
         self.card.append(content);
         self.backdrop.set_visible(with_backdrop);
         self.card.set_visible(true);
         let at = gtk::graphene::Point::new(x as f32, y as f32);
-        let point = anchor
-            .compute_point(&self.overlay, &at)
-            .unwrap_or_else(gtk::graphene::Point::zero);
         self.card.set_margin_start(0);
         self.card.set_margin_top(0);
         let (_, width, _, _) =
             self.card.measure(gtk::Orientation::Horizontal, -1);
         let (_, height, _, _) =
             self.card.measure(gtk::Orientation::Vertical, -1);
-        let right = (self.overlay.width() - width - EDGE_MARGIN).max(0);
-        let bottom = (self.overlay.height() - height - EDGE_MARGIN).max(0);
+        let (point, right, bottom) = match self.overlay.upgrade() {
+            Some(overlay) => {
+                let point = anchor
+                    .compute_point(&overlay, &at)
+                    .unwrap_or_else(gtk::graphene::Point::zero);
+                let right = (overlay.width() - width - EDGE_MARGIN).max(0);
+                let bottom = (overlay.height() - height - EDGE_MARGIN).max(0);
+                (point, right, bottom)
+            }
+            None => (gtk::graphene::Point::zero(), 0, 0),
+        };
         let top = if above {
             point.y() as i32 - height - 6
         } else {
@@ -303,8 +352,12 @@ impl Panel {
     }
 
     fn wire_button(&self, button: &gtk::Button, tx: &Tx, msg: Msg) {
-        let panel = self.clone();
-        button.connect_clicked(move |_| panel.close());
+        let panel = self.downgrade();
+        button.connect_clicked(move |_| {
+            if let Some(panel) = panel.upgrade() {
+                panel.close();
+            }
+        });
         on_click(button, tx, msg);
     }
 
@@ -334,6 +387,57 @@ pub struct Modal {
     header: gtk::Widget,
     answer: Rc<Cell<Option<Option<usize>>>>,
     primary_btn: Rc<RefCell<Option<gtk::Button>>>,
+}
+
+#[derive(Clone)]
+pub struct WeakModal {
+    backdrop: glib::WeakRef<gtk::Box>,
+    card: glib::WeakRef<gtk::Box>,
+    header: glib::WeakRef<gtk::Widget>,
+    answer: std::rc::Weak<Cell<Option<Option<usize>>>>,
+    primary_btn: std::rc::Weak<RefCell<Option<gtk::Button>>>,
+}
+
+impl WeakModal {
+    pub fn upgrade(&self) -> Option<Modal> {
+        Some(Modal {
+            backdrop: self.backdrop.upgrade()?,
+            card: self.card.upgrade()?,
+            header: self.header.upgrade()?,
+            answer: self.answer.upgrade()?,
+            primary_btn: self.primary_btn.upgrade()?,
+        })
+    }
+
+    pub fn cancel(&self) {
+        if let Some(modal) = self.upgrade() {
+            modal.cancel();
+        }
+    }
+
+    pub fn submit(&self, index: usize) {
+        if let Some(modal) = self.upgrade() {
+            modal.submit(index);
+        }
+    }
+
+    pub fn set_bare_card(&self, bare: bool) {
+        if let Some(modal) = self.upgrade() {
+            modal.set_bare_card(bare);
+        }
+    }
+
+    pub fn set_primary_button(&self, btn: Option<gtk::Button>) {
+        if let Some(modal) = self.upgrade() {
+            modal.set_primary_button(btn);
+        }
+    }
+
+    pub fn set_primary_sensitive(&self, sensitive: bool) {
+        if let Some(modal) = self.upgrade() {
+            modal.set_primary_sensitive(sensitive);
+        }
+    }
 }
 
 fn is_on_modal_backdrop(gesture: &gtk::GestureClick, x: f64, y: f64) -> bool {
@@ -386,6 +490,16 @@ impl Modal {
             header: header.as_ref().clone(),
             answer,
             primary_btn: Rc::default(),
+        }
+    }
+
+    pub fn downgrade(&self) -> WeakModal {
+        WeakModal {
+            backdrop: self.backdrop.downgrade(),
+            card: self.card.downgrade(),
+            header: self.header.downgrade(),
+            answer: Rc::downgrade(&self.answer),
+            primary_btn: Rc::downgrade(&self.primary_btn),
         }
     }
 
@@ -478,6 +592,7 @@ impl Modal {
             answer = self.answer.take();
         }
         self.primary_btn.replace(None);
+        clear(&self.card);
         self.backdrop.set_visible(false);
         self.card.remove_css_class("modal-card-subtle");
         self.set_bare_card(false);
@@ -577,295 +692,4 @@ impl Modal {
 }
 
 #[cfg(test)]
-mod tests {
-    use relm4::gtk;
-    use relm4::gtk::prelude::*;
-
-    use super::Panel;
-
-    fn run_suspend_and_open_above() {
-        let overlay = gtk::Overlay::new();
-        let panel = Panel::new(&overlay);
-        let base = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        let anchor = gtk::Button::with_label("Stack");
-        anchor.set_valign(gtk::Align::End);
-        anchor.set_vexpand(true);
-        base.append(&anchor);
-        overlay.set_child(Some(&base));
-
-        let _win = crate::test_window(600, 400, &overlay);
-
-        assert!(panel.toggle_above(&anchor, &gtk::Label::new(Some("Balloon"))));
-        assert!(panel.is_open());
-
-        panel.suspend_for_drag();
-        assert!(!panel.backdrop.is_visible());
-        assert_eq!(panel.card.opacity(), 0.0);
-        assert!(!panel.card.can_target());
-
-        panel.close_inside(&base);
-        assert!(panel.is_open(), "suspended drag panel must stay alive");
-
-        panel.finish_drag();
-        assert!(!panel.is_open());
-        assert_eq!(panel.card.opacity(), 1.0);
-        assert!(panel.card.can_target());
-    }
-
-    #[test]
-    fn suspend_preserves_drag_source_and_toggle_above_opens_balloon() {
-        crate::on_gtk_thread(run_suspend_and_open_above);
-    }
-
-    #[test]
-    fn cancel_inline_or_close_allows_callback_to_clear_inline_cancel() {
-        use std::cell::Cell;
-        use std::rc::Rc;
-
-        crate::on_gtk_thread(move || {
-            let overlay = gtk::Overlay::new();
-            let panel = Panel::new(&overlay);
-            let called = Rc::new(Cell::new(false));
-            let (p_cb, c_cb) = (panel.clone(), called.clone());
-            panel.set_inline_cancel(Some(Rc::new(move || {
-                c_cb.set(true);
-                p_cb.set_inline_cancel(None);
-            })));
-            assert!(panel.cancel_inline_or_close());
-            assert!(called.get());
-            assert!(!panel.cancel_inline_or_close());
-        });
-    }
-
-    #[test]
-    fn modal_set_primary_sensitive_tracks_active_primary_button() {
-        crate::on_gtk_thread(move || {
-            let overlay = gtk::Overlay::new();
-            let header = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-            let modal = super::Modal::new(&overlay, &header);
-            let primary = gtk::Button::with_label("コピー");
-            modal.primary_btn.replace(Some(primary.clone()));
-
-            modal.set_primary_sensitive(false);
-            assert!(!primary.is_sensitive());
-            modal.submit(0);
-            assert!(modal.answer.get().is_none());
-
-            modal.set_primary_sensitive(true);
-            assert!(primary.is_sensitive());
-            modal.submit(0);
-            assert_eq!(modal.answer.get(), Some(Some(0)));
-        });
-    }
-
-    #[test]
-    fn modal_blocks_bar_controls_but_keeps_header_close_targetable() {
-        use std::time::Duration;
-
-        use relm4::gtk::glib;
-
-        use crate::app::Msg;
-        use crate::model::db::Db;
-        use crate::ui::bar::Bar;
-        use crate::ui::Ctx;
-
-        crate::on_gtk_thread(move || {
-            let overlay = gtk::Overlay::new();
-            let base = gtk::Box::new(gtk::Orientation::Vertical, 0);
-            overlay.set_child(Some(&base));
-            let db = std::rc::Rc::new(Db::with_samples().unwrap());
-            let (tx, _rx) = relm4::channel::<Msg>();
-            let ctx = Ctx {
-                tx,
-                db,
-                panel: Panel::new(&overlay),
-            };
-            let bar = Bar::new(&ctx);
-            let modal = super::Modal::new(&overlay, &bar.controls);
-            let _win = crate::test_window(900, 600, &overlay);
-            let body = gtk::Label::new(Some("body"));
-
-            let (modal_cb, controls_cb, header_cb) =
-                (modal.clone(), bar.controls.clone(), bar.header.clone());
-            let seen_targets =
-                std::rc::Rc::new(std::cell::Cell::new((true, false)));
-            let seen_cb = seen_targets.clone();
-            glib::timeout_add_local_once(
-                Duration::from_millis(20),
-                move || {
-                    seen_cb.set((
-                        controls_cb.can_target(),
-                        header_cb.can_target(),
-                    ));
-                    modal_cb.cancel();
-                },
-            );
-            let answer = modal.ask_inline_actions(
-                "タグのコピー",
-                &body,
-                "コピー",
-                "キャンセル",
-                false,
-                true,
-            );
-            assert!(answer.is_none());
-            assert_eq!(seen_targets.get(), (false, true));
-            assert!(bar.controls.can_target());
-            assert!(bar.header.can_target());
-            assert!(!modal.card.has_css_class("modal-card-subtle"));
-        });
-    }
-
-    #[test]
-    fn modal_backdrop_outside_click_cancels_but_inside_press_drag_does_not() {
-        use std::time::Duration;
-
-        use relm4::gtk::gdk;
-        use relm4::gtk::glib;
-
-        let click_at = |w: &gtk::Widget, x: f64, y: f64| {
-            let c = w.observe_controllers();
-            let g = (0..c.n_items())
-                .filter_map(|i| c.item(i))
-                .find_map(|obj| {
-                    obj.downcast::<gtk::GestureClick>()
-                        .ok()
-                        .filter(|gc| gc.button() == gdk::BUTTON_PRIMARY)
-                })
-                .expect("primary click gesture on modal backdrop");
-            g.emit_by_name::<()>("pressed", &[&1_i32, &x, &y]);
-            g.emit_by_name::<()>("released", &[&1_i32, &x, &y]);
-        };
-        let drag_from_to =
-            |w: &gtk::Widget, sx: f64, sy: f64, ex: f64, ey: f64| {
-                let c = w.observe_controllers();
-                let g = (0..c.n_items())
-                    .filter_map(|i| c.item(i))
-                    .find_map(|obj| {
-                        obj.downcast::<gtk::GestureClick>()
-                            .ok()
-                            .filter(|gc| gc.button() == gdk::BUTTON_PRIMARY)
-                    })
-                    .expect("primary click gesture on modal backdrop");
-                g.emit_by_name::<()>("pressed", &[&1_i32, &sx, &sy]);
-                g.emit_by_name::<()>("released", &[&1_i32, &ex, &ey]);
-            };
-
-        crate::on_gtk_thread(move || {
-            let overlay = gtk::Overlay::new();
-            let base = gtk::Box::new(gtk::Orientation::Vertical, 0);
-            overlay.set_child(Some(&base));
-            let header = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-            let modal = super::Modal::new(&overlay, &header);
-            let _win = crate::test_window(900, 600, &overlay);
-            let body = gtk::Label::new(Some("body"));
-
-            let (modal_cb, bd_cb, card_cb) =
-                (modal.clone(), modal.backdrop.clone(), modal.card.clone());
-            let canceled_on_drag = std::rc::Rc::new(std::cell::Cell::new(true));
-            let drag_flag = canceled_on_drag.clone();
-            glib::timeout_add_local_once(
-                Duration::from_millis(20),
-                move || {
-                    let b = card_cb.compute_bounds(&bd_cb).unwrap();
-                    let cx = f64::from(b.x() + b.width() * 0.5);
-                    let cy = f64::from(b.y() + b.height() * 0.5);
-                    drag_from_to(bd_cb.upcast_ref(), cx, cy, 4.0, 4.0);
-                    drag_flag.set(modal_cb.answer.get().is_some());
-                    click_at(bd_cb.upcast_ref(), 4.0, 4.0);
-                },
-            );
-            let answer =
-                modal.run_custom_card(&body, true, None::<&gtk::Widget>);
-            assert!(answer.is_none());
-            assert!(!canceled_on_drag.get());
-        });
-    }
-
-    #[test]
-    fn modal_bare_card_cancels_on_gap_and_backdrop_but_not_on_standalone_card()
-    {
-        use std::cell::Cell;
-        use std::rc::Rc;
-        use std::time::Duration;
-
-        use relm4::gtk::gdk;
-        use relm4::gtk::glib;
-
-        let click_at = |w: &gtk::Widget, x: f64, y: f64| {
-            let c = w.observe_controllers();
-            let g = (0..c.n_items())
-                .filter_map(|i| c.item(i))
-                .find_map(|obj| {
-                    obj.downcast::<gtk::GestureClick>()
-                        .ok()
-                        .filter(|gc| gc.button() == gdk::BUTTON_PRIMARY)
-                })
-                .expect("primary click gesture on modal backdrop");
-            g.emit_by_name::<()>("pressed", &[&1_i32, &x, &y]);
-            g.emit_by_name::<()>("released", &[&1_i32, &x, &y]);
-        };
-
-        crate::on_gtk_thread(move || {
-            let overlay = gtk::Overlay::new();
-            let base = gtk::Box::new(gtk::Orientation::Vertical, 0);
-            overlay.set_child(Some(&base));
-            let header = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-            let modal = super::Modal::new(&overlay, &header);
-            let _win = crate::test_window(960, 680, &overlay);
-
-            let row = gtk::Box::new(gtk::Orientation::Horizontal, 32);
-            row.set_halign(gtk::Align::Center);
-            let left = gtk::Button::with_label("Left");
-            left.add_css_class("dir-drop-standalone-card");
-            left.set_size_request(240, 200);
-            let right = gtk::Button::with_label("Right");
-            right.add_css_class("dir-drop-standalone-card");
-            right.set_size_request(240, 200);
-            row.append(&left);
-            row.append(&right);
-
-            modal.set_bare_card(true);
-            let (m_cb, bd_cb, l_cb, r_cb) = (
-                modal.clone(),
-                modal.backdrop.clone(),
-                left.clone(),
-                right.clone(),
-            );
-            let card_canceled = Rc::new(Cell::new(true));
-            let gap_canceled = Rc::new(Cell::new(false));
-            let cc = card_canceled.clone();
-            let gc = gap_canceled.clone();
-            glib::timeout_add_local_once(
-                Duration::from_millis(25),
-                move || {
-                    let lb = l_cb.compute_bounds(&bd_cb).unwrap();
-                    let rb = r_cb.compute_bounds(&bd_cb).unwrap();
-                    click_at(
-                        bd_cb.upcast_ref(),
-                        f64::from(lb.x() + lb.width() * 0.5),
-                        f64::from(lb.y() + lb.height() * 0.5),
-                    );
-                    click_at(
-                        bd_cb.upcast_ref(),
-                        f64::from(rb.x() + rb.width() * 0.5),
-                        f64::from(rb.y() + rb.height() * 0.5),
-                    );
-                    cc.set(m_cb.answer.get().is_some());
-
-                    let gap_x = f64::from((lb.x() + lb.width() + rb.x()) * 0.5);
-                    let gap_y = f64::from(lb.y() + lb.height() * 0.5);
-                    click_at(bd_cb.upcast_ref(), gap_x, gap_y);
-                    gc.set(m_cb.answer.get().is_some());
-                },
-            );
-            let answer =
-                modal.run_custom_card(&row, true, None::<&gtk::Widget>);
-            assert!(answer.is_none());
-            assert!(!card_canceled.get());
-            assert!(gap_canceled.get());
-            assert!(!modal.card.has_css_class("modal-card-bare"));
-            assert_eq!(modal.card.size_request(), (480, -1));
-        });
-    }
-}
+mod tests;

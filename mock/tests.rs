@@ -1,8 +1,6 @@
 #[allow(dead_code)]
 mod app;
 #[allow(dead_code)]
-mod drops;
-#[allow(dead_code)]
 mod model;
 #[allow(dead_code)]
 mod ui;
@@ -63,6 +61,7 @@ pub(crate) fn pump_until(
     use relm4::gtk::glib;
     let ctx = glib::MainContext::default();
     let deadline = std::time::Instant::now() + timeout;
+    let mut first = true;
     loop {
         while ctx.iteration(false) {}
         if ready() {
@@ -71,7 +70,12 @@ pub(crate) fn pump_until(
         if std::time::Instant::now() >= deadline {
             return false;
         }
-        std::thread::sleep(std::time::Duration::from_millis(2));
+        if first {
+            first = false;
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
 }
 
@@ -139,20 +143,20 @@ struct TestStage {
 }
 
 #[cfg(test)]
+thread_local! {
+    static SHARED_STAGE: std::cell::RefCell<Option<TestStage>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
+#[cfg(test)]
 pub(crate) fn test_window(
     width: i32,
     height: i32,
     child: &impl relm4::gtk::prelude::IsA<relm4::gtk::Widget>,
 ) -> TestWindowGuard {
     use relm4::gtk::{self, prelude::*, Orientation, Widget};
-    use std::cell::RefCell;
-    use std::time::Duration;
-
-    thread_local! {
-        static SHARED_STAGE: RefCell<Option<TestStage>> = const {
-            RefCell::new(None)
-        };
-    }
+    use std::time::{Duration, Instant};
 
     let stage = SHARED_STAGE.with(|slot| {
         let mut slot = slot.borrow_mut();
@@ -198,16 +202,26 @@ pub(crate) fn test_window(
         stage.h_paned.queue_resize();
     }
 
-    let (min_w, _, _, _) = child.measure(Orientation::Horizontal, -1);
-    let want_w = width.max(min_w);
-    let (min_h, _, _, _) = child.measure(Orientation::Vertical, want_w);
-    let want_h = height.max(min_h);
     pump_until(Duration::from_millis(250), || {
-        stage.window.is_mapped()
-            && child.width() > 0
-            && child.height() > 0
-            && (child.width() - want_w).abs() <= 2
-            && (child.height() - want_h).abs() <= 2
+        stage.window.is_mapped() && child.width() > 0 && child.height() > 0
+    });
+    let mut last_size = (child.width(), child.height());
+    let mut stable_since = Instant::now();
+    pump_until(Duration::from_millis(60), || {
+        let (min_w, _, _, _) = child.measure(Orientation::Horizontal, -1);
+        let want_w = width.max(min_w);
+        let (min_h, _, _, _) = child.measure(Orientation::Vertical, want_w);
+        let want_h = height.max(min_h);
+        let cur = (child.width(), child.height());
+        if (cur.0 - want_w).abs() <= 2 && (cur.1 - want_h).abs() <= 2 {
+            return true;
+        }
+        if cur != last_size {
+            last_size = cur;
+            stable_since = Instant::now();
+            return false;
+        }
+        stable_since.elapsed() >= Duration::from_millis(18)
     });
     TestWindowGuard(stage.window, stage.v_paned)
 }
@@ -223,11 +237,8 @@ mod tests {
     mod item_decal_dnd_integration;
     mod left_pane_integration;
     mod new_item_creation_integration;
-    mod query_bar_mode_button;
     mod rank_auto_adjust_integration;
     mod right_pane_random_and_tag_edit;
-    mod right_pane_unified_tabs;
-    mod side_pane_dictionary_search;
     mod stage_stack_and_tag_selection;
     mod star_scroll_repro;
 }

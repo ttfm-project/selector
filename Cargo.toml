@@ -33,6 +33,22 @@ unicode-segmentation = "1.13"
 opt-level = 3
 debug = false
 
+# テスト実行・クエリ処理・圧縮展開のホットパスとなる依存クレートも最適化する
+[profile.dev.package.ttfm]
+opt-level = 3
+
+[profile.dev.package.duckdb]
+opt-level = 3
+
+[profile.dev.package.flate2]
+opt-level = 3
+
+[profile.dev.package.regex]
+opt-level = 3
+
+[profile.dev.package.regex-automata]
+opt-level = 3
+
 [profile.dev.package.syntect]
 opt-level = 3
 
