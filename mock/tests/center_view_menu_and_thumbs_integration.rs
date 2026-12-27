@@ -206,7 +206,7 @@ fn header_bar_omits_view_toggle_and_center_menu_controls_view_and_sizes() {
         items.set_list_size(CardSize::IconMedium);
         items.show(true, false, &[], None, None);
         pump(Duration::from_millis(40));
-        assert_eq!(slider.adjustment().upper() as usize, 6);
+        assert_eq!(slider.adjustment().upper() as usize, 7);
         assert_eq!(slider.value() as usize, 1);
         assert_eq!(icon.icon_name().as_deref(), Some("user-home-symbolic"));
         assert_eq!(label.label(), CardSize::IconMedium.compact_label());
@@ -214,7 +214,7 @@ fn header_bar_omits_view_toggle_and_center_menu_controls_view_and_sizes() {
         let badge_list_rect = badge.compute_bounds(&items.root).unwrap();
         let list_mid_x = slider_list_rect.x()
             + 10.0
-            + (slider_list_rect.width() - 20.0).max(1.0) * (3.5 / 6.0);
+            + (slider_list_rect.width() - 20.0).max(1.0) * (4.0 / 7.0);
         let badge_list_mid_x =
             badge_list_rect.x() + badge_list_rect.width() * 0.5;
         assert!(
@@ -289,7 +289,7 @@ fn ui_prefs_persists_view_mode_independent_sizes_and_columns() {
     assert_eq!(reloaded_top.data.item_icon_mode, ItemIconMode::Top);
 
     store.set_list_card_size(CardSize::Thumb1).unwrap();
-    assert_eq!(store.data.list_card_size, CardSize::Thumb3);
+    assert_eq!(store.data.list_card_size, CardSize::Thumb2);
 }
 
 #[test]
@@ -889,7 +889,7 @@ fn ctrl_wheel_steps_item_size_continuously_and_inverts_in_list_mode() {
             .any(|m| matches!(m, Msg::SetListCardSize(CardSize::IconSmall))));
         assert!(msgs.iter().any(|m| matches!(m, Msg::ToggleView)));
 
-        // Inside List mode, same downward wheel grows size up to Thumb3.
+        // Inside List mode, same downward wheel grows size up to Thumb2.
         assert!(items.step_size_by_wheel(-1));
         assert_eq!(label.label(), CardSize::IconMedium.compact_label());
         for expected in [
@@ -898,23 +898,24 @@ fn ctrl_wheel_steps_item_size_continuously_and_inverts_in_list_mode() {
             CardSize::Thumb5,
             CardSize::Thumb4,
             CardSize::Thumb3,
+            CardSize::Thumb2,
         ] {
             assert!(items.step_size_by_wheel(-1));
             assert_eq!(label.label(), expected.compact_label());
         }
         assert!(!items.step_size_by_wheel(-1));
-        assert_eq!(label.label(), CardSize::Thumb3.compact_label());
+        assert_eq!(label.label(), CardSize::Thumb2.compact_label());
 
         // Wheel up shrinks in List mode and crosses back to Grid IconSmall.
         drain(&seen);
         assert!(items.step_size_by_wheel(1));
-        assert_eq!(label.label(), CardSize::Thumb4.compact_label());
+        assert_eq!(label.label(), CardSize::Thumb3.compact_label());
         let msgs = drain(&seen);
         assert!(msgs
             .iter()
-            .any(|m| matches!(m, Msg::SetListCardSize(CardSize::Thumb4))));
+            .any(|m| matches!(m, Msg::SetListCardSize(CardSize::Thumb3))));
 
-        for _ in 0..5 {
+        for _ in 0..6 {
             assert!(items.step_size_by_wheel(1));
         }
         assert_eq!(label.label(), CardSize::IconSmall.compact_label());
@@ -1654,5 +1655,224 @@ fn view_menu_thumb_text_font_controls_visibility_persist_and_render() {
             "small={lines_small} large={lines_large}"
         );
         assert_eq!(h_small, h_large);
+    });
+}
+
+#[test]
+fn list_view_name_column_does_not_expand_and_supports_thumb2() {
+    crate::on_gtk_thread(|| {
+        let _css = super::helpers::ScopedCss::load();
+        let (items, ov, _seen, db) = setup_items();
+        let _win = crate::test_window(960, 600, &ov);
+
+        let rows = db.items("name:README.md | name:cat.png").unwrap();
+        items.set_items(&rows, false);
+        items.set_list_size(CardSize::IconSmall);
+        items.set_view_menu_collapsed(true);
+        items.show(true, false, &[], None, None);
+        assert!(crate::pump_until(Duration::from_secs(2), || {
+            !find_class(&items.root, "item-row").is_empty()
+        }));
+        pump(Duration::from_millis(40));
+
+        let view_menu = named(&items.root, "items-view-menu");
+        assert!(!has_named(&view_menu, "items-columns-btn"));
+        let stack = named(&items.root, "items-view-stack");
+        let cols_btn = named(&stack, "items-columns-btn");
+        assert!(cols_btn.is_visible());
+
+        let col_view = named(&items.root, "items-column-view")
+            .downcast::<gtk::ColumnView>()
+            .unwrap();
+        let cols = col_view.columns();
+        let n_cols = cols.n_items();
+        assert!(n_cols >= 2);
+        let mut name_fixed = None;
+        let mut parentdir_fixed = None;
+        for idx in 0..n_cols - 1 {
+            let col = cols
+                .item(idx)
+                .and_downcast::<gtk::ColumnViewColumn>()
+                .unwrap();
+            assert!(col.id().is_some(), "data column {idx} must have id");
+            assert!(!col.expands(), "column {:?} must not expand", col.id());
+            assert!(col.is_resizable());
+            match col.id().as_deref() {
+                Some("name") => name_fixed = Some(col.fixed_width()),
+                Some("parentdir") => parentdir_fixed = Some(col.fixed_width()),
+                _ => {}
+            }
+        }
+        assert_eq!(name_fixed, Some(-1));
+        assert_eq!(parentdir_fixed, Some(-1));
+
+        let spacer = cols
+            .item(n_cols - 1)
+            .and_downcast::<gtk::ColumnViewColumn>()
+            .unwrap();
+        assert!(spacer.id().is_none());
+        assert!(spacer.expands());
+        assert!(!spacer.is_resizable());
+        assert!(spacer.sorter().is_none());
+
+        let row_cell = find_class(&col_view, "item-row")
+            .into_iter()
+            .find(|w| rows.iter().any(|r| w.widget_name() == r.id.to_string()))
+            .expect("bound name row must exist");
+        let name_bounds = row_cell.compute_bounds(&col_view).unwrap();
+        assert!(
+            name_bounds.width() > 0.0 && name_bounds.width() < 320.0,
+            "name cell width should be compact: {name_bounds:?}"
+        );
+
+        let col_bounds = col_view.compute_bounds(&stack).unwrap();
+        let btn_bounds = cols_btn.compute_bounds(&stack).unwrap();
+        assert!(
+            btn_bounds.x() + btn_bounds.width() >= col_bounds.width() - 24.0,
+            "cols_btn={btn_bounds:?} col={col_bounds:?}"
+        );
+        assert!(
+            btn_bounds.y() <= 16.0,
+            "cols_btn should sit on header row: {btn_bounds:?}"
+        );
+
+        items.set_list_size(CardSize::Thumb3);
+        assert!(crate::pump_until(Duration::from_secs(2), || {
+            !find_class(&col_view, "thumb-frame").is_empty()
+        }));
+        pump(Duration::from_millis(40));
+        let w3 = find_class(&col_view, "thumb-frame")[0]
+            .measure(gtk::Orientation::Horizontal, -1)
+            .1;
+
+        items.set_list_size(CardSize::Thumb2);
+        let label = named(&items.root, "items-size-label")
+            .downcast::<gtk::Label>()
+            .unwrap();
+        assert_eq!(label.label(), CardSize::Thumb2.compact_label());
+        pump(Duration::from_millis(40));
+        let w2 = find_class(&col_view, "thumb-frame")[0]
+            .measure(gtk::Orientation::Horizontal, -1)
+            .1;
+        assert!(w2 > w3, "thumb2 width {w2} must exceed thumb3 width {w3}");
+    });
+}
+
+fn right_click_column_header(col_view: &gtk::ColumnView, col_idx: usize) {
+    let mut header = None;
+    let mut child = col_view.first_child();
+    while let Some(w) = child {
+        if w.css_name() == "header" {
+            header = Some(w);
+            break;
+        }
+        child = w.next_sibling();
+    }
+    let header = header.expect("columnview header must exist");
+    let mut buttons = Vec::new();
+    let mut child = header.first_child();
+    while let Some(w) = child {
+        if w.css_name() == "button" {
+            buttons.push(w.clone());
+        }
+        child = w.next_sibling();
+    }
+    let target = &buttons[col_idx];
+    let rect = target.compute_bounds(col_view).unwrap();
+    let cx = f64::from(rect.x() + rect.width() * 0.5);
+    let cy = f64::from(rect.y() + rect.height() * 0.5);
+    let ctrls = col_view.observe_controllers();
+    let click = (0..ctrls.n_items())
+        .filter_map(|i| ctrls.item(i))
+        .filter_map(|c| c.downcast::<gtk::GestureClick>().ok())
+        .find(|c| {
+            c.button() == gdk::BUTTON_SECONDARY
+                && c.propagation_phase() == gtk::PropagationPhase::Capture
+        })
+        .expect("columnview must have secondary capture GestureClick");
+    click.emit_by_name::<()>("pressed", &[&1i32, &cx, &cy]);
+}
+
+fn column_fixed_width(col_view: &gtk::ColumnView, id: &str) -> i32 {
+    let cols = col_view.columns();
+    (0..cols.n_items())
+        .filter_map(|i| cols.item(i))
+        .filter_map(|o| o.downcast::<gtk::ColumnViewColumn>().ok())
+        .find(|c| c.id().as_deref() == Some(id))
+        .map(|c| c.fixed_width())
+        .expect("column must exist")
+}
+
+#[test]
+fn list_view_column_width_persistence_and_reset_menus() {
+    crate::on_gtk_thread(|| {
+        let _css = super::helpers::ScopedCss::load();
+        let (items, ov, seen, db) = setup_items();
+        let _win = crate::test_window(960, 600, &ov);
+
+        let rows = db.items("name:README.md | name:cat.png").unwrap();
+        items.set_items(&rows, false);
+        items.show(true, false, &[], None, None);
+        pump(Duration::from_millis(40));
+
+        let col_view = named(&items.root, "items-column-view")
+            .downcast::<gtk::ColumnView>()
+            .unwrap();
+        let widths = BTreeMap::from([("parentdir".to_string(), 320)]);
+        items.set_list_column_widths(&widths);
+        pump(Duration::from_millis(20));
+        assert_eq!(column_fixed_width(&col_view, "parentdir"), 320);
+        assert_eq!(column_fixed_width(&col_view, "name"), -1);
+
+        // Right-click trailing spacer (index 4): no reset menu.
+        right_click_column_header(&col_view, 4);
+        pump(Duration::from_millis(20));
+        assert!(!has_named(&ov, "col-reset-width-btn"));
+
+        // Right-click parentdir (index 3): reset button sensitive.
+        right_click_column_header(&col_view, 3);
+        pump(Duration::from_millis(20));
+        let reset_btn = named(&ov, "col-reset-width-btn")
+            .downcast::<gtk::Button>()
+            .unwrap();
+        assert!(reset_btn.is_sensitive());
+        reset_btn.emit_clicked();
+        let msgs = drain(&seen);
+        assert!(msgs.iter().any(|m| {
+            matches!(m, Msg::SetListColumnWidth(id, None) if id == "parentdir")
+        }));
+
+        // Right-click name (index 0): reset button insensitive.
+        right_click_column_header(&col_view, 0);
+        pump(Duration::from_millis(20));
+        let reset_btn = named(&ov, "col-reset-width-btn")
+            .downcast::<gtk::Button>()
+            .unwrap();
+        assert!(!reset_btn.is_sensitive());
+
+        // Columns panel: "全ての列幅をリセット" sensitive when widths exist.
+        let cols_btn = named(&items.root, "items-columns-btn")
+            .downcast::<gtk::Button>()
+            .unwrap();
+        cols_btn.emit_clicked();
+        pump(Duration::from_millis(20));
+        let reset_all = named(&ov, "col-reset-all-widths-btn")
+            .downcast::<gtk::Button>()
+            .unwrap();
+        assert!(reset_all.is_sensitive());
+        reset_all.emit_clicked();
+        let msgs = drain(&seen);
+        assert!(msgs.iter().any(|m| matches!(m, Msg::ResetListColumnWidths)));
+
+        // Clearing widths restores auto width and disables reset-all.
+        items.set_list_column_widths(&BTreeMap::new());
+        pump(Duration::from_millis(20));
+        assert_eq!(column_fixed_width(&col_view, "parentdir"), -1);
+        cols_btn.emit_clicked();
+        pump(Duration::from_millis(20));
+        let reset_all = named(&ov, "col-reset-all-widths-btn")
+            .downcast::<gtk::Button>()
+            .unwrap();
+        assert!(!reset_all.is_sensitive());
     });
 }

@@ -244,7 +244,6 @@ impl App {
             .ok_or_else(|| "開く対象のパスが見つかりません".to_string())?;
         let note = launch_external_app(&path, &target)?;
         self.flush_active_draft_note();
-        self.clear_focus();
         self.note(note);
         Ok(())
     }

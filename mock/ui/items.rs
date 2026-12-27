@@ -9,6 +9,7 @@ mod view_menu;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
+use std::time::Duration;
 
 use relm4::gtk;
 use relm4::gtk::gdk;
@@ -54,11 +55,12 @@ use crate::model::tags::{
     tag_text,
 };
 use crate::model::view_prefs::{
-    card_display_tags, clamp_thumb_text_font_size, column_default_width,
-    column_title, compute_grid_layout, compute_list_thumb_size,
-    default_list_columns, format_column_cell, item_icon_mode_choices,
-    normalize_list_columns, resolve_default_item_icon,
-    resolve_default_item_symbol, select_icon_tag, step_view_and_size,
+    card_display_tags, clamp_thumb_text_font_size, column_title,
+    compute_grid_layout, compute_list_thumb_size, default_list_columns,
+    format_column_cell, item_icon_mode_choices, normalize_list_column_width,
+    normalize_list_column_widths, normalize_list_columns,
+    resolve_default_item_icon, resolve_default_item_symbol,
+    resolve_list_column_width, select_icon_tag, step_view_and_size,
     thumb_display_mode_for, thumb_display_mode_in, CardSize, DefaultItemIcon,
     DefaultItemKind, ItemIconMode, ThumbDisplayMode, ThumbItemKind,
     THUMB_TEXT_FONT_SIZE_DEFAULT,
@@ -443,6 +445,9 @@ pub(in crate::ui::items) struct Shared {
     list_view: Cell<bool>,
     pane_size: Cell<(i32, i32)>,
     list_columns: RefCell<Vec<String>>,
+    list_column_widths: RefCell<BTreeMap<String, i32>>,
+    syncing_columns: Cell<bool>,
+    width_save_gen: RefCell<HashMap<String, u64>>,
     icon_mode: RefCell<ItemIconMode>,
     default_item_icons: RefCell<BTreeMap<String, DefaultItemIcon>>,
     thumb_display_modes: RefCell<BTreeMap<String, ThumbDisplayMode>>,
@@ -457,9 +462,52 @@ pub(in crate::ui::items) struct Shared {
     active_scroller: RefCell<Option<glib::WeakRef<gtk::ScrolledWindow>>>,
     pending_vis_sync: Rc<Cell<bool>>,
     syncing_sort: Cell<bool>,
+    pub(in crate::ui::items) can_page: Cell<bool>,
+    page_check_wait: Cell<u8>,
 }
 
 impl Shared {
+    fn schedule_page_check(&self) {
+        let wait = if self.can_page.get() { 2 } else { 0 };
+        self.page_check_wait.set(wait);
+    }
+
+    fn try_emit_next_page(&self, adjustment: &gtk::Adjustment) -> bool {
+        let should_page = should_page_near_end(
+            self.can_page.get(),
+            adjustment.value(),
+            adjustment.page_size(),
+            adjustment.upper(),
+        );
+        if !should_page {
+            return false;
+        }
+        self.can_page.set(false);
+        self.page_check_wait.set(0);
+        self.ctx.tx.emit(Msg::NextPage);
+        true
+    }
+
+    fn try_page_active_scroller(&self) -> bool {
+        let scroller = self
+            .active_scroller
+            .borrow()
+            .as_ref()
+            .and_then(|w| w.upgrade());
+        let Some(scroller) = scroller else {
+            return false;
+        };
+        self.try_emit_next_page(&scroller.vadjustment())
+    }
+
+    fn tick_page_check(&self) {
+        let (next, ready) = step_page_check_wait(self.page_check_wait.get());
+        self.page_check_wait.set(next);
+        if ready {
+            self.try_page_active_scroller();
+        }
+    }
+
     fn schedule_visible_sync(&self) {
         if self.pending_vis_sync.replace(true) {
             return;
@@ -1120,6 +1168,147 @@ fn factory(
     factory
 }
 
+fn schedule_width_save(shared: &Rc<Shared>, col_id: String, width: i32) {
+    let next_gen = {
+        let mut gens = shared.width_save_gen.borrow_mut();
+        let entry = gens.entry(col_id.clone()).or_insert(0);
+        *entry = entry.wrapping_add(1);
+        *entry
+    };
+    let weak = Rc::downgrade(shared);
+    glib::timeout_add_local_once(Duration::from_millis(200), move || {
+        let Some(sh) = weak.upgrade() else {
+            return;
+        };
+        let current = sh.width_save_gen.borrow().get(&col_id).copied();
+        if current != Some(next_gen) {
+            return;
+        }
+        sh.ctx.tx.emit(Msg::SetListColumnWidth(col_id, Some(width)));
+    });
+}
+
+fn build_trailing_spacer_column() -> gtk::ColumnViewColumn {
+    let spacer = gtk::SignalListItemFactory::new();
+    spacer.connect_setup(|_, object| {
+        let Some(li) = object.downcast_ref::<gtk::ListItem>() else {
+            return;
+        };
+        li.set_selectable(false);
+        li.set_activatable(false);
+        let empty = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        empty.set_size_request(36, -1);
+        li.set_child(Some(&empty));
+    });
+    let col = gtk::ColumnViewColumn::new(None, Some(spacer));
+    col.set_id(None);
+    col.set_resizable(false);
+    col.set_expand(true);
+    col.set_sorter(None::<&gtk::Sorter>);
+    col
+}
+
+fn column_header(column: &gtk::ColumnView) -> Option<gtk::Widget> {
+    let mut child = column.first_child();
+    while let Some(w) = child {
+        if w.css_name() == "header" {
+            return Some(w);
+        }
+        child = w.next_sibling();
+    }
+    None
+}
+
+fn header_column_id_at(
+    column: &gtk::ColumnView,
+    x: f64,
+    y: f64,
+) -> Option<String> {
+    let header = column_header(column)?;
+    let mut cur = column.pick(x, y, gtk::PickFlags::DEFAULT)?;
+    loop {
+        let parent = cur.parent()?;
+        if parent == header {
+            break;
+        }
+        cur = parent;
+    }
+    if cur.css_name() != "button" {
+        return None;
+    }
+    let mut idx = 0u32;
+    let mut sib = header.first_child();
+    while let Some(w) = sib {
+        if w == cur {
+            let col = column
+                .columns()
+                .item(idx)
+                .and_downcast::<gtk::ColumnViewColumn>()?;
+            return col.id().map(|s| s.to_string());
+        }
+        if w.css_name() == "button" {
+            idx += 1;
+        }
+        sib = w.next_sibling();
+    }
+    None
+}
+
+fn wire_column_header_menu(column: &gtk::ColumnView, shared: &Rc<Shared>) {
+    let click = gtk::GestureClick::new();
+    click.set_button(gdk::BUTTON_SECONDARY);
+    click.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let (col_weak, sh_weak) = (column.downgrade(), Rc::downgrade(shared));
+    click.connect_pressed(move |gesture, _, x, y| {
+        let (Some(col_view), Some(sh)) =
+            (col_weak.upgrade(), sh_weak.upgrade())
+        else {
+            return;
+        };
+        let Some(col_id) = header_column_id_at(&col_view, x, y) else {
+            return;
+        };
+        gesture.set_state(gtk::EventSequenceState::Claimed);
+        let menu = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let btn = gtk::Button::with_label("列幅をリセット");
+        btn.set_widget_name("col-reset-width-btn");
+        btn.add_css_class("flat");
+        let has_custom = sh.list_column_widths.borrow().contains_key(&col_id);
+        btn.set_sensitive(has_custom);
+        let (panel, tx) = (sh.ctx.panel.clone(), sh.ctx.tx.clone());
+        btn.connect_clicked(move |_| {
+            panel.close();
+            tx.emit(Msg::SetListColumnWidth(col_id.clone(), None));
+        });
+        menu.append(&btn);
+        sh.ctx.panel.open(&col_view, x, y, &menu);
+    });
+    column.add_controller(click);
+}
+
+fn build_columns_header_button(shared: &Rc<Shared>) -> gtk::Button {
+    let btn = gtk::Button::from_icon_name("view-list-symbolic");
+    btn.set_widget_name("items-columns-btn");
+    btn.add_css_class("flat");
+    btn.add_css_class("list-columns-header-btn");
+    btn.set_tooltip_text(Some("表示列を設定"));
+    btn.set_focus_on_click(false);
+    btn.set_halign(gtk::Align::End);
+    btn.set_valign(gtk::Align::Start);
+    let weak = Rc::downgrade(shared);
+    btn.connect_clicked(move |button| {
+        let Some(sh) = weak.upgrade() else {
+            return;
+        };
+        let cols = sh.list_columns.borrow().clone();
+        let has_custom = !sh.list_column_widths.borrow().is_empty();
+        let panel_box =
+            view_menu::build_columns_panel(&cols, has_custom, &sh.ctx);
+        sh.ctx.panel.toggle(button, &panel_box);
+    });
+    btn
+}
+
 fn build_column(id: &str, shared: &Rc<Shared>) -> gtk::ColumnViewColumn {
     let is_name = id == "name";
     let col_id = id.to_string();
@@ -1148,10 +1337,31 @@ fn build_column(id: &str, shared: &Rc<Shared>) -> gtk::ColumnViewColumn {
     let view = gtk::ColumnViewColumn::new(Some(&column_title(id)), Some(cells));
     view.set_id(Some(id));
     view.set_resizable(true);
-    view.set_expand(is_name);
-    view.set_fixed_width(column_default_width(id));
+    view.set_expand(false);
+    let initial_w =
+        resolve_list_column_width(id, &shared.list_column_widths.borrow());
+    view.set_fixed_width(initial_w);
     let unsorted = gtk::CustomSorter::new(|_, _| gtk::Ordering::Equal);
     view.set_sorter(Some(&unsorted));
+    let (weak, watched_id) = (Rc::downgrade(shared), id.to_string());
+    view.connect_fixed_width_notify(move |col| {
+        let Some(sh) = weak.upgrade() else {
+            return;
+        };
+        if sh.syncing_columns.get() {
+            return;
+        }
+        let Some(norm) = normalize_list_column_width(col.fixed_width()) else {
+            return;
+        };
+        if sh.list_column_widths.borrow().get(&watched_id) == Some(&norm) {
+            return;
+        }
+        sh.list_column_widths
+            .borrow_mut()
+            .insert(watched_id.clone(), norm);
+        schedule_width_save(&sh, watched_id.clone(), norm);
+    });
     view
 }
 
@@ -1167,6 +1377,7 @@ fn apply_columns(
     });
 
     shared.syncing_sort.set(true);
+    shared.syncing_columns.set(true);
     while let Some(existing) = column
         .columns()
         .item(0)
@@ -1184,15 +1395,18 @@ fn apply_columns(
         }
         column.append_column(&col);
     }
+    column.append_column(&build_trailing_spacer_column());
     if let Some((col, order)) = restored {
         column.sort_by_column(Some(&col), order);
     }
+    shared.syncing_columns.set(false);
     shared.syncing_sort.set(false);
 }
 
 fn init_columns(column: &gtk::ColumnView, shared: &Rc<Shared>, tx: &super::Tx) {
     let cols = shared.list_columns.borrow().clone();
     apply_columns(column, shared, &cols);
+    wire_column_header_menu(column, shared);
     let rows = gtk::SignalListItemFactory::new();
     rows.connect_setup(|_, object| {
         if let Some(row) = object.downcast_ref::<gtk::ColumnViewRow>() {
@@ -1212,6 +1426,18 @@ fn init_columns(column: &gtk::ColumnView, shared: &Rc<Shared>, tx: &super::Tx) {
     });
 }
 
+fn step_page_check_wait(wait: u8) -> (u8, bool) {
+    match wait {
+        0 => (0, false),
+        1 => (0, true),
+        n => (n - 1, false),
+    }
+}
+
+fn should_handle_scroller_page(is_list: bool, active_list_view: bool) -> bool {
+    is_list == active_list_view
+}
+
 fn should_page_near_end(
     can_page: bool,
     value: f64,
@@ -1224,21 +1450,18 @@ fn should_page_near_end(
 
 fn page_near_end(
     scroller: &gtk::ScrolledWindow,
-    tx: &super::Tx,
-    can_page: &Rc<Cell<bool>>,
+    is_list: bool,
+    shared: &Rc<Shared>,
 ) {
-    let (tx, can_page) = (tx.clone(), can_page.clone());
+    let weak = Rc::downgrade(shared);
     let check = move |adjustment: &gtk::Adjustment| {
-        let should_page = should_page_near_end(
-            can_page.get(),
-            adjustment.value(),
-            adjustment.page_size(),
-            adjustment.upper(),
-        );
-        if should_page {
-            can_page.set(false);
-            tx.emit(Msg::NextPage);
+        let Some(sh) = weak.upgrade() else {
+            return;
+        };
+        if !should_handle_scroller_page(is_list, sh.list_view.get()) {
+            return;
         }
+        sh.try_emit_next_page(adjustment);
     };
     scroller.vadjustment().connect_value_changed(check.clone());
     scroller.vadjustment().connect_changed(check);
@@ -1246,14 +1469,14 @@ fn page_near_end(
 
 fn list_page(
     view: &impl IsA<gtk::Widget>,
-    tx: &super::Tx,
-    can_page: &Rc<Cell<bool>>,
+    is_list: bool,
+    shared: &Rc<Shared>,
 ) -> gtk::ScrolledWindow {
     let scroller = gtk::ScrolledWindow::new();
     scroller.set_hexpand(true);
     scroller.set_vexpand(true);
     scroller.set_child(Some(view));
-    page_near_end(&scroller, tx, can_page);
+    page_near_end(&scroller, is_list, shared);
     scroller
 }
 
@@ -1303,6 +1526,7 @@ pub struct Items {
     column: gtk::ColumnView,
     grid_scroller: gtk::ScrolledWindow,
     column_scroller: gtk::ScrolledWindow,
+    column_page: gtk::Overlay,
     view_menu: Rc<ViewMenu>,
     pub stack: gtk::Stack,
     shift_cursor: TrashShiftCursor,
@@ -1334,7 +1558,6 @@ pub struct Items {
     pub(in crate::ui::items) edit_generation: Cell<u64>,
     pub(in crate::ui::items) active_editor: RefCell<Option<ActiveTextEditor>>,
     pub(in crate::ui::items) focused: RefCell<FocusRenderState>,
-    can_page: Rc<Cell<bool>>,
 }
 
 fn item_at_handle(
@@ -1364,6 +1587,7 @@ fn handle_at(
     let picked = gesture.widget()?.pick(x, y, gtk::PickFlags::DEFAULT)?;
     let is_chrome = |widget: &gtk::Widget| {
         ["header", "scrollbar"].contains(&widget.css_name().as_str())
+            || widget.widget_name() == "items-columns-btn"
     };
     let is_tag = |widget: &gtk::Widget| {
         widget.has_css_class("tag-chip")
@@ -1580,6 +1804,7 @@ fn step_card_size_by_wheel(
     grid: &gtk::GridView,
     grid_scroller: &gtk::ScrolledWindow,
     column_scroller: &gtk::ScrolledWindow,
+    column_page: &gtk::Overlay,
     view_menu: &ViewMenu,
     delta: i32,
 ) -> bool {
@@ -1607,7 +1832,11 @@ fn step_card_size_by_wheel(
             grid_scroller
         };
         *shared.active_scroller.borrow_mut() = Some(scroller.downgrade());
-        stack.set_visible_child(scroller);
+        if next_list {
+            stack.set_visible_child(column_page);
+        } else {
+            stack.set_visible_child(grid_scroller);
+        }
         shared.ctx.tx.emit(Msg::ToggleView);
     }
     shared.thumbs.reset_generation();
@@ -1626,6 +1855,7 @@ fn step_card_size_by_wheel(
         shared.thumb_text_font_size.get(),
     );
     shared.schedule_visible_sync();
+    shared.schedule_page_check();
     true
 }
 
@@ -1635,18 +1865,20 @@ fn wire_ctrl_wheel_zoom(
     grid: &gtk::GridView,
     grid_scroller: &gtk::ScrolledWindow,
     column_scroller: &gtk::ScrolledWindow,
+    column_page: &gtk::Overlay,
     view_menu: &Rc<ViewMenu>,
 ) {
     let scroll = gtk::EventControllerScroll::new(
         gtk::EventControllerScrollFlags::VERTICAL,
     );
     scroll.set_propagation_phase(gtk::PropagationPhase::Capture);
-    let (st, sh, g, gs, cs, vm) = (
+    let (st, sh, g, gs, cs, cp, vm) = (
         stack.clone(),
         shared.clone(),
         grid.clone(),
         grid_scroller.clone(),
         column_scroller.clone(),
+        column_page.clone(),
         view_menu.clone(),
     );
     scroll.connect_scroll(move |ec, _, dy| {
@@ -1662,6 +1894,7 @@ fn wire_ctrl_wheel_zoom(
             &g,
             &gs,
             &cs,
+            &cp,
             &vm,
             wheel_zoom_delta(dy),
         );
@@ -1685,6 +1918,7 @@ fn watch_pane_resize(
         };
         let (w, h) = (ov.width(), ov.height());
         if w <= 0 || h <= 0 || (w, h) == sh.pane_size.get() {
+            sh.tick_page_check();
             return glib::ControlFlow::Continue;
         }
         sh.pane_size.set((w, h));
@@ -1704,6 +1938,7 @@ fn watch_pane_resize(
             }
             sh.schedule_visible_sync();
         }
+        sh.schedule_page_check();
         glib::ControlFlow::Continue
     });
 }
@@ -1729,6 +1964,9 @@ impl Items {
             list_view: Cell::new(false),
             pane_size: Cell::new((860, 620)),
             list_columns: RefCell::new(default_list_columns()),
+            list_column_widths: RefCell::new(BTreeMap::new()),
+            syncing_columns: Cell::new(false),
+            width_save_gen: RefCell::new(HashMap::new()),
             icon_mode: RefCell::new(ItemIconMode::default()),
             default_item_icons: RefCell::new(BTreeMap::new()),
             thumb_display_modes: RefCell::new(BTreeMap::new()),
@@ -1741,6 +1979,8 @@ impl Items {
             active_scroller: RefCell::new(None),
             pending_vis_sync: Rc::new(Cell::new(false)),
             syncing_sort: Cell::new(false),
+            can_page: Cell::new(false),
+            page_check_wait: Cell::new(0),
         });
         let shared_drag = Rc::downgrade(&shared);
         dnd::on_active_drag_changed(move |payload| {
@@ -1784,15 +2024,18 @@ impl Items {
         column.set_widget_name("items-column-view");
         init_columns(&column, &shared, tx);
 
-        let can_page = Rc::new(Cell::new(false));
-        let grid_scroller = list_page(&grid, tx, &can_page);
-        let column_scroller = list_page(&column, tx, &can_page);
+        let grid_scroller = list_page(&grid, false, &shared);
+        let column_scroller = list_page(&column, true, &shared);
+        let column_page = gtk::Overlay::new();
+        column_page.set_child(Some(&column_scroller));
+        let columns_btn = build_columns_header_button(&shared);
+        column_page.add_overlay(&columns_btn);
         *shared.active_scroller.borrow_mut() = Some(grid_scroller.downgrade());
 
         let stack = gtk::Stack::new();
         stack.set_widget_name("items-view-stack");
         stack.add_child(&grid_scroller);
-        stack.add_child(&column_scroller);
+        stack.add_child(&column_page);
         dnd::drop_target(&stack, tx, || Zone::Center);
         dnd::file_target(&stack, tx);
 
@@ -1812,6 +2055,7 @@ impl Items {
             &grid,
             &grid_scroller,
             &column_scroller,
+            &column_page,
             &view_menu,
         );
 
@@ -1856,6 +2100,7 @@ impl Items {
             column,
             grid_scroller,
             column_scroller,
+            column_page,
             view_menu,
             stack,
             shift_cursor,
@@ -1883,7 +2128,6 @@ impl Items {
             edit_generation: Cell::new(0),
             active_editor: RefCell::default(),
             focused: RefCell::default(),
-            can_page,
         };
         route_presses(&items.stack, &items);
         items
@@ -1904,7 +2148,8 @@ fn same_prefix_in_store(store: &gio::ListStore, items: &[Item]) -> usize {
 
 impl Items {
     pub fn set_items(&self, items: &[Item], has_more: bool) {
-        self.can_page.set(false);
+        self.shared.can_page.set(false);
+        self.shared.page_check_wait.set(0);
         let store = &self.shared.store;
         let shown_len = store.n_items() as usize;
         let same = same_prefix_in_store(store, items);
@@ -1917,7 +2162,8 @@ impl Items {
             .map(glib::BoxedAnyObject::new)
             .collect();
         store.splice(same as u32, (shown_len - same) as u32, &tail);
-        self.can_page.set(has_more);
+        self.shared.can_page.set(has_more);
+        self.shared.schedule_page_check();
         self.shared.schedule_visible_sync();
     }
 
@@ -1944,6 +2190,7 @@ impl Items {
             &self.grid,
             &self.grid_scroller,
             &self.column_scroller,
+            &self.column_page,
             &self.view_menu,
             delta,
         )
@@ -1961,6 +2208,7 @@ impl Items {
         refresh_bound_cards(&self.shared);
         self.sync_view_menu();
         self.shared.schedule_visible_sync();
+        self.shared.schedule_page_check();
     }
 
     pub fn set_list_size(&self, size: CardSize) {
@@ -1975,6 +2223,7 @@ impl Items {
         refresh_bound_name_rows(&self.shared);
         self.sync_view_menu();
         self.shared.schedule_visible_sync();
+        self.shared.schedule_page_check();
     }
 
     pub fn set_list_columns(&self, cols: &[String]) {
@@ -1989,6 +2238,32 @@ impl Items {
         apply_columns(&self.column, &self.shared, &norm);
         self.sync_view_menu();
         self.shared.schedule_visible_sync();
+    }
+
+    pub fn set_list_column_widths(&self, widths: &BTreeMap<String, i32>) {
+        let norm = normalize_list_column_widths(widths);
+        if norm == *self.shared.list_column_widths.borrow() {
+            return;
+        }
+        self.shared.width_save_gen.borrow_mut().clear();
+        *self.shared.list_column_widths.borrow_mut() = norm.clone();
+        self.shared.syncing_columns.set(true);
+        let cols = self.column.columns();
+        for idx in 0..cols.n_items() {
+            let Some(col) =
+                cols.item(idx).and_downcast::<gtk::ColumnViewColumn>()
+            else {
+                continue;
+            };
+            let Some(id) = col.id() else {
+                continue;
+            };
+            let target = resolve_list_column_width(&id, &norm);
+            if col.fixed_width() != target {
+                col.set_fixed_width(target);
+            }
+        }
+        self.shared.syncing_columns.set(false);
     }
 
     pub fn set_icon_mode(&self, mode: ItemIconMode) {
@@ -2245,13 +2520,10 @@ impl Items {
             &self.grid_scroller
         };
         *self.shared.active_scroller.borrow_mut() = Some(scroller.downgrade());
-        let page = if list_view {
-            self.column.parent()
+        if list_view {
+            self.stack.set_visible_child(&self.column_page);
         } else {
-            self.grid.parent()
-        };
-        if let Some(page) = page {
-            self.stack.set_visible_child(&page);
+            self.stack.set_visible_child(&self.grid_scroller);
         }
         if mode_changed {
             self.shared.thumbs.reset_generation();
@@ -2261,6 +2533,7 @@ impl Items {
                 refresh_bound_cards(&self.shared);
             }
             self.shared.schedule_visible_sync();
+            self.shared.schedule_page_check();
         }
         self.sync_view_menu();
         self.sync_trash_checkboxes(trash_mode);

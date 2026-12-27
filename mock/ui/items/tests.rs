@@ -3,7 +3,10 @@ use relm4::gtk::glib;
 use ttfm::types::ItemId;
 use ttfm::{Item, ItemKind};
 
-use super::{same_prefix_in_store, should_page_near_end};
+use super::{
+    same_prefix_in_store, should_handle_scroller_page, should_page_near_end,
+    step_page_check_wait,
+};
 
 fn sample_item(id: i64) -> Item {
     Item::new_empty(ItemId::Stored(id), ItemKind::File)
@@ -1092,6 +1095,7 @@ fn ctrl_wheel_helper_steps_grid_and_list_sizes_and_emits_msgs() {
             &items.grid,
             &items.grid_scroller,
             &items.column_scroller,
+            &items.column_page,
             &items.view_menu,
             1
         ));
@@ -1110,19 +1114,21 @@ fn ctrl_wheel_helper_steps_grid_and_list_sizes_and_emits_msgs() {
             &items.grid,
             &items.grid_scroller,
             &items.column_scroller,
+            &items.column_page,
             &items.view_menu,
             1
         ));
         assert_eq!(items.shared.grid_size.get(), CardSize::Thumb1);
 
         items.show(true, false, &[], None, None);
-        items.set_list_size(CardSize::Thumb3);
+        items.set_list_size(CardSize::Thumb2);
         assert!(!step_card_size_by_wheel(
             &items.shared,
             &items.stack,
             &items.grid,
             &items.grid_scroller,
             &items.column_scroller,
+            &items.column_page,
             &items.view_menu,
             -1
         ));
@@ -1132,14 +1138,15 @@ fn ctrl_wheel_helper_steps_grid_and_list_sizes_and_emits_msgs() {
             &items.grid,
             &items.grid_scroller,
             &items.column_scroller,
+            &items.column_page,
             &items.view_menu,
             1
         ));
-        assert_eq!(items.shared.list_size.get(), CardSize::Thumb4);
+        assert_eq!(items.shared.list_size.get(), CardSize::Thumb3);
         while main.iteration(false) {}
         assert!(matches!(
             seen.take().as_slice(),
-            [Msg::SetListCardSize(CardSize::Thumb4)]
+            [Msg::SetListCardSize(CardSize::Thumb3)]
         ));
     });
 }
@@ -1374,5 +1381,140 @@ fn select_only_range_to_and_ids_add_follow_explorer_semantics() {
 
         items.clear_selection();
         assert!(items.selected().is_empty());
+    });
+}
+
+#[test]
+fn step_page_check_wait_counts_down_and_triggers_once() {
+    assert_eq!(step_page_check_wait(0), (0, false));
+    assert_eq!(step_page_check_wait(2), (1, false));
+    assert_eq!(step_page_check_wait(1), (0, true));
+}
+
+#[test]
+fn should_handle_scroller_page_matches_active_view_only() {
+    assert!(should_handle_scroller_page(false, false));
+    assert!(should_handle_scroller_page(true, true));
+    assert!(!should_handle_scroller_page(false, true));
+    assert!(!should_handle_scroller_page(true, false));
+}
+
+#[test]
+fn inactive_scroller_does_not_emit_next_page() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use relm4::gtk;
+    use relm4::gtk::prelude::*;
+
+    use super::Items;
+    use crate::app::Msg;
+    use crate::model::db::Db;
+    use crate::ui::overlay::Panel;
+    use crate::ui::Ctx;
+
+    crate::on_gtk_thread(|| {
+        let db = Db::shared_samples();
+        let (tx, rx) = relm4::channel::<Msg>();
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let sink = seen.clone();
+        glib::MainContext::default().spawn_local(async move {
+            while let Some(msg) = rx.recv().await {
+                sink.borrow_mut().push(msg);
+            }
+        });
+        let overlay = gtk::Overlay::new();
+        let ctx = Ctx {
+            tx,
+            db,
+            panel: Panel::new(&overlay),
+        };
+        let items = Items::new(&ctx);
+        items.set_items(&[sample_item(1)], true);
+        items.show(false, false, &[], None, None);
+
+        let vadj = items.column_scroller.vadjustment();
+        vadj.configure(0.0, 0.0, 400.0, 10.0, 100.0, 400.0);
+        pump_once();
+
+        let next_pages = seen
+            .borrow()
+            .iter()
+            .filter(|m| matches!(m, Msg::NextPage))
+            .count();
+        assert_eq!(next_pages, 0);
+        assert!(items.shared.can_page.get());
+    });
+}
+
+#[test]
+fn list_view_columns_auto_size_with_trailing_spacer_and_no_cap() {
+    use relm4::gtk;
+    use relm4::gtk::prelude::*;
+
+    use super::Items;
+    use crate::app::Msg;
+    use crate::model::db::Db;
+    use crate::ui::overlay::Panel;
+    use crate::ui::Ctx;
+
+    crate::on_gtk_thread(|| {
+        let db = Db::shared_samples();
+        let (tx, _rx) = relm4::channel::<Msg>();
+        let overlay = gtk::Overlay::new();
+        let ctx = Ctx {
+            tx,
+            db,
+            panel: Panel::new(&overlay),
+        };
+        let items = Items::new(&ctx);
+        overlay.set_child(Some(&items.root));
+        let _win = crate::test_window(960, 600, &overlay);
+        items.set_items(&[sample_item(1)], false);
+        items.show(true, false, &[], None, None);
+        pump_once();
+
+        let cols = items.column.columns();
+        let n_cols = cols.n_items();
+        assert!(n_cols >= 2);
+        let mut name_fixed = None;
+        let mut parentdir_fixed = None;
+        for idx in 0..n_cols - 1 {
+            let col = cols
+                .item(idx)
+                .and_downcast::<gtk::ColumnViewColumn>()
+                .unwrap();
+            assert!(col.id().is_some());
+            assert!(!col.expands(), "column {:?} must not expand", col.id());
+            assert!(col.is_resizable());
+            match col.id().as_deref() {
+                Some("name") => name_fixed = Some(col.fixed_width()),
+                Some("parentdir") => parentdir_fixed = Some(col.fixed_width()),
+                _ => {}
+            }
+        }
+        assert_eq!(name_fixed, Some(-1));
+        assert_eq!(parentdir_fixed, Some(-1));
+
+        let spacer = cols
+            .item(n_cols - 1)
+            .and_downcast::<gtk::ColumnViewColumn>()
+            .unwrap();
+        assert!(spacer.id().is_none());
+        assert!(spacer.expands());
+        assert!(!spacer.is_resizable());
+        assert!(spacer.sorter().is_none());
+
+        let label = crate::widget_descendants(items.column.upcast_ref())
+            .into_iter()
+            .filter(|w| w.has_css_class("item-row"))
+            .find(|w| w.widget_name() == sample_item(1).id.to_string())
+            .and_then(|row| {
+                crate::widget_descendants(&row)
+                    .into_iter()
+                    .find_map(|w| w.downcast::<gtk::Label>().ok())
+            })
+            .expect("bound name row label must exist");
+        assert_eq!(label.max_width_chars(), -1);
     });
 }

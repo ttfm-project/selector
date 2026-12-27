@@ -71,7 +71,7 @@ impl CardSize {
         Self::Thumb1,
     ];
 
-    pub const LIST_ALL: [Self; 7] = [
+    pub const LIST_ALL: [Self; 8] = [
         Self::IconSmall,
         Self::IconMedium,
         Self::IconLarge,
@@ -79,6 +79,7 @@ impl CardSize {
         Self::Thumb5,
         Self::Thumb4,
         Self::Thumb3,
+        Self::Thumb2,
     ];
 
     pub fn slider_index(self) -> usize {
@@ -100,8 +101,8 @@ impl CardSize {
     }
 
     pub fn clamp_for_list(self) -> Self {
-        if self > Self::Thumb3 {
-            Self::Thumb3
+        if self > Self::Thumb2 {
+            Self::Thumb2
         } else {
             self
         }
@@ -212,7 +213,7 @@ impl CardSize {
 /// Transition view mode (`grid` <-> `list`) and `CardSize` continuously.
 ///
 /// Wheel down (`wheel_delta < 0`) shrinks in grid until `IconSmall`, then
-/// flips into list `IconSmall` and grows toward list `Thumb3` (inverted wheel
+/// flips into list `IconSmall` and grows toward list `Thumb2` (inverted wheel
 /// direction relative to grid size growth).
 pub fn step_view_and_size(
     list_view: bool,
@@ -752,13 +753,50 @@ pub fn column_title(id: &str) -> String {
     }
 }
 
+pub const LIST_COLUMN_WIDTH_MIN: i32 = 40;
+pub const LIST_COLUMN_WIDTH_MAX: i32 = 2000;
+
+pub fn normalize_list_column_width(width: i32) -> Option<i32> {
+    if width <= 0 {
+        return None;
+    }
+    Some(width.clamp(LIST_COLUMN_WIDTH_MIN, LIST_COLUMN_WIDTH_MAX))
+}
+
+pub fn normalize_list_column_widths(
+    widths: &BTreeMap<String, i32>,
+) -> BTreeMap<String, i32> {
+    let mut out = BTreeMap::new();
+    for (raw_id, &raw_w) in widths {
+        let id = raw_id.trim().to_ascii_lowercase();
+        let Some(w) = normalize_list_column_width(raw_w) else {
+            continue;
+        };
+        if id.is_empty() {
+            continue;
+        }
+        out.insert(id, w);
+    }
+    out
+}
+
+pub fn resolve_list_column_width(
+    id: &str,
+    saved: &BTreeMap<String, i32>,
+) -> i32 {
+    let key = id.trim().to_ascii_lowercase();
+    saved
+        .get(&key)
+        .copied()
+        .and_then(normalize_list_column_width)
+        .unwrap_or_else(|| column_default_width(&key))
+}
+
 pub fn column_default_width(id: &str) -> i32 {
     match id {
-        "name" => -1,
         "size" => 90,
         "mtime" => 150,
-        "parentdir" => 240,
-        _ => 130,
+        _ => -1,
     }
 }
 
@@ -878,16 +916,16 @@ mod tests {
     #[test]
     fn card_size_indices_clamping_and_metadata() {
         assert_eq!(CardSize::GRID_ALL.len(), 9);
-        assert_eq!(CardSize::LIST_ALL.len(), 7);
+        assert_eq!(CardSize::LIST_ALL.len(), 8);
         assert_eq!(CardSize::default(), CardSize::IconLarge);
         for (idx, size) in CardSize::GRID_ALL.iter().enumerate() {
             assert_eq!(size.slider_index(), idx);
             assert_eq!(CardSize::from_grid_index(idx), *size);
         }
         assert_eq!(CardSize::from_grid_index(99), CardSize::Thumb1);
-        assert_eq!(CardSize::from_list_index(99), CardSize::Thumb3);
-        assert_eq!(CardSize::Thumb1.clamp_for_list(), CardSize::Thumb3);
-        assert_eq!(CardSize::Thumb2.clamp_for_list(), CardSize::Thumb3);
+        assert_eq!(CardSize::from_list_index(99), CardSize::Thumb2);
+        assert_eq!(CardSize::Thumb1.clamp_for_list(), CardSize::Thumb2);
+        assert_eq!(CardSize::Thumb2.clamp_for_list(), CardSize::Thumb2);
         assert_eq!(CardSize::Thumb3.clamp_for_list(), CardSize::Thumb3);
         assert_eq!(CardSize::IconLarge.clamp_for_list(), CardSize::IconLarge);
 
@@ -907,9 +945,10 @@ mod tests {
 
         assert_eq!(CardSize::IconSmall.step(true, -1), CardSize::IconSmall);
         assert_eq!(CardSize::Thumb4.step(true, 1), CardSize::Thumb3);
-        assert_eq!(CardSize::Thumb3.step(true, 1), CardSize::Thumb3);
-        assert_eq!(CardSize::Thumb1.step(true, -1), CardSize::Thumb4);
-        assert_eq!(CardSize::Thumb1.step(true, 0), CardSize::Thumb3);
+        assert_eq!(CardSize::Thumb3.step(true, 1), CardSize::Thumb2);
+        assert_eq!(CardSize::Thumb2.step(true, 1), CardSize::Thumb2);
+        assert_eq!(CardSize::Thumb1.step(true, -1), CardSize::Thumb3);
+        assert_eq!(CardSize::Thumb1.step(true, 0), CardSize::Thumb2);
 
         assert_eq!(CardSize::IconSmall.compact_label(), "小");
         assert_eq!(CardSize::IconSmall.kind_icon_name(), "user-home-symbolic");
@@ -959,7 +998,7 @@ mod tests {
         let (lw, lh) = compute_list_thumb_size(CardSize::Thumb1, 900, 600);
         assert_eq!(
             (lw, lh),
-            compute_list_thumb_size(CardSize::Thumb3, 900, 600)
+            compute_list_thumb_size(CardSize::Thumb2, 900, 600)
         );
         assert!(lw >= 200 && lh >= 140);
 
@@ -967,10 +1006,11 @@ mod tests {
         let (w5, h5) = compute_list_thumb_size(CardSize::Thumb5, 1600, 800);
         let (w4, h4) = compute_list_thumb_size(CardSize::Thumb4, 1600, 800);
         let (w3, h3) = compute_list_thumb_size(CardSize::Thumb3, 1600, 800);
-        assert!(w6 < w5 && w5 < w4 && w4 < w3);
-        assert!(h6 < h5 && h5 < h4 && h4 < h3);
+        let (w2, h2) = compute_list_thumb_size(CardSize::Thumb2, 1600, 800);
+        assert!(w6 < w5 && w5 < w4 && w4 < w3 && w3 < w2);
+        assert!(h6 < h5 && h5 < h4 && h4 < h3 && h3 < h2);
         assert_eq!(
-            (w3, h3),
+            (w2, h2),
             compute_list_thumb_size(CardSize::Thumb1, 1600, 800)
         );
     }
@@ -1009,7 +1049,15 @@ mod tests {
         );
         assert_eq!(
             step_view_and_size(true, CardSize::Thumb1, CardSize::Thumb3, -1),
+            Some((true, CardSize::Thumb2))
+        );
+        assert_eq!(
+            step_view_and_size(true, CardSize::Thumb1, CardSize::Thumb2, -1),
             None
+        );
+        assert_eq!(
+            step_view_and_size(true, CardSize::Thumb1, CardSize::Thumb2, 1),
+            Some((true, CardSize::Thumb3))
         );
         assert_eq!(
             step_view_and_size(true, CardSize::Thumb1, CardSize::Thumb3, 1),
@@ -1295,6 +1343,42 @@ mod tests {
     }
 
     #[test]
+    fn list_column_widths_normalize_clamp_and_resolve() {
+        assert_eq!(normalize_list_column_width(0), None);
+        assert_eq!(normalize_list_column_width(-1), None);
+        assert_eq!(
+            normalize_list_column_width(10),
+            Some(LIST_COLUMN_WIDTH_MIN)
+        );
+        assert_eq!(
+            normalize_list_column_width(5000),
+            Some(LIST_COLUMN_WIDTH_MAX)
+        );
+        assert_eq!(normalize_list_column_width(280), Some(280));
+
+        let raw = BTreeMap::from([
+            (" ".to_string(), 200),
+            (" ParentDir ".to_string(), 320),
+            ("bad".to_string(), -5),
+            ("tiny".to_string(), 12),
+            ("huge".to_string(), 9999),
+        ]);
+        let norm = normalize_list_column_widths(&raw);
+        assert_eq!(
+            norm,
+            BTreeMap::from([
+                ("parentdir".to_string(), 320),
+                ("tiny".to_string(), LIST_COLUMN_WIDTH_MIN),
+                ("huge".to_string(), LIST_COLUMN_WIDTH_MAX),
+            ])
+        );
+        assert_eq!(resolve_list_column_width("parentdir", &norm), 320);
+        assert_eq!(resolve_list_column_width("name", &norm), -1);
+        assert_eq!(resolve_list_column_width("size", &norm), 90);
+        assert_eq!(resolve_list_column_width("mtime", &norm), 150);
+    }
+
+    #[test]
     fn list_columns_normalize_and_format_custom_type_values() {
         assert_eq!(
             default_list_columns(),
@@ -1312,8 +1396,11 @@ mod tests {
         );
         assert_eq!(column_title("name"), "名前");
         assert_eq!(column_title("status"), "status");
+        assert_eq!(column_default_width("name"), -1);
         assert_eq!(column_default_width("size"), 90);
-        assert_eq!(column_default_width("status"), 130);
+        assert_eq!(column_default_width("mtime"), 150);
+        assert_eq!(column_default_width("parentdir"), -1);
+        assert_eq!(column_default_width("status"), -1);
 
         let mut item = Item::new_empty(ItemId::Stored(1), ItemKind::File);
         item.tags

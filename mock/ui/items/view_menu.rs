@@ -50,7 +50,7 @@ pub(in crate::ui::items) fn mini_indicator_center_y() -> f64 {
 
 pub(in crate::ui::items) fn badge_anchor_ratio(list_view: bool) -> f64 {
     if list_view {
-        3.5 / 6.0
+        4.0 / 7.0
     } else {
         4.5 / 8.0
     }
@@ -70,10 +70,9 @@ pub(in crate::ui::items) fn compute_badge_x(
 }
 
 pub(in crate::ui::items) fn mini_slider_right_reserve(
-    list_view: bool,
     show_thumb_font: bool,
 ) -> i32 {
-    let base = if list_view { 92 } else { 52 };
+    let base = 52;
     if show_thumb_font {
         base + 76
     } else {
@@ -114,7 +113,6 @@ pub(in crate::ui::items) struct ViewMenu {
     thumb_font_box: gtk::Box,
     thumb_font_dec: gtk::Button,
     thumb_font_inc: gtk::Button,
-    columns_btn: gtk::Button,
     toggle_btn: gtk::Button,
     chevron: gtk::DrawingArea,
     state: Rc<MenuState>,
@@ -278,7 +276,7 @@ fn build_mini_slider_widget(state: &Rc<MenuState>) -> gtk::DrawingArea {
     area.set_content_height(7);
     area.set_can_target(false);
     area.set_visible(false);
-    area.set_margin_end(mini_slider_right_reserve(false, false));
+    area.set_margin_end(mini_slider_right_reserve(false));
     let st = state.clone();
     area.set_draw_func(move |area, cr, w, h| {
         let list_view = st.list_view.get();
@@ -436,13 +434,14 @@ fn candidate_columns(
 fn emit_column_edit(
     panel_box: &gtk::Box,
     cols: &Rc<RefCell<Vec<String>>>,
+    has_custom_widths: bool,
     ctx: &Ctx,
     filter: &str,
     next: Vec<String>,
 ) {
     *cols.borrow_mut() = next.clone();
     ctx.tx.emit(Msg::SetListColumns(next));
-    populate_columns_panel(panel_box, cols, ctx, filter);
+    populate_columns_panel(panel_box, cols, has_custom_widths, ctx, filter);
 }
 
 fn col_action_btn(
@@ -462,6 +461,7 @@ fn col_action_btn(
 fn build_column_row(
     panel_box: &gtk::Box,
     cols: &Rc<RefCell<Vec<String>>>,
+    has_custom_widths: bool,
     ctx: &Ctx,
     filter: &str,
     idx: usize,
@@ -489,7 +489,7 @@ fn build_column_row(
         idx > 1,
         move || {
             let next = move_column(&cs.borrow(), idx, -1);
-            emit_column_edit(&pb, &cs, &c_ctx, &f_str, next);
+            emit_column_edit(&pb, &cs, has_custom_widths, &c_ctx, &f_str, next);
         },
     ));
 
@@ -505,7 +505,7 @@ fn build_column_row(
         idx + 1 < total,
         move || {
             let next = move_column(&cs.borrow(), idx, 1);
-            emit_column_edit(&pb, &cs, &c_ctx, &f_str, next);
+            emit_column_edit(&pb, &cs, has_custom_widths, &c_ctx, &f_str, next);
         },
     ));
 
@@ -522,15 +522,29 @@ fn build_column_row(
         true,
         move || {
             let next = remove_column(&cs.borrow(), &id_own);
-            emit_column_edit(&pb, &cs, &c_ctx, &f_str, next);
+            emit_column_edit(&pb, &cs, has_custom_widths, &c_ctx, &f_str, next);
         },
     ));
     row
 }
 
+pub(in crate::ui::items) fn build_columns_panel(
+    cols: &[String],
+    has_custom_widths: bool,
+    ctx: &Ctx,
+) -> gtk::Box {
+    let panel_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    panel_box.add_css_class("list-columns-panel");
+    panel_box.set_size_request(240, -1);
+    let cols_ref = Rc::new(RefCell::new(cols.to_vec()));
+    populate_columns_panel(&panel_box, &cols_ref, has_custom_widths, ctx, "");
+    panel_box
+}
+
 fn populate_columns_panel(
     panel_box: &gtk::Box,
     cols: &Rc<RefCell<Vec<String>>>,
+    has_custom_widths: bool,
     ctx: &Ctx,
     filter: &str,
 ) {
@@ -546,6 +560,7 @@ fn populate_columns_panel(
         let row = build_column_row(
             panel_box,
             cols,
+            has_custom_widths,
             ctx,
             filter,
             idx,
@@ -567,7 +582,13 @@ fn populate_columns_panel(
     search.set_position(-1);
     let (pb, cs, c_ctx) = (panel_box.clone(), cols.clone(), ctx.clone());
     search.connect_search_changed(move |entry| {
-        populate_columns_panel(&pb, &cs, &c_ctx, &entry.text());
+        populate_columns_panel(
+            &pb,
+            &cs,
+            has_custom_widths,
+            &c_ctx,
+            &entry.text(),
+        );
     });
     panel_box.append(&search);
 
@@ -588,7 +609,7 @@ fn populate_columns_panel(
         );
         btn.connect_clicked(move |_| {
             let next = add_column(&cs.borrow(), &id_own);
-            emit_column_edit(&pb, &cs, &c_ctx, &f_str, next);
+            emit_column_edit(&pb, &cs, has_custom_widths, &c_ctx, &f_str, next);
         });
         candidates_box.append(&btn);
     }
@@ -604,7 +625,7 @@ fn populate_columns_panel(
             (panel_box.clone(), cols.clone(), ctx.clone(), trimmed);
         custom.connect_clicked(move |_| {
             let next = add_column(&cs.borrow(), &id_own);
-            emit_column_edit(&pb, &cs, &c_ctx, "", next);
+            emit_column_edit(&pb, &cs, has_custom_widths, &c_ctx, "", next);
         });
         candidates_box.append(&custom);
     }
@@ -615,6 +636,19 @@ fn populate_columns_panel(
     scroller.set_max_content_height(220);
     scroller.set_child(Some(&candidates_box));
     panel_box.append(&scroller);
+
+    panel_box.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    let reset_all = gtk::Button::with_label("全ての列幅をリセット");
+    reset_all.set_widget_name("col-reset-all-widths-btn");
+    reset_all.add_css_class("flat");
+    reset_all.set_halign(gtk::Align::Fill);
+    reset_all.set_sensitive(has_custom_widths);
+    let (panel, tx) = (ctx.panel.clone(), ctx.tx.clone());
+    reset_all.connect_clicked(move |_| {
+        panel.close();
+        tx.emit(Msg::ResetListColumnWidths);
+    });
+    panel_box.append(&reset_all);
 }
 
 impl ViewMenu {
@@ -731,14 +765,6 @@ impl ViewMenu {
         let (thumb_font_box, thumb_font_dec, thumb_font_inc) =
             build_thumb_font_controls();
 
-        let columns_btn = gtk::Button::from_icon_name("view-list-symbolic");
-        columns_btn.set_widget_name("items-columns-btn");
-        columns_btn.add_css_class("flat");
-        columns_btn.set_tooltip_text(Some("表示列を設定"));
-        columns_btn.set_focus_on_click(false);
-        columns_btn.set_valign(gtk::Align::Center);
-        columns_btn.set_visible(false);
-
         let mini_slider = build_mini_slider_widget(&state);
 
         let toggle_btn = gtk::Button::new();
@@ -754,7 +780,6 @@ impl ViewMenu {
 
         controls.append(&slider_overlay);
         controls.append(&thumb_font_box);
-        controls.append(&columns_btn);
         controls.append(&view_toggle);
         bar.append(&controls);
         bar.append(&mini_slider);
@@ -773,7 +798,6 @@ impl ViewMenu {
             thumb_font_box,
             thumb_font_dec,
             thumb_font_inc,
-            columns_btn,
             toggle_btn,
             chevron,
             state,
@@ -785,7 +809,6 @@ impl ViewMenu {
     fn wire_controls(&self, ctx: &Ctx) {
         self.wire_slider(&ctx.tx);
         self.wire_thumb_font_buttons(&ctx.tx);
-        self.wire_columns_button(ctx);
         self.wire_toggle_button(&ctx.tx);
         self.wire_bar_interactions(&ctx.tx);
     }
@@ -905,7 +928,6 @@ impl ViewMenu {
                         state.thumb_text_font_size.get(),
                     );
                     mini.set_margin_end(mini_slider_right_reserve(
-                        true,
                         next.is_thumbnail(),
                     ));
                     ov.queue_allocate();
@@ -925,7 +947,6 @@ impl ViewMenu {
                         state.thumb_text_font_size.get(),
                     );
                     mini.set_margin_end(mini_slider_right_reserve(
-                        false,
                         next.is_thumbnail(),
                     ));
                     ov.queue_allocate();
@@ -933,18 +954,6 @@ impl ViewMenu {
                     tx.emit(Msg::SetGridCardSize(next));
                 }
             }
-        });
-    }
-
-    fn wire_columns_button(&self, ctx: &Ctx) {
-        let (state, ctx) = (self.state.clone(), ctx.clone());
-        self.columns_btn.connect_clicked(move |btn| {
-            let panel_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
-            panel_box.add_css_class("list-columns-panel");
-            panel_box.set_size_request(240, -1);
-            let cols = Rc::new(RefCell::new(state.columns.borrow().clone()));
-            populate_columns_panel(&panel_box, &cols, &ctx, "");
-            ctx.panel.toggle(btn, &panel_box);
         });
     }
 
@@ -1021,7 +1030,6 @@ impl ViewMenu {
         } else {
             "view-list-symbolic"
         });
-        self.columns_btn.set_visible(list_view);
 
         let active_size = if list_view { list_clamped } else { grid_size };
         sync_thumb_font_controls(
@@ -1032,7 +1040,6 @@ impl ViewMenu {
             clamped_font,
         );
         self.mini_slider.set_margin_end(mini_slider_right_reserve(
-            list_view,
             active_size.is_thumbnail(),
         ));
         self.state.syncing.set(true);
@@ -1115,22 +1122,13 @@ mod tests {
     #[test]
     fn badge_positioning_and_mini_slider_helpers_follow_view_mode() {
         assert!((badge_anchor_ratio(false) - (4.5 / 8.0)).abs() < 1e-6);
-        assert!((badge_anchor_ratio(true) - (3.5 / 6.0)).abs() < 1e-6);
+        assert!((badge_anchor_ratio(true) - (4.0 / 7.0)).abs() < 1e-6);
         assert!(compute_badge_x(20, 40, 0.5) == 0);
         let grid_x = compute_badge_x(300, 40, badge_anchor_ratio(false));
         let expected_mid = 10.0 + 280.0 * (4.5 / 8.0);
         assert!((f64::from(grid_x) + 20.0 - expected_mid).abs() <= 1.0);
         assert!(
-            mini_slider_right_reserve(true, false)
-                > mini_slider_right_reserve(false, false)
-        );
-        assert!(
-            mini_slider_right_reserve(false, true)
-                > mini_slider_right_reserve(false, false)
-        );
-        assert!(
-            mini_slider_right_reserve(true, true)
-                > mini_slider_right_reserve(true, false)
+            mini_slider_right_reserve(true) > mini_slider_right_reserve(false)
         );
         assert_eq!(mini_indicator_shape(false), MiniIndicatorShape::Circle);
         assert_eq!(

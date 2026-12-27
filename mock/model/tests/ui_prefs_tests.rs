@@ -217,7 +217,7 @@ fn view_mode_sizes_and_columns_normalize_and_roundtrip() {
     store.set_view_menu_collapsed(true).unwrap();
     store.set_grid_card_size(CardSize::Thumb1).unwrap();
     store.set_list_card_size(CardSize::Thumb1).unwrap();
-    assert_eq!(store.data.list_card_size, CardSize::Thumb3);
+    assert_eq!(store.data.list_card_size, CardSize::Thumb2);
     store
         .set_item_icon_mode(ItemIconMode::ByType(" Status ".into()))
         .unwrap();
@@ -234,7 +234,7 @@ fn view_mode_sizes_and_columns_normalize_and_roundtrip() {
     assert!(reloaded.data.list_view);
     assert!(reloaded.data.view_menu_collapsed);
     assert_eq!(reloaded.data.grid_card_size, CardSize::Thumb1);
-    assert_eq!(reloaded.data.list_card_size, CardSize::Thumb3);
+    assert_eq!(reloaded.data.list_card_size, CardSize::Thumb2);
     assert_eq!(
         reloaded.data.item_icon_mode,
         ItemIconMode::ByType("status".into())
@@ -252,7 +252,7 @@ fn view_mode_sizes_and_columns_normalize_and_roundtrip() {
     .unwrap();
     let clamped = UiPrefsStore::load(dir.to_path_buf()).unwrap();
     assert!(!clamped.data.view_menu_collapsed);
-    assert_eq!(clamped.data.list_card_size, CardSize::Thumb3);
+    assert_eq!(clamped.data.list_card_size, CardSize::Thumb2);
     assert_eq!(clamped.data.item_icon_mode, ItemIconMode::Default);
     assert_eq!(clamped.data.list_columns, vec!["name", "project"]);
     assert!(clamped.data.default_item_icons.is_empty());
@@ -444,4 +444,38 @@ fn ui_prefs_roundtrips_open_app_overrides_and_keeps_legacy_default() {
     store.set_open_app_override("md".into(), None).unwrap();
     let cleared = UiPrefsStore::load(dir.to_path_buf()).unwrap();
     assert!(!cleared.data.open_apps.contains_key("md"));
+}
+
+#[test]
+fn list_column_widths_roundtrip_clamp_and_reset() {
+    let dir = TempHome::new("ui-prefs-list-col-widths");
+    let mut store = UiPrefsStore::load(dir.to_path_buf()).unwrap();
+    assert!(store.data.list_column_widths.is_empty());
+
+    store.set_list_column_width("ParentDir", Some(320)).unwrap();
+    store.set_list_column_width("size", Some(10)).unwrap();
+    let reloaded = UiPrefsStore::load(dir.to_path_buf()).unwrap();
+    assert_eq!(
+        reloaded.data.list_column_widths.get("parentdir"),
+        Some(&320)
+    );
+    assert_eq!(reloaded.data.list_column_widths.get("size"), Some(&40));
+
+    store.set_list_column_width("parentdir", None).unwrap();
+    let removed = UiPrefsStore::load(dir.to_path_buf()).unwrap();
+    assert!(!removed.data.list_column_widths.contains_key("parentdir"));
+    assert_eq!(removed.data.list_column_widths.get("size"), Some(&40));
+
+    store.reset_list_column_widths().unwrap();
+    let reset = UiPrefsStore::load(dir.to_path_buf()).unwrap();
+    assert!(reset.data.list_column_widths.is_empty());
+
+    fs::write(
+        dir.join(UI_PREFS_FILE),
+        "[list_column_widths]\n\"\" = 100\nbad = -5\nhuge = 9999\n",
+    )
+    .unwrap();
+    let norm = UiPrefsStore::load(dir.to_path_buf()).unwrap();
+    assert_eq!(norm.data.list_column_widths.len(), 1);
+    assert_eq!(norm.data.list_column_widths.get("huge"), Some(&2000));
 }

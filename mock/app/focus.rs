@@ -424,12 +424,10 @@ impl App {
             }
             if let Some(path) = item_path(item) {
                 let note = launch_external_app(&path, &resolved)?;
-                self.clear_focus();
                 self.note(note);
                 return Ok(());
             }
         }
-        self.clear_focus();
         let paths: Vec<String> = items
             .iter()
             .filter_map(item_path)

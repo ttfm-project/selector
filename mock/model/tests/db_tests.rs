@@ -1581,3 +1581,22 @@ fn decal_with_options_copies_tags_between_items() {
         .iter()
         .any(|e| e.typed_tag == ttfm::TypedTag::new("project", "copied")));
 }
+
+#[test]
+fn db_epoch_increments_on_mutations() {
+    let db = Db::with_samples().unwrap();
+    let e0 = db.epoch();
+    assert_eq!(e0, 0);
+
+    let _ = db.search("*:*", SearchOptions::default()).unwrap();
+    assert_eq!(db.epoch(), e0);
+
+    let tag = ttfm::TypedTag::new("epochtest", "one");
+    db.create_tag(&tag).unwrap();
+    let e1 = db.epoch();
+    assert!(e1 > e0);
+
+    db.edit_noconfirm("name:README.md", Some("epochtest:one"), QueryType::Tag)
+        .unwrap();
+    assert!(db.epoch() > e1);
+}

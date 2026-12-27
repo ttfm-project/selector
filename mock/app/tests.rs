@@ -21,7 +21,7 @@ use super::{
     delete_preview_query, AllSelection, ChipTarget, DeleteTargetKind,
     LeftPaneMsg, Msg, QueryApplyMode, SingleChip,
 };
-use crate::model::db::{Db, DeleteSummary};
+use crate::model::db::{Db, DeleteSummary, PAGE_SIZE};
 use crate::model::favorites::{FavoritesStore, FAVORITES_FILE};
 use crate::model::history::HISTORY_FILE;
 use crate::model::pane_layout::{PaneArea, PaneSplit};
@@ -410,6 +410,8 @@ fn blocked_by_focus_guards_only_query_bar_edits_and_drops() {
             "📄".into(),
         ),
         Msg::SetListColumns(vec!["name".into(), "status".into()]),
+        Msg::SetListColumnWidth("parentdir".into(), Some(320)),
+        Msg::ResetListColumnWidths,
         Msg::Escape,
     ];
     for msg in &allowed {
@@ -445,6 +447,8 @@ fn should_auto_clear_finder_classifies_outside_and_inside_msgs() {
             crate::model::view_prefs::DefaultItemKind::File,
             "📄".into(),
         ),
+        Msg::SetListColumnWidth("parentdir".into(), Some(320)),
+        Msg::ResetListColumnWidths,
     ];
     for msg in &outside {
         assert!(should_auto_clear_finder(msg), "must clear on {msg:?}");
@@ -759,6 +763,14 @@ fn delete_preview_helpers_format_queries_banners_blocks_and_area() {
         true
     ));
     assert!(!blocked_by_delete_preview(
+        &Msg::SetListColumnWidth("parentdir".into(), Some(320)),
+        true
+    ));
+    assert!(!blocked_by_delete_preview(
+        &Msg::ResetListColumnWidths,
+        true
+    ));
+    assert!(!blocked_by_delete_preview(
         &Msg::SetItemIconMode(crate::model::view_prefs::ItemIconMode::Top),
         true
     ));
@@ -895,4 +907,235 @@ fn refresh_focus_items_reloads_stored_definition_from_db() {
     assert_eq!(ids, vec![stale.id]);
     assert_eq!(refreshed.len(), 1);
     assert_eq!(item_title(&refreshed[0]), "FocusDisplay");
+}
+
+fn test_app(dir: &std::path::Path) -> super::App {
+    use std::rc::Rc;
+
+    use relm4::gtk;
+    use relm4::gtk::prelude::*;
+
+    use super::routing::layout;
+    use super::AppMode;
+    use crate::model::stage::StageShelf;
+    use crate::ui::bar::Bar;
+    use crate::ui::dialogs::Settings;
+    use crate::ui::items::Items;
+    use crate::ui::left_pane::LeftPane;
+    use crate::ui::overlay::{Modal, Panel};
+    use crate::ui::side::Side;
+    use crate::ui::Ctx;
+
+    let db = Rc::new(Db::with_samples().unwrap());
+    let (tx, _rx) = relm4::channel::<Msg>();
+    let window = gtk::ApplicationWindow::builder().build();
+    let status = gtk::Label::new(Some("準備完了"));
+    let overlay = gtk::Overlay::new();
+    let panel = Panel::new(&overlay);
+    let ctx = Ctx {
+        tx: tx.clone(),
+        db: db.clone(),
+        panel: panel.clone(),
+    };
+    let list = Items::new(&ctx);
+    let side = Side::new(&ctx);
+    let bar = Bar::new(&ctx);
+    let left_pane = LeftPane::new(&ctx);
+    let content = layout(&list, &side, &left_pane, &status);
+    overlay.set_child(Some(&content));
+    window.set_child(Some(&overlay));
+    let modal = Modal::new(&overlay, &bar.controls);
+    let started = startup_in(Ok(dir.to_path_buf()));
+    let list_view = started.ui_prefs.data.list_view;
+    let mut app = super::App {
+        db,
+        window,
+        bar,
+        list,
+        side,
+        left_pane,
+        modal,
+        panel,
+        tx,
+        status,
+        query: started.query,
+        items: Vec::new(),
+        has_more: false,
+        loaded_query: None,
+        focus: Vec::new(),
+        focus_items: Vec::new(),
+        selected_tags: Vec::new(),
+        list_view,
+        staged: StageShelf::default(),
+        favorites: started.favorites,
+        ui_prefs: started.ui_prefs,
+        drafts: started.drafts,
+        missing: None,
+        tags_epoch: 0,
+        settings: Settings::default(),
+        delete_preview: None,
+        all_selection: AllSelection::default(),
+        mode: AppMode::default(),
+        templates_dir_override: None,
+    };
+    app.reload().unwrap();
+    app.refresh();
+    app
+}
+
+fn focus_dimmer_visible(app: &super::App) -> bool {
+    use relm4::gtk::prelude::*;
+
+    crate::widget_descendants(app.list.root.upcast_ref())
+        .into_iter()
+        .find(|w| w.has_css_class("focus-dimmer"))
+        .expect(".focus-dimmer must exist")
+        .property::<bool>("visible")
+}
+
+#[test]
+fn open_focused_with_external_app_keeps_focus_card_open() {
+    use crate::model::open_apps::ResolvedOpenApp;
+
+    crate::on_gtk_thread(|| {
+        let dir = TempHome::new("open-focused-with-keeps-focus");
+        let mut app = test_app(&dir);
+        let readme = app.db.items("name:README.md").unwrap().remove(0);
+
+        app.focus_on(vec![readme.id]);
+        app.refresh();
+        assert!(app.has_focus());
+        assert!(focus_dimmer_visible(&app));
+
+        app.handle(Msg::OpenFocusedWith(ResolvedOpenApp::Command(
+            "gedit".into(),
+        )))
+        .unwrap();
+        app.refresh();
+        assert!(app.has_focus(), "gedit launch must keep focus open");
+        assert!(focus_dimmer_visible(&app));
+        let focused_ids: Vec<ItemId> =
+            app.focused_items().iter().map(|i| i.id).collect();
+        assert_eq!(focused_ids, vec![readme.id]);
+        assert!(
+            app.status.text().contains("gedit"),
+            "status={}",
+            app.status.text()
+        );
+
+        app.handle(Msg::OpenFocusedWith(ResolvedOpenApp::OsDefault))
+            .unwrap();
+        app.refresh();
+        assert!(app.has_focus(), "OS default launch must keep focus open");
+        assert!(focus_dimmer_visible(&app));
+        let focused_ids: Vec<ItemId> =
+            app.focused_items().iter().map(|i| i.id).collect();
+        assert_eq!(focused_ids, vec![readme.id]);
+    });
+}
+
+#[test]
+fn open_focused_external_and_stack_keep_focus_while_tag_query_closes() {
+    crate::on_gtk_thread(|| {
+        let dir = TempHome::new("open-focused-keeps-focus");
+        let mut app = test_app(&dir);
+        let cat = app.db.items("name:cat.png").unwrap().remove(0);
+        let readme = app.db.items("name:README.md").unwrap().remove(0);
+
+        // Single external-default file (cat.png) stays focused.
+        app.focus_on(vec![cat.id]);
+        app.refresh();
+        assert!(app.has_focus());
+        assert!(focus_dimmer_visible(&app));
+
+        app.handle(Msg::OpenFocused).unwrap();
+        app.refresh();
+        assert!(app.has_focus(), "single external open must keep focus open");
+        assert!(focus_dimmer_visible(&app));
+        let focused_ids: Vec<ItemId> =
+            app.focused_items().iter().map(|i| i.id).collect();
+        assert_eq!(focused_ids, vec![cat.id]);
+        assert!(
+            app.status.text().contains("cat.png"),
+            "status={}",
+            app.status.text()
+        );
+
+        // Multi-item stack stays focused.
+        app.focus_on(vec![readme.id, cat.id]);
+        app.refresh();
+        app.handle(Msg::OpenFocused).unwrap();
+        app.refresh();
+        assert!(app.has_focus(), "stack external open must keep focus open");
+        assert!(focus_dimmer_visible(&app));
+        let focused_ids: Vec<ItemId> =
+            app.focused_items().iter().map(|i| i.id).collect();
+        assert_eq!(focused_ids, vec![readme.id, cat.id]);
+        assert!(
+            app.status.text().contains("外部アプリで開く:"),
+            "status={}",
+            app.status.text()
+        );
+
+        // Tag definition query replacement still closes the focus card.
+        let tag = parse_tag("project:selector").unwrap();
+        app.focus_tag(&tag);
+        app.refresh();
+        assert!(app.has_focus());
+        app.handle(Msg::OpenFocused).unwrap();
+        app.refresh();
+        assert!(!app.has_focus(), "tag query replace must close focus");
+        assert!(!focus_dimmer_visible(&app));
+    });
+}
+
+#[test]
+fn loaded_query_matches_requires_same_query_order_and_epoch() {
+    use ttfm::types::{Order, SType};
+
+    let order = vec![Order::desc(SType::Rank)];
+    let loaded = super::LoadedQuery {
+        query: "*:*".into(),
+        order: order.clone(),
+        db_epoch: 3,
+    };
+    assert!(loaded.matches("*:*", &order, 3));
+    assert!(!loaded.matches("status:todo", &order, 3));
+    assert!(!loaded.matches("*:*", &[Order::asc(SType::Rank)], 3));
+    assert!(!loaded.matches("*:*", &order, 4));
+}
+
+#[test]
+fn same_query_keeps_loaded_items_while_tidying_ui_and_refreshes_on_db_edit() {
+    crate::on_gtk_thread(|| {
+        let dir = TempHome::new("same-query-keep-items");
+        let mut app = test_app(&dir);
+        assert_eq!(app.items.len(), PAGE_SIZE);
+
+        app.next_page().unwrap();
+        assert_eq!(app.items.len(), PAGE_SIZE * 2);
+
+        let first_id = app.items[0].id;
+        app.focus_on(vec![first_id]);
+        app.list.select_only(0);
+        app.query.set_draft("  *:*  ");
+        app.refresh();
+        assert!(app.has_focus());
+        assert!(!app.list.selected().is_empty());
+
+        app.handle(Msg::SetQuery("*:*".into())).unwrap();
+        assert_eq!(app.items.len(), PAGE_SIZE * 2);
+        assert!(!app.has_focus());
+        assert!(app.list.selected().is_empty());
+        assert_eq!(app.query.draft, "*:*");
+
+        app.db
+            .create_tag(&parse_tag("keepcheck:one").unwrap())
+            .unwrap();
+        app.handle(Msg::SetQuery("*:*".into())).unwrap();
+        assert_eq!(app.items.len(), PAGE_SIZE);
+
+        app.handle(Msg::SetQuery("status:todo".into())).unwrap();
+        assert!(app.items.len() < PAGE_SIZE);
+    });
 }

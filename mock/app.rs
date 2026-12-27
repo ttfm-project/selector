@@ -163,6 +163,8 @@ pub enum Msg {
     SetThumbDisplayMode(ThumbItemKind, ThumbDisplayMode),
     SetThumbTextFontSize(u16),
     SetListColumns(Vec<String>),
+    SetListColumnWidth(String, Option<i32>),
+    ResetListColumnWidths,
     Reload,
     NextPage,
     ClickItem {
@@ -258,6 +260,24 @@ pub(crate) struct AppMode {
     pub(crate) delete_preview: Rc<Cell<bool>>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LoadedQuery {
+    pub(crate) query: String,
+    pub(crate) order: Vec<ttfm::types::Order>,
+    pub(crate) db_epoch: u64,
+}
+
+impl LoadedQuery {
+    pub(crate) fn matches(
+        &self,
+        query: &str,
+        order: &[ttfm::types::Order],
+        db_epoch: u64,
+    ) -> bool {
+        self.query == query && self.order == order && self.db_epoch == db_epoch
+    }
+}
+
 pub struct App {
     pub(crate) db: Rc<Db>,
     pub(crate) window: gtk::ApplicationWindow,
@@ -272,6 +292,7 @@ pub struct App {
     pub(crate) query: QueryBar,
     pub(crate) items: Vec<Item>,
     has_more: bool,
+    loaded_query: Option<LoadedQuery>,
     pub(crate) focus: Vec<ItemId>,
     focus_items: Vec<Item>,
     selected_tags: Vec<TypedTag>,
@@ -421,6 +442,12 @@ impl App {
                 self.ui_prefs.set_thumb_text_font_size(size)
             }
             Msg::SetListColumns(cols) => self.ui_prefs.set_list_columns(cols),
+            Msg::SetListColumnWidth(id, width) => {
+                self.ui_prefs.set_list_column_width(&id, width)
+            }
+            Msg::ResetListColumnWidths => {
+                self.ui_prefs.reset_list_column_widths()
+            }
             Msg::Reload => self.handle_reload(),
             Msg::NextPage => self.next_page(),
             Msg::ClickItem { id, ctrl, shift } => {
@@ -716,6 +743,8 @@ impl App {
         self.list
             .set_thumb_text_font_size(self.ui_prefs.data.thumb_text_font_size);
         self.list.set_list_columns(&self.ui_prefs.data.list_columns);
+        self.list
+            .set_list_column_widths(&self.ui_prefs.data.list_column_widths);
         self.list.set_favorites(&self.favorites);
         self.list.set_focus_nav(focus_nav_for(
             &self.items,
@@ -826,6 +855,7 @@ impl SimpleComponent for App {
         list.set_thumb_display_modes(&ui_prefs.data.thumb_display_modes);
         list.set_thumb_text_font_size(ui_prefs.data.thumb_text_font_size);
         list.set_list_columns(&ui_prefs.data.list_columns);
+        list.set_list_column_widths(&ui_prefs.data.list_column_widths);
         list.set_open_app_overrides(&ui_prefs.data.open_apps);
         list.set_favorites(&favorites);
         let flush_draft = list.draft_flusher();
@@ -852,6 +882,7 @@ impl SimpleComponent for App {
             query,
             items: Vec::new(),
             has_more: false,
+            loaded_query: None,
             focus: Vec::new(),
             focus_items: Vec::new(),
             selected_tags: Vec::new(),

@@ -78,6 +78,8 @@ pub(crate) fn should_auto_clear_finder(msg: &Msg) -> bool {
         | Msg::SetThumbDisplayMode(_, _)
         | Msg::SetThumbTextFontSize(_)
         | Msg::SetListColumns(_)
+        | Msg::SetListColumnWidth(_, _)
+        | Msg::ResetListColumnWidths
         | Msg::ToggleTrash
         | Msg::FilesDropped(_)
         | Msg::StageTempItems(_)
@@ -257,6 +259,8 @@ pub(crate) fn blocked_by_delete_preview(msg: &Msg, in_preview: bool) -> bool {
         | Msg::SetThumbDisplayMode(_, _)
         | Msg::SetThumbTextFontSize(_)
         | Msg::SetListColumns(_)
+        | Msg::SetListColumnWidth(_, _)
+        | Msg::ResetListColumnWidths
         | Msg::MoreTags(_)
         | Msg::CopyText(_)
         | Msg::CopySelection
@@ -344,6 +348,8 @@ pub(crate) fn blocked_by_focus(msg: &Msg, has_focus: bool) -> bool {
         | Msg::SetThumbDisplayMode(_, _)
         | Msg::SetThumbTextFontSize(_)
         | Msg::SetListColumns(_)
+        | Msg::SetListColumnWidth(_, _)
+        | Msg::ResetListColumnWidths
         | Msg::Reload
         | Msg::NextPage
         | Msg::ClickItem { .. }

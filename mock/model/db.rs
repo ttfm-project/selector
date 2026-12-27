@@ -2,9 +2,7 @@ mod filter;
 mod samples;
 mod tag_query;
 
-#[cfg(test)]
-use std::cell::Cell;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 #[cfg(test)]
@@ -82,6 +80,7 @@ pub struct Db {
     registry: TagRegistry,
     owned_root: Option<PathBuf>,
     page_cache: RefCell<Option<CachedSearch>>,
+    epoch: Cell<u64>,
     type_names: RefCell<Option<Vec<String>>>,
     tag_partitions: RefCell<Option<BTreeMap<String, usize>>>,
     tag_ranks: RefCell<Option<HashMap<String, i64>>>,
@@ -128,6 +127,7 @@ impl Db {
             registry,
             owned_root,
             page_cache: RefCell::new(None),
+            epoch: Cell::new(0),
             type_names: RefCell::new(None),
             tag_partitions: RefCell::new(None),
             tag_ranks: RefCell::new(None),
@@ -191,7 +191,12 @@ impl Db {
         })
     }
 
+    pub fn epoch(&self) -> u64 {
+        self.epoch.get()
+    }
+
     fn invalidate_cache(&self) {
+        self.epoch.set(self.epoch.get().wrapping_add(1));
         self.page_cache.borrow_mut().take();
         self.type_names.borrow_mut().take();
         self.tag_partitions.borrow_mut().take();

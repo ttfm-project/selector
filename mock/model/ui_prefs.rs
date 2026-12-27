@@ -11,6 +11,7 @@ use super::preview::{
 };
 use super::view_prefs::{
     clamp_thumb_text_font_size, default_list_columns, first_icon_grapheme,
+    normalize_list_column_width, normalize_list_column_widths,
     normalize_list_columns, CardSize, DefaultItemIcon, DefaultItemKind,
     ItemIconMode, ThumbDisplayMode, ThumbItemKind,
     THUMB_TEXT_FONT_SIZE_DEFAULT,
@@ -137,6 +138,8 @@ pub struct UiPrefsData {
     pub item_icon_mode: ItemIconMode,
     #[serde(default = "default_list_columns")]
     pub list_columns: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub list_column_widths: BTreeMap<String, i32>,
     #[serde(default)]
     pub default_item_icons: BTreeMap<String, DefaultItemIcon>,
     #[serde(default)]
@@ -164,6 +167,7 @@ impl Default for UiPrefsData {
             list_card_size: CardSize::default(),
             item_icon_mode: ItemIconMode::default(),
             list_columns: default_list_columns(),
+            list_column_widths: BTreeMap::new(),
             default_item_icons: BTreeMap::new(),
             thumb_display_modes: BTreeMap::new(),
             thumb_text_font_size: THUMB_TEXT_FONT_SIZE_DEFAULT,
@@ -230,6 +234,8 @@ fn read_data(path: &Path) -> Result<UiPrefsData, String> {
     data.list_card_size = data.list_card_size.clamp_for_list();
     data.item_icon_mode = data.item_icon_mode.normalized();
     data.list_columns = normalize_list_columns(&data.list_columns);
+    data.list_column_widths =
+        normalize_list_column_widths(&data.list_column_widths);
     data.default_item_icons
         .retain(|k, _| DefaultItemKind::from_key(k).is_some());
     Ok(data)
@@ -389,6 +395,36 @@ impl UiPrefsStore {
     ) -> Result<(), String> {
         let mut next = self.data.clone();
         next.list_columns = normalize_list_columns(&columns);
+        self.try_save(next)
+    }
+
+    pub fn set_list_column_width(
+        &mut self,
+        col_id: &str,
+        width: Option<i32>,
+    ) -> Result<(), String> {
+        let key = col_id.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return Ok(());
+        }
+        let mut next = self.data.clone();
+        match width.and_then(normalize_list_column_width) {
+            Some(clamped) => {
+                next.list_column_widths.insert(key, clamped);
+            }
+            None => {
+                next.list_column_widths.remove(&key);
+            }
+        }
+        self.try_save(next)
+    }
+
+    pub fn reset_list_column_widths(&mut self) -> Result<(), String> {
+        if self.data.list_column_widths.is_empty() {
+            return Ok(());
+        }
+        let mut next = self.data.clone();
+        next.list_column_widths.clear();
         self.try_save(next)
     }
 

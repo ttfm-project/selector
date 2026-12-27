@@ -2,7 +2,9 @@ use ttfm::types::SType;
 use ttfm::{ItemKind, SearchOptions, SearchResponse, TagType, TypedTag};
 
 use super::focus::refresh_focus_items_from;
-use super::{App, ChipTarget, Outcome, QueryApplyMode, SingleChip};
+use super::{
+    App, ChipTarget, LoadedQuery, Outcome, QueryApplyMode, SingleChip,
+};
 use crate::model::db::PAGE_SIZE;
 use crate::model::query::{
     analyze_query_chips, blocks, delete_block, is_operator, normalized,
@@ -53,9 +55,17 @@ impl App {
     }
 
     pub(super) fn search(&mut self, n: usize) -> Outcome {
+        let query = self.active_query().to_string();
+        let order = self.list.order();
+        let db_epoch = self.db.epoch();
         let response = self.page(0, n)?;
         self.items = response.results;
         self.has_more = response.has_more;
+        self.loaded_query = Some(LoadedQuery {
+            query,
+            order,
+            db_epoch,
+        });
         self.list.set_items(&self.items, self.has_more);
         let items = &self.items;
         if self.focus_items.is_empty() {
@@ -109,6 +119,16 @@ impl App {
         Ok(())
     }
 
+    fn can_keep_loaded_query(&self) -> bool {
+        if self.delete_preview.is_some() {
+            return false;
+        }
+        let Some(loaded) = &self.loaded_query else {
+            return false;
+        };
+        loaded.matches(self.active_query(), &self.list.order(), self.db.epoch())
+    }
+
     pub(crate) fn set_query(&mut self, text: &str) -> Outcome {
         if !self.query.submit(text)? {
             return Err("TTQL構文エラー: クエリを確認してください".into());
@@ -117,6 +137,9 @@ impl App {
         self.all_selection.clear();
         self.list.clear_selection();
         self.note(format!("クエリ実行: {}", self.query.committed));
+        if self.can_keep_loaded_query() {
+            return Ok(());
+        }
         self.search(PAGE_SIZE)
     }
 
