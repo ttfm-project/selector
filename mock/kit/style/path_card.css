@@ -1,0 +1,662 @@
+.path-card .decal-direction-cards {
+    margin: 2px 0 2px 0;
+}
+.path-card .decal-mini-card.path-mini-card-dim {
+    opacity: 0.48;
+}
+.path-card .decal-mini-card.path-mini-card-dim:hover {
+    opacity: 0.78;
+    border-color: alpha(white, 0.28);
+}
+.decal-mini-card-sub {
+    font-size: 11px;
+    color: alpha(@fg_elevated, 0.56);
+}
+button.toggle.path-side-toggle {
+    min-height: 0;
+    min-width: 118px;
+    padding: 3px 12px;
+    font-size: 12px;
+    background-image: none;
+    box-shadow: none;
+    background-color: rgba(0, 0, 0, 0.24);
+    border: 1px solid alpha(white, 0.10);
+    color: alpha(@fg_elevated, 0.38);
+    transition: none;
+}
+button.toggle.path-side-toggle.path-side-left {
+    border-radius: 999px 0 0 999px;
+}
+button.toggle.path-side-toggle.path-side-right {
+    border-radius: 0 999px 999px 0;
+    margin-left: -1px;
+}
+button.toggle.path-side-toggle:hover {
+    background-color: alpha(white, 0.05);
+    color: alpha(@fg_elevated, 0.72);
+}
+button.toggle.path-side-toggle:checked {
+    background-color: alpha(white, 0.06);
+    border-color: alpha(white, 0.22);
+    color: @fg_elevated;
+    font-weight: normal;
+}
+.path-header-text {
+    font-size: 13px;
+    color: alpha(@fg_elevated, 0.72);
+}
+.path-full-pair {
+    margin-top: 6px;
+    padding-top: 8px;
+    border-top: 1px solid alpha(white, 0.08);
+}
+.path-full-tag {
+    font-size: 12px;
+    font-weight: bold;
+    color: alpha(@fg_elevated, 0.78);
+}
+.path-full-preview {
+    font-size: 13px;
+    padding: 5px 8px;
+    border: 1px solid transparent;
+    color: alpha(@fg_elevated, 0.68);
+}
+.path-full-arrow {
+    font-size: 14px;
+    min-width: 16px;
+    color: alpha(@fg_elevated, 0.56);
+}
+.path-full-arrow.path-full-arrow-same {
+    color: #ffd166;
+}
+.path-multi-area {
+    margin-top: 2px;
+}
+.path-multi-scroll {
+    background-color: transparent;
+    border: none;
+}
+.path-multi-header {
+    padding: 0 0 2px 0;
+    border-bottom: 1px solid alpha(white, 0.12);
+    margin-bottom: 2px;
+}
+.path-multi-common {
+    font-size: 11px;
+    font-weight: bold;
+    color: alpha(@fg_elevated, 0.68);
+}
+.path-multi-pair {
+    padding: 1px 0;
+}
+.path-multi-sep {
+    min-width: 1px;
+    margin-left: 8px;
+    margin-right: 4px;
+    background-color: alpha(white, 0.10);
+}
+button.path-multi-check {
+    min-width: 24px;
+    min-height: 22px;
+    padding: 0 4px;
+    border: none;
+    border-radius: 4px;
+    background-image: none;
+    background-color: transparent;
+    box-shadow: none;
+    transition: none;
+}
+button.path-multi-check:hover {
+    background-color: transparent;
+}
+button.path-multi-check:disabled {
+    opacity: 0.30;
+}
+.path-multi-check-box {
+    min-width: 14px;
+    min-height: 14px;
+    border: 1px solid alpha(white, 0.18);
+    border-radius: 2px;
+    background-color: transparent;
+    color: alpha(@fg_elevated, 0.68);
+    font-size: 11px;
+    font-weight: normal;
+}
+.path-multi-check-box.path-multi-check-on {
+    border-color: alpha(white, 0.28);
+    color: alpha(@fg_elevated, 0.72);
+}
+button.path-multi-check:hover .path-multi-check-box {
+    border-color: alpha(white, 0.48);
+    color: alpha(@fg_elevated, 0.92);
+}
+.path-multi-preview {
+    font-size: 12px;
+    padding: 3px 6px;
+    border: 1px solid transparent;
+    color: alpha(@fg_elevated, 0.72);
+}
+entry.path-multi-entry {
+    min-height: 0;
+    min-width: 0;
+    padding: 3px 6px;
+    font-size: 12px;
+}
+entry.path-part-entry {
+    min-height: 0;
+    min-width: 0;
+    padding: 5px 8px;
+    font-size: 13px;
+}
+.path-card entry.decal-query-entry {
+    min-height: 0;
+    min-width: 0;
+    padding: 5px 8px;
+    font-size: 13px;
+}
+entry.path-part-entry:focus-within,
+.path-card entry.decal-query-entry:focus-within,
+entry.path-multi-entry:focus-within {
+    outline-style: none;
+    outline-width: 0;
+    outline-color: transparent;
+    border: 1px solid @accent_color;
+    box-shadow: none;
+}
+entry.path-multi-entry.path-entry-warn {
+    border-color: alpha(#ffd166, 0.55);
+    outline-color: transparent;
+}
+entry.path-multi-entry.path-entry-warn:focus-within {
+    border-color: alpha(#ffd166, 0.85);
+    outline-width: 0;
+}
+entry.path-multi-entry.decal-query-entry-error {
+    border-color: alpha(#ff8a80, 0.72);
+    outline-color: transparent;
+}
+entry.path-multi-entry.decal-query-entry-error:focus-within {
+    border-color: #ff8a80;
+    outline-width: 0;
+}
+.path-multi-row-dim {
+    opacity: 0.48;
+}
+.path-multi-more {
+    font-size: 11px;
+    color: alpha(@fg_elevated, 0.56);
+}
+.path-section-box {
+    padding: 10px 12px;
+    border-radius: 10px;
+    background-color: rgba(0, 0, 0, 0.18);
+    border: 1px solid alpha(white, 0.10);
+}
+.path-part-caption {
+    font-size: 11px;
+    color: alpha(@fg_elevated, 0.62);
+}
+entry.path-part-entry.path-entry-warn,
+.path-card entry.decal-query-entry.path-entry-warn {
+    border-color: alpha(#ffd166, 0.55);
+    outline-color: transparent;
+}
+entry.path-part-entry.path-entry-warn:focus-within,
+.path-card entry.decal-query-entry.path-entry-warn:focus-within {
+    border-color: alpha(#ffd166, 0.85);
+    outline-width: 0;
+}
+entry.path-part-entry.decal-query-entry-error,
+.path-card entry.decal-query-entry.decal-query-entry-error {
+    border-color: alpha(#ff8a80, 0.72);
+    outline-color: transparent;
+}
+entry.path-part-entry.decal-query-entry-error:focus-within,
+.path-card entry.decal-query-entry.decal-query-entry-error:focus-within {
+    border-color: #ff8a80;
+    outline-width: 0;
+}
+entry.path-part-entry.path-entry-readonly {
+    background-color: rgba(0, 0, 0, 0.22);
+    border-color: alpha(@accent_color, 0.38);
+    color: alpha(@fg_elevated, 0.72);
+}
+textview.path-wrap-entry {
+    min-height: 0;
+    min-width: 80px;
+    padding: 0;
+    background-color: @surface_input;
+    background-image: none;
+    border: 1px solid alpha(white, 0.14);
+    border-radius: 5px;
+    color: @fg_elevated;
+    caret-color: @fg_elevated;
+    box-shadow: none;
+}
+textview.path-wrap-entry > text,
+textview.path-wrap-entry text {
+    background-color: transparent;
+    color: inherit;
+}
+textview.path-wrap-entry.decal-query-entry {
+    min-height: 28px;
+    font-size: 13px;
+}
+textview.path-wrap-entry.path-multi-entry {
+    min-height: 24px;
+    font-size: 12px;
+}
+textview.path-wrap-entry:focus-within {
+    outline-style: none;
+    outline-width: 0;
+    outline-color: transparent;
+    border: 1px solid @accent_color;
+    box-shadow: none;
+}
+textview.path-wrap-entry.path-entry-warn {
+    border-color: alpha(#ffd166, 0.55);
+    outline-color: transparent;
+}
+textview.path-wrap-entry.path-entry-warn:focus-within {
+    border-color: alpha(#ffd166, 0.85);
+    outline-width: 0;
+}
+textview.path-wrap-entry.decal-query-entry-error {
+    border-color: alpha(#ff8a80, 0.72);
+    outline-color: transparent;
+}
+textview.path-wrap-entry.decal-query-entry-error:focus-within {
+    border-color: #ff8a80;
+    outline-width: 0;
+}
+textview.path-wrap-entry:disabled {
+    opacity: 0.52;
+}
+.path-card-resize-handle {
+    background-color: transparent;
+    border: none;
+    transition: none;
+}
+.path-card-resize-handle.path-card-resize-left {
+    border-left: 2px solid transparent;
+    border-radius: 12px 0 0 12px;
+}
+.path-card-resize-handle.path-card-resize-right {
+    border-right: 2px solid transparent;
+    border-radius: 0 12px 12px 0;
+}
+.path-card-resize-handle.path-card-resize-left:hover,
+.path-card-resize-handle.path-card-resize-left.path-card-resizing {
+    border-left-color: alpha(@accent_color, 0.58);
+}
+.path-card-resize-handle.path-card-resize-right:hover,
+.path-card-resize-handle.path-card-resize-right.path-card-resizing {
+    border-right-color: alpha(@accent_color, 0.58);
+}
+button.path-cand-menu {
+    min-width: 24px;
+    min-height: 0;
+    padding: 0 4px;
+    font-size: 11px;
+    border-radius: 6px;
+    background-image: none;
+    box-shadow: none;
+    background-color: alpha(white, 0.05);
+    border: 1px solid alpha(white, 0.16);
+    color: alpha(@fg_elevated, 0.78);
+    transition: none;
+}
+button.path-cand-menu:hover {
+    background-color: alpha(white, 0.10);
+    color: #ffffff;
+}
+.path-serial-group.path-serial-hidden {
+    opacity: 0;
+}
+button.toggle.path-serial-toggle {
+    min-width: 24px;
+    min-height: 0;
+    padding: 0 4px;
+    font-size: 11px;
+    border-radius: 6px 0 0 6px;
+    background-image: none;
+    box-shadow: none;
+    background-color: alpha(white, 0.05);
+    border: 1px solid alpha(white, 0.16);
+    color: alpha(@fg_elevated, 0.78);
+    transition: none;
+}
+button.toggle.path-serial-toggle:hover {
+    background-color: alpha(white, 0.10);
+    color: #ffffff;
+}
+button.toggle.path-serial-toggle.path-serial-warn {
+    border-color: alpha(#ffd166, 0.55);
+}
+button.toggle.path-serial-toggle.path-serial-warn:hover {
+    background-color: alpha(white, 0.10);
+    border-color: alpha(#ffd166, 0.85);
+    color: #ffffff;
+}
+button.toggle.path-serial-toggle:checked {
+    background-color: alpha(@accent_color, 0.22);
+    border-color: @accent_color;
+    color: #ffffff;
+    font-weight: 600;
+}
+button.toggle.path-serial-toggle:checked:hover {
+    background-color: alpha(@accent_color, 0.30);
+    border-color: @accent_color;
+    color: #ffffff;
+}
+button.toggle.path-serial-toggle:disabled {
+    background-color: alpha(white, 0.03);
+    border-color: alpha(white, 0.08);
+    color: alpha(@fg_elevated, 0.32);
+}
+button.path-serial-menu {
+    min-width: 12px;
+    min-height: 0;
+    padding: 0 2px;
+    font-size: 10px;
+    margin-left: -1px;
+    border-radius: 0 6px 6px 0;
+    background-image: none;
+    box-shadow: none;
+    background-color: alpha(white, 0.05);
+    border: 1px solid alpha(white, 0.16);
+    color: alpha(@fg_elevated, 0.74);
+    transition: none;
+}
+button.path-serial-menu:hover {
+    background-color: alpha(white, 0.10);
+    color: #ffffff;
+}
+button.path-serial-menu.path-serial-warn {
+    border-color: alpha(#ffd166, 0.55);
+}
+button.path-serial-menu.path-serial-warn:hover {
+    background-color: alpha(white, 0.10);
+    border-color: alpha(#ffd166, 0.85);
+    color: #ffffff;
+}
+button.path-serial-menu.path-serial-checked {
+    background-color: alpha(@accent_color, 0.22);
+    border-color: @accent_color;
+    color: #ffffff;
+}
+button.path-serial-menu:disabled {
+    background-color: alpha(white, 0.03);
+    border-color: alpha(white, 0.08);
+    color: alpha(@fg_elevated, 0.32);
+}
+.path-floating-menu {
+    background-color: @surface_elevated;
+    border: 1px solid alpha(white, 0.18);
+    border-radius: 8px;
+    padding: 4px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
+}
+button.path-serial-opt {
+    min-width: 48px;
+    min-height: 0;
+    padding: 3px 8px;
+    font-size: 12px;
+    border-radius: 5px;
+    border: 1px solid transparent;
+    background-image: none;
+    background-color: transparent;
+    box-shadow: none;
+    color: alpha(@fg_elevated, 0.84);
+    transition: none;
+}
+button.path-serial-opt:hover {
+    background-color: alpha(white, 0.10);
+    color: #ffffff;
+}
+button.path-serial-opt.path-serial-opt-active {
+    background-color: alpha(@accent_color, 0.22);
+    border-color: alpha(@accent_color, 0.72);
+    color: #ffffff;
+    font-weight: 600;
+}
+button.path-cand-opt {
+    min-width: 120px;
+    min-height: 0;
+    padding: 4px 8px;
+    font-size: 12px;
+    border-radius: 5px;
+    border: 1px solid transparent;
+    background-image: none;
+    background-color: transparent;
+    box-shadow: none;
+    color: alpha(@fg_elevated, 0.84);
+    transition: none;
+}
+button.path-cand-opt:hover {
+    background-color: alpha(white, 0.10);
+    color: #ffffff;
+}
+button.path-cand-opt.path-serial-opt-active {
+    background-color: alpha(@accent_color, 0.22);
+    border-color: alpha(@accent_color, 0.72);
+    color: #ffffff;
+    font-weight: 600;
+}
+button.path-cand-opt.path-cand-opt-selected {
+    background-color: alpha(@accent_color, 0.22);
+    border-color: alpha(@accent_color, 0.72);
+    color: #ffffff;
+}
+.path-card button.toggle.decal-type-toggle {
+    font-size: 13px;
+    padding: 4px 12px;
+    border-radius: 7px;
+    min-height: 0;
+    min-width: 0;
+    border: 1px dashed alpha(white, 0.14);
+    background-color: rgba(0, 0, 0, 0.22);
+    background-image: none;
+    box-shadow: none;
+    text-shadow: none;
+    color: alpha(@fg_elevated, 0.40);
+    transition: none;
+}
+.path-card button.toggle.decal-type-toggle:hover {
+    border-color: alpha(white, 0.28);
+    background-color: alpha(white, 0.05);
+    color: alpha(@fg_elevated, 0.75);
+}
+.path-card button.toggle.decal-type-toggle:checked {
+    border: 1px solid @accent_color;
+    background-color: alpha(white, 0.07);
+    color: @fg_elevated;
+    font-weight: normal;
+}
+.path-checklist {
+    padding: 8px 12px;
+    border-radius: 8px;
+    background-color: rgba(0, 0, 0, 0.16);
+    border: 1px solid alpha(white, 0.10);
+}
+.path-check-passive {
+    min-height: 20px;
+}
+.path-check-glyph {
+    font-size: 12px;
+    min-width: 14px;
+    min-height: 14px;
+    border: 1px solid transparent;
+}
+.path-check-text {
+    font-size: 12px;
+}
+.path-check-ok {
+    color: #7bd88f;
+}
+.path-check-err {
+    color: #ff8a80;
+}
+.path-check-err .path-check-glyph {
+    font-weight: bold;
+}
+button.path-check-btn {
+    min-height: 20px;
+    min-width: 0;
+    padding: 0;
+    border: none;
+    background-image: none;
+    background-color: transparent;
+    box-shadow: none;
+    transition: none;
+}
+button.path-check-btn.path-check-warn {
+    color: alpha(#ffd166, 0.84);
+}
+button.path-check-btn.path-check-warn.path-check-row-checked {
+    color: #ffd166;
+}
+button.path-check-btn.path-check-warn:hover {
+    color: #ffe69c;
+}
+button.path-check-btn.path-check-neutral {
+    color: alpha(@fg_elevated, 0.76);
+}
+button.path-check-btn.path-check-neutral.path-check-row-checked {
+    color: alpha(@fg_elevated, 0.90);
+}
+button.path-check-btn.path-check-neutral:hover {
+    color: #ffffff;
+}
+.path-check-box {
+    min-width: 14px;
+    min-height: 14px;
+    border-radius: 0;
+    font-size: 12px;
+}
+.path-check-box.path-check-box-warn {
+    border: 1px dashed alpha(#ffd166, 0.68);
+    background-color: transparent;
+    color: #ffd166;
+}
+.path-check-box.path-check-box-warn.path-check-box-checked {
+    border-color: #ffd166;
+    background-color: transparent;
+}
+button.path-check-btn:hover .path-check-box.path-check-box-warn {
+    border-color: #ffe69c;
+    color: #ffe69c;
+}
+.path-check-box.path-check-box-neutral {
+    border: 1px dashed alpha(white, 0.36);
+    background-color: transparent;
+    color: @fg_elevated;
+}
+.path-check-box.path-check-box-neutral.path-check-box-checked {
+    border-color: alpha(white, 0.62);
+    background-color: transparent;
+    color: #ffffff;
+}
+button.path-check-btn:hover .path-check-box.path-check-box-neutral {
+    border-color: alpha(white, 0.82);
+    color: #ffffff;
+}
+button.path-check-btn.path-check-row-checked .path-check-text {
+    font-weight: 600;
+}
+.path-choice-row {
+    min-height: 20px;
+    color: alpha(#ffd166, 0.84);
+}
+.path-choice-row.path-choice-row-done {
+    color: #ffd166;
+}
+.path-choice-row.path-choice-row-done .path-check-text {
+    font-weight: 600;
+}
+.path-choice-inline {
+    margin: 0 2px;
+}
+.path-choice-punct {
+    font-size: 12px;
+    color: alpha(#ffd166, 0.52);
+}
+button.path-choice-opt {
+    min-height: 0;
+    min-width: 0;
+    padding: 0 3px;
+    font-size: 12px;
+    border: none;
+    border-radius: 0;
+    background-image: none;
+    background-color: transparent;
+    box-shadow: none;
+    text-shadow: none;
+    color: #ffd166;
+    transition: none;
+}
+button.path-choice-opt.path-choice-selected {
+    font-weight: 700;
+}
+button.path-choice-opt.path-choice-dim {
+    color: alpha(#ffd166, 0.36);
+    font-weight: normal;
+}
+button.path-choice-opt:hover,
+button.path-choice-opt:hover label,
+button.path-choice-opt.path-choice-dim:hover,
+button.path-choice-opt.path-choice-dim:hover label {
+    color: #fff0b8;
+    text-decoration-line: underline;
+}
+.path-check-hl-base {
+    padding: 2px 4px;
+    border-radius: 0;
+    transition: none;
+}
+.path-check-note {
+    font-size: 11px;
+    color: alpha(@fg_elevated, 0.58);
+    padding: 2px 4px;
+}
+.path-check-jumpable:hover .path-check-text,
+label.path-check-jumpable:hover {
+    text-decoration-line: underline;
+    color: #ffffff;
+}
+button.path-check-jump-btn {
+    min-width: 0;
+    min-height: 0;
+    padding: 1px 5px;
+    margin-left: 4px;
+    font-size: 11px;
+    border-radius: 4px;
+    background-image: none;
+    background-color: transparent;
+    border: 1px solid transparent;
+    box-shadow: none;
+    color: alpha(#ffd166, 0.84);
+    transition: none;
+}
+.path-choice-row button.path-check-jump-btn {
+    margin-left: 0;
+}
+.path-choice-row.path-choice-row-done button.path-check-jump-btn,
+button.path-check-btn.path-check-row-checked + button.path-check-jump-btn {
+    color: #ffd166;
+}
+button.path-check-jump-btn:hover {
+    background-color: alpha(#ffd166, 0.14);
+    border-color: alpha(#ffd166, 0.32);
+    color: #ffd166;
+}
+.path-multi-pair.path-multi-row-jump {
+    background-color: alpha(@accent_color, 0.14);
+    border-left: 2px solid @accent_color;
+    padding-left: 4px;
+    border-radius: 4px;
+}
+.dir-drop-preview-card .path-card button.toggle.decal-type-toggle {
+    font-size: 12px;
+    padding: 3px 8px;
+}

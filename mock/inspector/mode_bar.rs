@@ -170,7 +170,7 @@ pub(super) fn sync_func_chip_labels(
     for entry in type_chips {
         let base = type_chip_text(&entry.tag_type);
         let display = func.display_chip(&base);
-        entry.widget.set_label(&display);
+        entry.label.set_label(&display);
         entry.widget.set_tooltip_text(Some(&display));
     }
 }

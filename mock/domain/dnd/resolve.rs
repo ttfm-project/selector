@@ -257,7 +257,7 @@ fn resolve_item_target_drop(
         DropItemTarget::Normal(target_id) => match payload {
             Payload::Items(ids) | Payload::StagedItems(_, ids) => {
                 if ids.is_empty() || ids.contains(&target_id) {
-                    return Err("同じアイテムへはコピーできません");
+                    return Err("同じアイテムへは複写できません");
                 }
                 Ok(DropAction::DecalItems {
                     from: ids,
@@ -278,7 +278,7 @@ fn resolve_item_target_drop(
             }
             Payload::DefItems(defs) => {
                 if !can_decal_defs(&defs, id) {
-                    return Err("定義アイテムへコピーできません");
+                    return Err("定義アイテムへ複写できません");
                 }
                 Ok(DropAction::DecalDefs {
                     from: defs,
@@ -307,7 +307,7 @@ fn resolve_item_target_drop(
             }
             Payload::DefItems(defs) => {
                 if !can_decal_defs(&defs, id) {
-                    return Err("定義アイテムへコピーできません");
+                    return Err("定義アイテムへ複写できません");
                 }
                 Ok(DropAction::DecalDefs {
                     from: defs,
@@ -389,17 +389,17 @@ fn resolve_stage_items_drop(
     ids: Vec<ItemId>,
 ) -> Result<DropAction, &'static str> {
     if ids.is_empty() {
-        return Err("コピー先のアイテムがありません");
+        return Err("複写先のアイテムがありません");
     }
     match payload {
         Payload::StagedItems(src_stage, _) if src_stage == stage_id => {
-            Err("同じアイテムへはコピーできません")
+            Err("同じアイテムへは複写できません")
         }
         Payload::Items(from) | Payload::StagedItems(_, from) => {
             let to: Vec<ItemId> =
                 ids.into_iter().filter(|id| !from.contains(id)).collect();
             if from.is_empty() || to.is_empty() {
-                return Err("同じアイテムへはコピーできません");
+                return Err("同じアイテムへは複写できません");
             }
             Ok(DropAction::DecalItemList { from, to })
         }
@@ -464,6 +464,32 @@ pub fn resolve_drop(
             resolve_item_target_drop(payload, target.clone())?
         }
         Zone::Side => resolve_side_drop(payload, false)?,
+        Zone::SideAt {
+            ordered_types,
+            insert_before,
+        } => match resolve_side_drop(payload, false)? {
+            DropAction::RemoveInspectorTags(tags) => {
+                DropAction::UntagAndReorderType {
+                    tags,
+                    ordered_types: ordered_types.clone(),
+                    insert_before: *insert_before,
+                }
+            }
+            other => other,
+        },
+        Zone::SideTagAt {
+            ordered_tags,
+            insert_before,
+        } => match resolve_side_drop(payload, false)? {
+            DropAction::RemoveInspectorTags(tags) => {
+                DropAction::UntagAndReorderTag {
+                    tags,
+                    ordered_tags: ordered_tags.clone(),
+                    insert_before: *insert_before,
+                }
+            }
+            other => other,
+        },
         Zone::SideSelected => resolve_side_drop(payload, true)?,
         Zone::SideTypeTab => match extract_cut_types(&payload) {
             Some(types) => DropAction::AddCutTypes(types),

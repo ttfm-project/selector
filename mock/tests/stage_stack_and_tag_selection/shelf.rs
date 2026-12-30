@@ -554,15 +554,20 @@ fn run_focus_omits_tags_and_single_select() {
 
     side.show_types_tab();
     pump_once();
-    let type_chips: Vec<gtk::Label> = descendants(side.inspector.upcast_ref())
-        .into_iter()
-        .filter(|w| w.is_visible() && w.has_css_class("tag-chip"))
-        .filter_map(|w| w.downcast::<gtk::Label>().ok())
-        .take(2)
-        .collect();
+    let type_chips: Vec<(gtk::Widget, gtk::Label)> =
+        descendants(side.inspector.upcast_ref())
+            .into_iter()
+            .filter(|w| w.is_visible() && w.has_css_class("tag-chip"))
+            .filter_map(|w| {
+                let lbl = w.first_child()?.downcast::<gtk::Label>().ok()?;
+                Some((w, lbl))
+            })
+            .take(2)
+            .collect();
     assert_eq!(type_chips.len(), 2);
     let type_0 = TagType::from(
         type_chips[0]
+            .1
             .label()
             .strip_suffix(':')
             .expect("type chip must end with ':'")
@@ -570,6 +575,7 @@ fn run_focus_omits_tags_and_single_select() {
     );
     let type_1 = TagType::from(
         type_chips[1]
+            .1
             .label()
             .strip_suffix(':')
             .expect("type chip must end with ':'")
@@ -577,10 +583,10 @@ fn run_focus_omits_tags_and_single_select() {
     );
     drain(&seen);
 
-    click_chip(type_chips[0].upcast_ref());
+    click_chip(&type_chips[0].0);
     pump_once();
     assert!(side.has_type_selection());
-    assert!(type_chips[0].has_css_class("tag-chip-selected"));
+    assert!(type_chips[0].0.has_css_class("tag-chip-selected"));
     let msgs = drain(&seen);
     assert!(
         !msgs.iter().any(|m| matches!(m, Msg::SetQuery(_))),
@@ -594,10 +600,10 @@ fn run_focus_omits_tags_and_single_select() {
         "{msgs:?}"
     );
 
-    click_chip(type_chips[1].upcast_ref());
+    click_chip(&type_chips[1].0);
     pump_once();
-    assert!(!type_chips[0].has_css_class("tag-chip-selected"));
-    assert!(type_chips[1].has_css_class("tag-chip-selected"));
+    assert!(!type_chips[0].0.has_css_class("tag-chip-selected"));
+    assert!(type_chips[1].0.has_css_class("tag-chip-selected"));
     let msgs = drain(&seen);
     assert!(
         !msgs.iter().any(|m| matches!(m, Msg::SetQuery(_))),
@@ -612,10 +618,10 @@ fn run_focus_omits_tags_and_single_select() {
     );
 
     side.set_focused(false);
-    click_chip(type_chips[0].upcast_ref());
+    click_chip(&type_chips[0].0);
     pump_once();
     assert!(side.has_type_selection());
-    assert!(type_chips[0].has_css_class("tag-chip-selected"));
+    assert!(type_chips[0].0.has_css_class("tag-chip-selected"));
     let msgs = drain(&seen);
     assert!(
         msgs.iter().any(|m| matches!(
@@ -1040,7 +1046,7 @@ fn run_mouse_down_stage_and_menus(db: Db) {
     assert_eq!(
         labels,
         vec![
-            "タグを編集",
+            "Labelを編集",
             "クエリ入れ替え (↑)",
             "クエリへ & 追加",
             "下ペインへ仮置き",
@@ -1073,7 +1079,11 @@ fn run_mouse_down_stage_and_menus(db: Db) {
         1,
     );
     pump_once();
-    let attached_todo = find_tag_chip(&side.inspector, "status:todo");
+    let frame = named_widget(&side.inspector, "selected-tags-frame");
+    let frame_box = frame
+        .downcast_ref::<gtk::Box>()
+        .expect("selected-tags-frame must be Box");
+    let attached_todo = find_tag_chip(frame_box, "status:todo");
     press_chip(&attached_todo);
     let msgs = drain(&seen);
     assert!(
@@ -1145,7 +1155,8 @@ fn run_mouse_down_stage_and_menus(db: Db) {
         .into_iter()
         .find(|w| {
             w.has_css_class("tag-chip")
-                && w.downcast_ref::<gtk::Label>()
+                && w.first_child()
+                    .and_then(|c| c.downcast::<gtk::Label>().ok())
                     .is_some_and(|l| l.label() == type_text)
         })
         .expect("first page type chip must exist");
@@ -1172,16 +1183,18 @@ fn run_mouse_down_stage_and_menus(db: Db) {
     );
     right_click_widget(&kind_chip);
     pump_once();
-    assert_eq!(
-        panel_button_labels(&overlay),
-        vec![
-            "クエリ入れ替え (↑)",
-            "クエリへ & 追加",
-            "下ペインへ仮置き",
-            "詳細を表示",
-            "アイテムとして表示",
-        ]
-    );
+    let mut expected_menu = Vec::new();
+    if crate::domain::tags::can_delete_library_type(&target_type) {
+        expected_menu.push("Typeを編集");
+    }
+    expected_menu.extend([
+        "クエリ入れ替え (↑)",
+        "クエリへ & 追加",
+        "下ペインへ仮置き",
+        "詳細を表示",
+        "アイテムとして表示",
+    ]);
+    assert_eq!(panel_button_labels(&overlay), expected_menu);
     click_panel_button(&overlay, "詳細を表示");
     let msgs = drain(&seen);
     assert!(

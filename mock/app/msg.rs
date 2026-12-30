@@ -9,6 +9,7 @@ use crate::browser::prefs::{
 };
 use crate::domain::prefs::ClickMode;
 use crate::domain::prefs::ClickModePrefs;
+use crate::domain::tags::VolatileDefTarget;
 use crate::focus::open_apps::{OpenAppPref, ResolvedOpenApp};
 use crate::focus::preview::FocusPreviewMode;
 use crate::inspector::{SideAddKind, TagList};
@@ -135,13 +136,20 @@ pub enum Msg {
     StartEditTag {
         tag: TypedTag,
         origin: DndOrigin,
+        label_only: bool,
     },
+    StartEditType(TagType),
     EditSelectedTag,
     CommitEditTag {
         old: TypedTag,
         new: TypedTag,
         origin: DndOrigin,
     },
+    CommitEditType {
+        old: TagType,
+        new: TagType,
+    },
+    StartFocusTitleEdit,
     TagEditError(String),
     MoreTags(TagList),
     SideAdd(SideAddKind, String),
@@ -183,6 +191,34 @@ pub enum Msg {
     ToggleFocusedStagePin,
     SetFocusPreviewMode(FocusPreviewMode),
     SetFocusTextFontSize(u16),
+    SetFocusTagViewMode(crate::focus::tag_area::model::FocusTagViewMode),
+    SetFocusTagCollapsed(bool),
+    SetFocusTagWidth(Option<i32>),
+    SetFocusStowedHeight(Option<i32>),
+    StowFocusType(TagType),
+    RestoreFocusType {
+        tag_type: TagType,
+        ordered_types: Vec<TagType>,
+        insert_before: Option<usize>,
+    },
+    ReorderFocusTypeRanks {
+        ordered_types: Vec<TagType>,
+        moving_type: TagType,
+        insert_before: usize,
+    },
+    AttachTagWithRank {
+        tag: TypedTag,
+        ordered_types: Vec<TagType>,
+        insert_before: Option<usize>,
+        stow: bool,
+    },
+    FocusTagStepSelection(isize),
+    FocusTagMoveTypeStep {
+        tag_type: TagType,
+        in_stowed: bool,
+        delta: isize,
+    },
+    DeleteSelectedFocusTag,
     StartInlineEdit,
     SaveInlineEdit,
     OpenFocusedWith(ResolvedOpenApp),
@@ -200,6 +236,11 @@ pub enum Msg {
         x: f64,
         y: f64,
     },
+    ClickEmptyCreateCard {
+        x: f64,
+        y: f64,
+    },
+    RegisterVolatileDef(VolatileDefTarget),
     CreateNewItem(CreateChoice),
     Refresh,
 }
@@ -270,9 +311,13 @@ pub(crate) fn should_auto_clear_finder(msg: &Msg) -> bool {
         | Msg::CancelDeletePreview
         | Msg::Escape
         | Msg::CreateTag(_)
+        | Msg::RegisterVolatileDef(_)
         | Msg::StartEditTag { .. }
+        | Msg::StartEditType(_)
         | Msg::EditSelectedTag
         | Msg::CommitEditTag { .. }
+        | Msg::CommitEditType { .. }
+        | Msg::StartFocusTitleEdit
         | Msg::TagEditError(_)
         | Msg::MoreTags(_)
         | Msg::SideAdd(_, _)
@@ -295,6 +340,17 @@ pub(crate) fn should_auto_clear_finder(msg: &Msg) -> bool {
         | Msg::ClearUnpinnedFinder
         | Msg::SetFocusPreviewMode(_)
         | Msg::SetFocusTextFontSize(_)
+        | Msg::SetFocusTagViewMode(_)
+        | Msg::SetFocusTagCollapsed(_)
+        | Msg::SetFocusTagWidth(_)
+        | Msg::SetFocusStowedHeight(_)
+        | Msg::StowFocusType(_)
+        | Msg::RestoreFocusType { .. }
+        | Msg::ReorderFocusTypeRanks { .. }
+        | Msg::AttachTagWithRank { .. }
+        | Msg::FocusTagStepSelection(_)
+        | Msg::FocusTagMoveTypeStep { .. }
+        | Msg::DeleteSelectedFocusTag
         | Msg::StartInlineEdit
         | Msg::SaveInlineEdit
         | Msg::OpenFocusedWith(_)
@@ -304,6 +360,7 @@ pub(crate) fn should_auto_clear_finder(msg: &Msg) -> bool {
         | Msg::OpenSettings
         | Msg::OpenFirstRun
         | Msg::OpenCreateMenu { .. }
+        | Msg::ClickEmptyCreateCard { .. }
         | Msg::CreateNewItem(_)
         | Msg::Refresh => false,
     }
@@ -349,6 +406,11 @@ pub(crate) fn blocked_by_delete_preview(msg: &Msg, in_preview: bool) -> bool {
         | Msg::CopySelection
         | Msg::SetFocusPreviewMode(_)
         | Msg::SetFocusTextFontSize(_)
+        | Msg::SetFocusTagViewMode(_)
+        | Msg::SetFocusTagCollapsed(_)
+        | Msg::SetFocusTagWidth(_)
+        | Msg::SetFocusStowedHeight(_)
+        | Msg::FocusTagStepSelection(_)
         | Msg::OpenFocusedWith(_)
         | Msg::StepFocus(_)
         | Msg::ClearUnpinnedFinder
@@ -365,9 +427,13 @@ pub(crate) fn blocked_by_delete_preview(msg: &Msg, in_preview: bool) -> bool {
         | Msg::CommitDraft
         | Msg::DeleteFocused
         | Msg::CreateTag(_)
+        | Msg::RegisterVolatileDef(_)
         | Msg::StartEditTag { .. }
+        | Msg::StartEditType(_)
         | Msg::EditSelectedTag
         | Msg::CommitEditTag { .. }
+        | Msg::CommitEditType { .. }
+        | Msg::StartFocusTitleEdit
         | Msg::SideAdd(_, _)
         | Msg::TagSelectionChanged(_)
         | Msg::TypeSelectionChanged(_)
@@ -393,7 +459,14 @@ pub(crate) fn blocked_by_delete_preview(msg: &Msg, in_preview: bool) -> bool {
         | Msg::OpenSettings
         | Msg::OpenFirstRun
         | Msg::OpenCreateMenu { .. }
+        | Msg::ClickEmptyCreateCard { .. }
         | Msg::CreateNewItem(_)
+        | Msg::StowFocusType(_)
+        | Msg::RestoreFocusType { .. }
+        | Msg::ReorderFocusTypeRanks { .. }
+        | Msg::AttachTagWithRank { .. }
+        | Msg::FocusTagMoveTypeStep { .. }
+        | Msg::DeleteSelectedFocusTag
         | Msg::StartInlineEdit
         | Msg::SaveInlineEdit
         | Msg::SetOpenAppOverride { .. }
@@ -418,6 +491,7 @@ pub(crate) fn blocked_by_focus(msg: &Msg, has_focus: bool) -> bool {
         | Msg::Dropped(_, Zone::Query)
         | Msg::Dropped(_, Zone::QueryBlock(_))
         | Msg::OpenCreateMenu { .. }
+        | Msg::ClickEmptyCreateCard { .. }
         | Msg::CreateNewItem(_) => true,
         Msg::SetQuery(_)
         | Msg::AppendQuery(_, _)
@@ -448,9 +522,13 @@ pub(crate) fn blocked_by_focus(msg: &Msg, has_focus: bool) -> bool {
         | Msg::Enter
         | Msg::Escape
         | Msg::CreateTag(_)
+        | Msg::RegisterVolatileDef(_)
         | Msg::StartEditTag { .. }
+        | Msg::StartEditType(_)
         | Msg::EditSelectedTag
         | Msg::CommitEditTag { .. }
+        | Msg::CommitEditType { .. }
+        | Msg::StartFocusTitleEdit
         | Msg::TagEditError(_)
         | Msg::MoreTags(_)
         | Msg::SideAdd(_, _)
@@ -482,6 +560,17 @@ pub(crate) fn blocked_by_focus(msg: &Msg, has_focus: bool) -> bool {
         | Msg::ToggleFocusedStagePin
         | Msg::SetFocusPreviewMode(_)
         | Msg::SetFocusTextFontSize(_)
+        | Msg::SetFocusTagViewMode(_)
+        | Msg::SetFocusTagCollapsed(_)
+        | Msg::SetFocusTagWidth(_)
+        | Msg::SetFocusStowedHeight(_)
+        | Msg::StowFocusType(_)
+        | Msg::RestoreFocusType { .. }
+        | Msg::ReorderFocusTypeRanks { .. }
+        | Msg::AttachTagWithRank { .. }
+        | Msg::FocusTagStepSelection(_)
+        | Msg::FocusTagMoveTypeStep { .. }
+        | Msg::DeleteSelectedFocusTag
         | Msg::StartInlineEdit
         | Msg::SaveInlineEdit
         | Msg::OpenFocusedWith(_)

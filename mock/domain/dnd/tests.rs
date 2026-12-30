@@ -562,7 +562,37 @@ mod drop_plan {
         assert!(plan("*:*").is_empty());
         assert!(plan("project:*").is_empty());
         assert!(plan("size:>100").is_empty());
-        assert!(plan("extension:rs").is_empty());
+        assert!(plan("extension:*").is_empty());
+        assert!(plan("size:100").is_empty());
+    }
+
+    #[test]
+    fn relocate_query_tags_are_droppable_for_add_only() {
+        let [b1] = &plan("parentdir:/tmp/dst")[..] else {
+            panic!("expected one branch");
+        };
+        assert_eq!(texts(&b1.add), ["parentdir:/tmp/dst"]);
+        assert!(b1.remove.is_empty());
+
+        let [b2] = &plan("extension:rs")[..] else {
+            panic!("expected one branch");
+        };
+        assert_eq!(texts(&b2.add), ["extension:rs"]);
+        assert!(b2.remove.is_empty());
+
+        let [b3] = &plan("parentdir:/tmp/dst & project:a")[..] else {
+            panic!("expected one branch");
+        };
+        assert_eq!(texts(&b3.add), ["parentdir:/tmp/dst", "project:a"]);
+        assert!(b3.remove.is_empty());
+
+        let [b4] = &plan("project:a - parentdir:/tmp/dst")[..] else {
+            panic!("expected one branch");
+        };
+        assert_eq!(texts(&b4.add), ["project:a"]);
+        assert!(b4.remove.is_empty());
+
+        assert!(plan("extension: :^= rs").is_empty());
     }
 
     #[test]
@@ -625,5 +655,61 @@ fn missing_and_merge_selection_ids_dedup_and_preserve_order() {
             ItemId::Stored(3),
             ItemId::Stored(4),
         ]
+    );
+}
+
+#[test]
+fn side_at_accepts_inspector_removable_tags_and_resolves_reorder_action() {
+    let todo = parse_tag("status:todo").unwrap();
+    let proj = parse_tag("project:selector").unwrap();
+    let size = parse_tag("size:100").unwrap();
+    let ordered = vec![TagType::from("project"), TagType::from("status")];
+    let zone = Zone::SideAt {
+        ordered_types: ordered.clone(),
+        insert_before: 0,
+    };
+
+    let ins_todo = Payload::Tag(todo.clone(), Origin::Inspector);
+    let ins_size = Payload::Tag(size, Origin::Inspector);
+    let lib_proj = Payload::Tag(proj, Origin::Library);
+    let ins_many = Payload::Tags(vec![todo.clone()], Origin::Inspector);
+
+    assert!(can_accept_drop(&ins_todo, &zone, true));
+    assert!(can_accept_drop(&ins_many, &zone, true));
+    assert!(!can_accept_drop(&ins_todo, &zone, false));
+    assert!(!can_accept_drop(&ins_size, &zone, true));
+    assert!(!can_accept_drop(&lib_proj, &zone, true));
+
+    let res = resolve_drop(ins_todo, &zone, QueryFunc::Id, |_| None).unwrap();
+    assert_eq!(
+        res.action,
+        DropAction::UntagAndReorderType {
+            tags: vec![todo],
+            ordered_types: ordered,
+            insert_before: 0,
+        }
+    );
+    assert!(!super::should_auto_clear_finder_drop(&zone));
+
+    let done = parse_tag("status:done").unwrap();
+    let ordered_tags = vec![done, parse_tag("status:todo").unwrap()];
+    let tag_zone = Zone::SideTagAt {
+        ordered_tags: ordered_tags.clone(),
+        insert_before: 0,
+    };
+    let ins_todo2 =
+        Payload::Tag(parse_tag("status:todo").unwrap(), Origin::Inspector);
+    assert!(can_accept_drop(&ins_todo2, &tag_zone, true));
+    assert!(!can_accept_drop(&ins_todo2, &tag_zone, false));
+    assert!(!super::should_auto_clear_finder_drop(&tag_zone));
+    let res_tag =
+        resolve_drop(ins_todo2, &tag_zone, QueryFunc::Id, |_| None).unwrap();
+    assert_eq!(
+        res_tag.action,
+        DropAction::UntagAndReorderTag {
+            tags: vec![parse_tag("status:todo").unwrap()],
+            ordered_tags,
+            insert_before: 0,
+        }
     );
 }

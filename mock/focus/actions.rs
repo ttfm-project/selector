@@ -1,3 +1,6 @@
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
 use relm4::gtk;
 use relm4::gtk::prelude::*;
 use ttfm::Item;
@@ -9,7 +12,7 @@ use super::open_apps::{
 use super::preview::Editability;
 use super::FocusOverlay;
 use crate::app::Msg;
-use crate::kit::{arrow_down_icon, arrow_up_icon, Tx};
+use crate::kit::{arrow_down_icon, arrow_up_icon, clear, Tx};
 
 #[derive(Clone, Copy)]
 enum ActionIcon {
@@ -234,7 +237,71 @@ fn build_more_menu_item(
     btn
 }
 
+pub(super) struct ActionsBar {
+    pub(super) root: gtk::Box,
+    candidates: Vec<ActionEntry>,
+    measured: Vec<(usize, i32, u8)>,
+    close_slot: gtk::Box,
+    close_w: i32,
+    more_slot: gtk::Box,
+    more_w: i32,
+    has_delete: bool,
+    spacing: i32,
+    overflow_items: Rc<RefCell<Vec<(ActionIcon, &'static str, Msg)>>>,
+    last_avail: Cell<i32>,
+}
+
+impl ActionsBar {
+    pub(super) fn reflow(&self, available_width: i32) -> bool {
+        let avail = available_width.max(120);
+        if self.last_avail.get() == avail {
+            return false;
+        }
+        self.last_avail.set(avail);
+        let initial_fixed = if self.has_delete {
+            self.close_w + self.spacing + self.more_w
+        } else {
+            self.close_w
+        };
+        let mut overflowed = select_overflow_indices(
+            avail,
+            initial_fixed,
+            self.spacing,
+            &self.measured,
+        );
+        if !self.has_delete && !overflowed.is_empty() {
+            overflowed = select_overflow_indices(
+                avail,
+                self.close_w + self.spacing + self.more_w,
+                self.spacing,
+                &self.measured,
+            );
+        }
+        let mut overflow_next = Vec::new();
+        clear(&self.root);
+        for (idx, entry) in self.candidates.iter().enumerate() {
+            if overflowed.contains(&idx) {
+                overflow_next.push((
+                    entry.icon,
+                    entry.label,
+                    entry.msg.clone(),
+                ));
+            } else {
+                self.root.append(&entry.slot);
+            }
+        }
+        self.root.append(&self.close_slot);
+        let show_more = self.has_delete || !overflow_next.is_empty();
+        *self.overflow_items.borrow_mut() = overflow_next;
+        if show_more {
+            self.root.append(&self.more_slot);
+        }
+        true
+    }
+}
+
 impl FocusOverlay {
+    #[cfg(test)]
     pub(super) fn build_actions_row(
         &self,
         focused: &[Item],
@@ -244,6 +311,27 @@ impl FocusOverlay {
         editability: &Editability,
         available_width: i32,
     ) -> gtk::Box {
+        self.build_dynamic_actions_row(
+            focused,
+            stage_pin,
+            preview,
+            editing,
+            editability,
+            available_width,
+        )
+        .root
+        .clone()
+    }
+
+    pub(super) fn build_dynamic_actions_row(
+        &self,
+        focused: &[Item],
+        stage_pin: Option<bool>,
+        preview: bool,
+        editing: bool,
+        editability: &Editability,
+        available_width: i32,
+    ) -> Rc<ActionsBar> {
         let tx = &self.shell.tx;
         let spacing = 10;
         let actions = gtk::Box::new(gtk::Orientation::Horizontal, spacing);
@@ -258,6 +346,24 @@ impl FocusOverlay {
                 continue;
             }
             match action {
+                FocusAction::RegisterDef(target) => {
+                    let msg = Msg::RegisterVolatileDef(target);
+                    let b = action_button_with_icon(
+                        "list-add-symbolic",
+                        "登録",
+                        tx,
+                        msg.clone(),
+                    );
+                    b.set_widget_name("focus-register-def-btn");
+                    b.set_tooltip_text(Some("この定義をデータベースへ登録"));
+                    candidates.push(ActionEntry {
+                        slot: with_hotkey_slot(b.upcast(), &[]),
+                        icon: ActionIcon::Theme("list-add-symbolic"),
+                        label: "登録",
+                        msg,
+                        priority: 4,
+                    });
+                }
                 FocusAction::QueryReplace(q) => {
                     let b = build_action_button(
                         ActionIcon::ArrowUp,
@@ -419,79 +525,67 @@ impl FocusOverlay {
                 (idx, w, entry.priority)
             })
             .collect();
-        let initial_fixed = if has_delete {
-            close_w + spacing + more_w
-        } else {
-            close_w
-        };
-        let mut overflowed = select_overflow_indices(
-            available_width,
-            initial_fixed,
-            spacing,
-            &measured,
-        );
-        if !has_delete && !overflowed.is_empty() {
-            overflowed = select_overflow_indices(
-                available_width,
-                close_w + spacing + more_w,
-                spacing,
-                &measured,
-            );
-        }
-
-        let mut overflow_items = Vec::new();
-        for (idx, entry) in candidates.into_iter().enumerate() {
-            if overflowed.contains(&idx) {
-                overflow_items.push((entry.icon, entry.label, entry.msg));
-            } else {
-                actions.append(&entry.slot);
+        let overflow_items: Rc<RefCell<Vec<(ActionIcon, &'static str, Msg)>>> =
+            Rc::default();
+        let panel = self.shell.panel.clone();
+        let tx_menu = tx.clone();
+        let items_ref = overflow_items.clone();
+        more_btn.connect_clicked(move |btn| {
+            let overflow_now = items_ref.borrow();
+            if !has_delete && overflow_now.is_empty() {
+                return;
             }
-        }
-        actions.append(&close_slot);
-
-        if has_delete || !overflow_items.is_empty() {
-            let panel = self.shell.panel.clone();
-            let tx_menu = tx.clone();
-            more_btn.connect_clicked(move |btn| {
-                let menu = gtk::Box::new(gtk::Orientation::Vertical, 2);
-                menu.set_widget_name("focus-more-actions-menu");
-                menu.set_margin_top(4);
-                menu.set_margin_bottom(4);
-                menu.set_margin_start(4);
-                menu.set_margin_end(4);
-                for (icon, label, msg) in &overflow_items {
-                    menu.append(&build_more_menu_item(
-                        *icon,
-                        label,
-                        None,
-                        None,
-                        &panel,
-                        &tx_menu,
-                        msg.clone(),
-                    ));
-                }
-                if !overflow_items.is_empty() && has_delete {
-                    let sep = gtk::Separator::new(gtk::Orientation::Horizontal);
-                    sep.add_css_class("focus-open-apps-sep");
-                    sep.set_margin_top(2);
-                    sep.set_margin_bottom(2);
-                    menu.append(&sep);
-                }
-                if has_delete {
-                    menu.append(&build_more_menu_item(
-                        ActionIcon::Theme("user-trash-symbolic"),
-                        "削除",
-                        Some("Del"),
-                        Some("focus-delete-menu-btn"),
-                        &panel,
-                        &tx_menu,
-                        Msg::DeleteFocused,
-                    ));
-                }
-                panel.open(btn, 0.0, f64::from(btn.height()), &menu);
-            });
-            actions.append(&more_slot);
-        }
-        actions
+            let menu = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            menu.set_widget_name("focus-more-actions-menu");
+            menu.set_margin_top(4);
+            menu.set_margin_bottom(4);
+            menu.set_margin_start(4);
+            menu.set_margin_end(4);
+            for (icon, label, msg) in overflow_now.iter() {
+                menu.append(&build_more_menu_item(
+                    *icon,
+                    label,
+                    None,
+                    None,
+                    &panel,
+                    &tx_menu,
+                    msg.clone(),
+                ));
+            }
+            if !overflow_now.is_empty() && has_delete {
+                let sep = gtk::Separator::new(gtk::Orientation::Horizontal);
+                sep.add_css_class("focus-open-apps-sep");
+                sep.set_margin_top(2);
+                sep.set_margin_bottom(2);
+                menu.append(&sep);
+            }
+            if has_delete {
+                menu.append(&build_more_menu_item(
+                    ActionIcon::Theme("user-trash-symbolic"),
+                    "削除",
+                    Some("Del"),
+                    Some("focus-delete-menu-btn"),
+                    &panel,
+                    &tx_menu,
+                    Msg::DeleteFocused,
+                ));
+            }
+            panel.open(btn, 0.0, f64::from(btn.height()), &menu);
+        });
+        let bar = Rc::new(ActionsBar {
+            root: actions,
+            candidates,
+            measured,
+            close_slot,
+            close_w,
+            more_slot,
+            more_w,
+            has_delete,
+            spacing,
+            overflow_items,
+            last_avail: Cell::new(-1),
+        });
+        bar.reflow(available_width);
+        bar
     }
 }

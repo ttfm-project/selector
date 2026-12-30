@@ -87,7 +87,9 @@ pub(crate) enum RefreshPlan {
 
 pub(crate) fn classify_refresh(msg: &Msg) -> RefreshPlan {
     match msg {
-        Msg::ClearUnpinnedFinder => RefreshPlan::None,
+        Msg::ClearUnpinnedFinder | Msg::FocusTagStepSelection(_) => {
+            RefreshPlan::None
+        }
         Msg::StageTempItems(_)
         | Msg::StageTempTags(_)
         | Msg::StageTempTypes(_) => RefreshPlan::StageOnly,
@@ -109,6 +111,8 @@ pub struct App {
     status: gtk::Label,
     pub(crate) query: QueryBar,
     pub(crate) items: Vec<Item>,
+    items_dirty: bool,
+    empty_create_cache: Option<(String, Option<std::path::PathBuf>, bool)>,
     has_more: bool,
     loaded_query: Option<LoadedQuery>,
     pub(crate) focus: Vec<ItemId>,
@@ -118,10 +122,10 @@ pub struct App {
     list_view: bool,
     pub(crate) staged: StageShelf,
     pub(crate) favorites: FavoritesStore,
-    ui_prefs: UiPrefsStore,
+    pub(crate) ui_prefs: UiPrefsStore,
     drafts: DraftStore,
     missing: Option<TypedTag>,
-    tags_epoch: u64,
+    pub(crate) tags_epoch: u64,
     settings: Settings,
     delete_preview: Option<DeletePreview>,
     pub(crate) all_selection: AllSelection,
@@ -255,7 +259,15 @@ impl App {
                 Ok(())
             }
             Msg::Enter | Msg::OpenFocused => self.open_focused(),
-            Msg::DeleteFocused => self.delete(&self.focus.clone()),
+            Msg::DeleteFocused => {
+                if self.card_tag_area_active()
+                    && self.list.focus.tag_area.selected_tag().is_some()
+                {
+                    self.delete_selected_focus_tag()
+                } else {
+                    self.delete(&self.focus.clone())
+                }
+            }
             Msg::ConfirmDeletePreview => self.confirm_delete_preview(),
             Msg::CancelDeletePreview => self.cancel_delete_preview(),
             Msg::ToggleTrash => {
@@ -265,16 +277,59 @@ impl App {
                 self.enter_item_delete_mode()
             }
             Msg::CreateTag(tag) => self.create_tag(tag),
-            Msg::StartEditTag { tag, origin } => {
-                self.side.start_inline_edit(&tag, origin);
+            Msg::StartEditTag {
+                tag,
+                origin,
+                label_only,
+            } => {
+                if crate::operations::path_card::is_relocate_tag(
+                    &tag.tag_type(),
+                ) {
+                    self.edit_path_tag(&tag, origin)
+                } else {
+                    self.side.start_inline_edit(&tag, origin, label_only);
+                    Ok(())
+                }
+            }
+            Msg::StartEditType(tag_type) => {
+                self.side.start_type_inline_edit(&tag_type);
                 Ok(())
             }
             Msg::EditSelectedTag => {
+                if self.card_tag_area_active()
+                    && self.list.focus.tag_area.selected_tag().is_some()
+                {
+                    self.list.focus.tag_area.start_edit_selected();
+                    return Ok(());
+                }
+                if let Some((tag, origin)) =
+                    self.side.selected_single_tag_for_edit()
+                {
+                    if crate::operations::path_card::is_relocate_tag(
+                        &tag.tag_type(),
+                    ) {
+                        return self.edit_path_tag(&tag, origin);
+                    }
+                }
                 self.side.start_edit_selected_tag();
                 Ok(())
             }
             Msg::CommitEditTag { old, new, origin } => {
                 self.replace_tag(old, new, origin)
+            }
+            Msg::CommitEditType { old, new } => self.replace_type(old, new),
+            Msg::StartFocusTitleEdit => {
+                if !self.has_focus() {
+                    let ids = self.resolve_selected_item_ids()?;
+                    if let [only] = ids.as_slice() {
+                        self.focus_on(vec![*only]);
+                        self.refresh();
+                        self.list.start_focus_title_edit();
+                    }
+                } else {
+                    self.list.start_focus_title_edit();
+                }
+                Ok(())
             }
             Msg::TagEditError(err) => Err(err),
             Msg::MoreTags(list) => {
@@ -414,6 +469,74 @@ impl App {
             Msg::SetFocusTextFontSize(size) => {
                 self.ui_prefs.set_focus_text_font_size(size)
             }
+            Msg::SetFocusTagViewMode(mode) => {
+                self.ui_prefs.set_focus_tag_view_mode(mode)
+            }
+            Msg::SetFocusTagCollapsed(collapsed) => {
+                self.ui_prefs.set_focus_tag_collapsed(collapsed)
+            }
+            Msg::SetFocusTagWidth(width) => {
+                self.ui_prefs.set_focus_tag_width(width)
+            }
+            Msg::SetFocusStowedHeight(height) => {
+                self.ui_prefs.set_focus_stowed_height(height)
+            }
+            Msg::StowFocusType(tag_type) => self.stow_focus_type(tag_type),
+            Msg::RestoreFocusType {
+                tag_type,
+                ordered_types,
+                insert_before,
+            } => {
+                self.restore_focus_type(tag_type, &ordered_types, insert_before)
+            }
+            Msg::ReorderFocusTypeRanks {
+                ordered_types,
+                moving_type,
+                insert_before,
+            } => self.reorder_type_ranks_for(
+                &ordered_types,
+                &moving_type,
+                insert_before,
+            ),
+            Msg::AttachTagWithRank {
+                tag,
+                ordered_types,
+                insert_before,
+                stow,
+            } => self.attach_tag_with_rank(
+                tag,
+                &ordered_types,
+                insert_before,
+                stow,
+            ),
+            Msg::FocusTagStepSelection(delta) => {
+                if self.card_tag_area_active() {
+                    self.list.focus.tag_area.step_selection(delta);
+                }
+                Ok(())
+            }
+            Msg::FocusTagMoveTypeStep {
+                tag_type,
+                in_stowed,
+                delta,
+            } => {
+                let ordered =
+                    self.list.focus.tag_area.ordered_types_in(in_stowed);
+                if let Some(pos) = ordered.iter().position(|t| t == &tag_type) {
+                    let insert_before = if delta < 0 && pos > 0 {
+                        Some(pos - 1)
+                    } else if delta > 0 && pos + 1 < ordered.len() {
+                        Some(pos + 2)
+                    } else {
+                        None
+                    };
+                    if let Some(idx) = insert_before {
+                        self.reorder_type_ranks_for(&ordered, &tag_type, idx)?;
+                    }
+                }
+                Ok(())
+            }
+            Msg::DeleteSelectedFocusTag => self.delete_selected_focus_tag(),
             Msg::StartInlineEdit => self.start_inline_edit(),
             Msg::SaveInlineEdit => self.save_inline_edit(),
             Msg::OpenFocusedWith(target) => self.open_focused_with(target),
@@ -429,6 +552,12 @@ impl App {
             Msg::OpenSettings => self.open_settings(),
             Msg::OpenFirstRun => self.open_first_run(),
             Msg::OpenCreateMenu { x, y } => self.open_create_menu(x, y),
+            Msg::ClickEmptyCreateCard { x, y } => {
+                self.click_empty_create_card(x, y)
+            }
+            Msg::RegisterVolatileDef(target) => {
+                self.register_volatile_def(target)
+            }
             Msg::CreateNewItem(choice) => self.create_new_item(choice),
             Msg::Refresh => Ok(()),
         }
@@ -483,6 +612,18 @@ impl App {
             }
             return self.cancel_delete_preview();
         }
+        if self.card_tag_area_active() {
+            if self.list.focus.tag_area.is_editing() {
+                self.list.focus.tag_area.cancel_inline_edit();
+                return Ok(());
+            }
+            if self.list.focus.tag_area.clear_filter_if_nonempty() {
+                return Ok(());
+            }
+            if self.list.focus.tag_area.clear_selection() {
+                return Ok(());
+            }
+        }
         let has_sel =
             self.side.has_tag_selection() || self.side.has_type_selection();
         if !self.has_focus() && has_sel {
@@ -530,6 +671,21 @@ impl App {
         model
     }
 
+    #[cfg(test)]
+    pub(crate) fn new_for_test_with_titlebar(
+        db: Rc<Db>,
+        home: &std::path::Path,
+    ) -> Self {
+        let window = gtk::ApplicationWindow::builder().build();
+        window.set_default_size(1200, 780);
+        let (tx, _rx) = relm4::channel::<Msg>();
+        let started = startup::startup_in(Ok(home.to_path_buf()));
+        let mut model = Self::build_app(db, window, tx, started, true);
+        model.reload().expect("test app reload must succeed");
+        model.refresh();
+        model
+    }
+
     fn build_app(
         db: Rc<Db>,
         window: gtk::ApplicationWindow,
@@ -547,6 +703,7 @@ impl App {
         let catalog: Rc<dyn TagCatalog> = db.clone();
         let completer: Rc<dyn QueryCompleter> = db.clone();
         let list = Items::new(&shell, catalog.clone());
+        list.set_focus_tag_completer(completer.clone());
         let side = Side::new(&shell, catalog, completer.clone());
         let bar = Bar::new(&shell, completer.clone());
         let stage = StagePane::new(&shell);
@@ -636,6 +793,8 @@ impl App {
             status,
             query,
             items: Vec::new(),
+            items_dirty: false,
+            empty_create_cache: None,
             has_more: false,
             loaded_query: None,
             focus: Vec::new(),
@@ -694,6 +853,7 @@ impl SimpleComponent for App {
         if let Err(err) = decay_rank_boosts(&model.db, now_unix_secs()) {
             model.note(err);
         }
+        let _ = model.db.ensure_rank_boost_replace_strategy();
         if let Err(message) = model.reload() {
             model.note(message);
         }
@@ -741,6 +901,224 @@ impl App {
         self.list
             .set_list_column_widths(&self.ui_prefs.data.list_column_widths);
         self.list.set_favorites(&self.favorites);
+        self.list.sync_focus_tag_prefs(
+            self.ui_prefs.data.focus_tag_view_mode,
+            self.ui_prefs.data.focus_tag_collapsed,
+            self.ui_prefs.data.focus_tag_width,
+            self.ui_prefs.data.focus_stowed_height,
+            self.current_stowed_overrides(),
+        );
+    }
+
+    pub(crate) fn card_tag_area_active(&self) -> bool {
+        self.has_focus() && self.focus_preview_mode != FocusPreviewMode::Large
+    }
+
+    fn current_stowed_overrides(
+        &self,
+    ) -> crate::focus::tag_area::model::StowedOverrides {
+        crate::focus::tag_area::model::StowedOverrides {
+            added: self.ui_prefs.data.focus_stowed_added.clone(),
+            removed: self.ui_prefs.data.focus_stowed_removed.clone(),
+        }
+    }
+
+    pub(crate) fn apply_type_rank_reorder(
+        &self,
+        ordered_types: &[ttfm::TagType],
+        moving_type: &ttfm::TagType,
+        insert_before: usize,
+    ) -> Result<Vec<ttfm::TagType>, String> {
+        let ordered: Vec<(String, i64)> = ordered_types
+            .iter()
+            .map(|ty| (ty.to_string(), self.db.type_rank(ty)))
+            .collect();
+        let Some(updates) =
+            crate::domain::rank_adjust::compute_type_reorder_ranks(
+                &ordered,
+                moving_type.as_str(),
+                insert_before,
+            )
+        else {
+            return Ok(Vec::new());
+        };
+        let typed: Vec<(ttfm::TagType, i64)> = updates
+            .into_iter()
+            .map(|(name, rank)| (ttfm::TagType::from(name.as_str()), rank))
+            .collect();
+        self.db
+            .set_type_ranks(&typed)
+            .map_err(|e| format!("Type ランクを更新できません: {e}"))?;
+        Ok(typed.into_iter().map(|(ty, _)| ty).collect())
+    }
+
+    fn finish_type_rank_change(
+        &mut self,
+        updated_types: &[ttfm::TagType],
+    ) -> Outcome {
+        let focusing_type_item = self
+            .focus_items
+            .iter()
+            .any(|i| i.item_kind == ttfm::ItemKind::Type);
+        if focusing_type_item {
+            return self.reload();
+        }
+        if !self.side.refresh_type_order(updated_types) {
+            self.tags_epoch += 1;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn apply_tag_rank_reorder(
+        &self,
+        ordered_tags: &[TypedTag],
+        moving_tag: &TypedTag,
+        insert_before: usize,
+    ) -> Result<bool, String> {
+        let ordered: Vec<(String, i64)> = ordered_tags
+            .iter()
+            .map(|tag| (tag.to_string(), self.db.tag_rank(tag).unwrap_or(0)))
+            .collect();
+        let moving_key = moving_tag.to_string();
+        let Some(updates) =
+            crate::domain::rank_adjust::compute_type_reorder_ranks(
+                &ordered,
+                &moving_key,
+                insert_before,
+            )
+        else {
+            return Ok(false);
+        };
+        let mut typed = Vec::with_capacity(updates.len());
+        for (key, rank) in updates {
+            if let Some(tag) = ordered_tags
+                .iter()
+                .find(|t| t.to_string() == key)
+                .cloned()
+                .or_else(|| (key == moving_key).then(|| moving_tag.clone()))
+            {
+                typed.push((tag, rank));
+            }
+        }
+        self.db
+            .set_tag_ranks(&typed)
+            .map_err(|e| format!("タグランクを更新できません: {e}"))?;
+        Ok(true)
+    }
+
+    pub(crate) fn reorder_type_ranks_for(
+        &mut self,
+        ordered_types: &[ttfm::TagType],
+        moving_type: &ttfm::TagType,
+        insert_before: usize,
+    ) -> Outcome {
+        let updated = self.apply_type_rank_reorder(
+            ordered_types,
+            moving_type,
+            insert_before,
+        )?;
+        if !updated.is_empty() {
+            self.finish_type_rank_change(&updated)?;
+        }
+        Ok(())
+    }
+
+    fn stow_focus_type(&mut self, tag_type: ttfm::TagType) -> Outcome {
+        let mut stowed = self.current_stowed_overrides();
+        stowed.set_stowed(tag_type.as_str(), true);
+        self.ui_prefs
+            .set_focus_stowed_overrides(stowed.added, stowed.removed)?;
+        let next_rank = self
+            .db
+            .type_rank(&tag_type)
+            .saturating_sub(crate::domain::rank_adjust::RANK_UNIT);
+        self.db
+            .set_type_ranks(&[(tag_type.clone(), next_rank)])
+            .map_err(|e| format!("Type ランクを更新できません: {e}"))?;
+        self.finish_type_rank_change(&[tag_type])
+    }
+
+    fn restore_focus_type(
+        &mut self,
+        tag_type: ttfm::TagType,
+        ordered_types: &[ttfm::TagType],
+        insert_before: Option<usize>,
+    ) -> Outcome {
+        let mut stowed = self.current_stowed_overrides();
+        stowed.set_stowed(tag_type.as_str(), false);
+        self.ui_prefs
+            .set_focus_stowed_overrides(stowed.added, stowed.removed)?;
+        if let Some(idx) = insert_before {
+            if !ordered_types.is_empty() {
+                let updated = self.apply_type_rank_reorder(
+                    ordered_types,
+                    &tag_type,
+                    idx,
+                )?;
+                return self.finish_type_rank_change(&updated);
+            }
+        }
+        let next_rank = self
+            .db
+            .type_rank(&tag_type)
+            .saturating_add(crate::domain::rank_adjust::RANK_UNIT);
+        self.db
+            .set_type_ranks(&[(tag_type.clone(), next_rank)])
+            .map_err(|e| format!("Type ランクを更新できません: {e}"))?;
+        self.finish_type_rank_change(&[tag_type])
+    }
+
+    fn attach_tag_with_rank(
+        &mut self,
+        tag: TypedTag,
+        ordered_types: &[ttfm::TagType],
+        insert_before: Option<usize>,
+        stow: bool,
+    ) -> Outcome {
+        let targets = self.inspector_targets();
+        let key = format!("{}:{}", tag.tag_type(), tag.label.as_str());
+        let outcome = self.attach_without_reload(&targets, tag.clone())?;
+        if stow {
+            let mut stowed = self.current_stowed_overrides();
+            stowed.set_stowed(tag.tag_type().as_str(), true);
+            self.ui_prefs
+                .set_focus_stowed_overrides(stowed.added, stowed.removed)?;
+        }
+        let updated_types = match insert_before {
+            Some(idx) if !ordered_types.is_empty() => self
+                .apply_type_rank_reorder(ordered_types, &tag.tag_type(), idx)?,
+            _ => Vec::new(),
+        };
+        if outcome.changed || !updated_types.is_empty() {
+            let in_place_ok = updated_types.is_empty()
+                || self.side.refresh_type_order(&updated_types);
+            let bump_tags = outcome.library_changed || !in_place_ok;
+            if self.can_reload_focus_only(outcome.may_have_deleted_items) {
+                self.reload_focus_only(bump_tags)?;
+            } else {
+                self.reload_inner(bump_tags)?;
+            }
+            if outcome.may_have_deleted_items {
+                self.drop_missing_staged_items()?;
+            }
+        }
+        self.list.focus.tag_area.flash_and_scroll(key);
+        Ok(())
+    }
+
+    fn delete_selected_focus_tag(&mut self) -> Outcome {
+        if !self.card_tag_area_active() {
+            return Ok(());
+        }
+        let Some(tag) = self.list.focus.tag_area.selected_tag() else {
+            return Ok(());
+        };
+        if !crate::domain::tags::can_untag(&tag.tag_type()) {
+            return Ok(());
+        }
+        self.remove_tags(&[tag])?;
+        self.list.focus.tag_area.clear_selection();
+        Ok(())
     }
 
     pub(super) fn sync_mode_flags(&self, has_focus: bool, in_preview: bool) {
@@ -753,6 +1131,13 @@ impl App {
     }
 
     pub(crate) fn refresh(&mut self) {
+        if !self.has_focus()
+            && self.items_dirty
+            && self.delete_preview.is_none()
+        {
+            let _ =
+                self.search(self.items.len().max(crate::domain::db::PAGE_SIZE));
+        }
         self.prune_stale_all_selection();
         let has_focus = self.has_focus();
         let in_preview = self.delete_preview.is_some();
@@ -811,6 +1196,9 @@ impl App {
             &focus_type_props,
             self.missing.clone(),
         );
+        let show_empty_create =
+            self.items.is_empty() && self.can_create_for_current_query_cached();
+        self.list.set_empty_create_visible(show_empty_create);
         let was_focused = self.side.is_focused();
         if has_focus && !was_focused {
             self.selected_tags.clear();
@@ -826,7 +1214,34 @@ impl App {
             }
         }
         let targets = self.inspector_targets();
-        let tags = self.target_tags(&targets);
+        let target_items = self.found(&targets);
+        let (inspector_title, can_edit_title) = match target_items.as_slice() {
+            [only] => (
+                Some(crate::domain::tags::item_title(only)),
+                only.id.is_stored(),
+            ),
+            [first, rest @ ..] => (
+                Some(format!(
+                    "{} 他 {} 件",
+                    crate::domain::tags::item_title(first),
+                    rest.len()
+                )),
+                false,
+            ),
+            [] => (None, false),
+        };
+        self.side
+            .set_inspector_title(inspector_title, can_edit_title);
+        let tags = Self::target_tags_from(&target_items);
+        let card_drawer_active = self.card_tag_area_active();
+        let can_mutate = !in_preview && !targets.is_empty();
+        self.list.sync_focus_tag_area(
+            &tags,
+            targets.len(),
+            in_preview,
+            can_mutate,
+        );
+        self.side.set_card_tag_area_active(card_drawer_active);
         self.side
             .show_inspector(targets.len(), tags, self.tags_epoch);
         self.side.set_trash_active(in_preview);

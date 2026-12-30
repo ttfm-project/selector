@@ -57,6 +57,8 @@ use paging::{
     step_page_check_wait,
 };
 #[cfg(test)]
+pub(crate) use state::def_drag_item;
+#[cfg(test)]
 use state::HANDLE;
 use state::{Shared, TrackKind};
 use thumb_view::ThumbController;
@@ -95,6 +97,7 @@ pub struct Items {
     preview_confirm: gtk::Button,
     preview_detail: gtk::Label,
     create: gtk::Button,
+    empty_create_card: gtk::Button,
     missing: Rc<RefCell<Option<TypedTag>>>,
     delete_preview_shown: Cell<bool>,
     pub focus: FocusOverlay,
@@ -108,7 +111,7 @@ impl Items {
         let thumbs = ThumbController::new();
         let shared = Rc::new(Shared {
             shell: shell.clone(),
-            catalog,
+            catalog: catalog.clone(),
             store,
             selection: selection.clone(),
             trash_mode: Cell::new(false),
@@ -238,7 +241,38 @@ impl Items {
         let overlay = gtk::Overlay::new();
         overlay.set_vexpand(true);
         overlay.set_child(Some(&stack));
-        let focus = FocusOverlay::new(&overlay, shell);
+        let empty_create_card = gtk::Button::new();
+        empty_create_card.set_widget_name("empty-create-card");
+        empty_create_card.add_css_class("item-card");
+        empty_create_card.add_css_class("empty-create-card");
+        empty_create_card.set_halign(gtk::Align::Start);
+        empty_create_card.set_valign(gtk::Align::Start);
+        empty_create_card.set_visible(false);
+        empty_create_card.set_tooltip_text(Some("クリックして新規作成"));
+        let empty_icon = gtk::Image::from_icon_name("document-new-symbolic");
+        empty_icon.set_pixel_size(48);
+        empty_icon.set_halign(gtk::Align::Center);
+        empty_icon.set_valign(gtk::Align::Center);
+        empty_create_card.set_child(Some(&empty_icon));
+        let (empty_tx, empty_stack) = (tx.clone(), stack.downgrade());
+        empty_create_card.connect_clicked(move |btn| {
+            let (x, y) = empty_stack
+                .upgrade()
+                .and_then(|st| {
+                    btn.compute_point(
+                        &st,
+                        &gtk::graphene::Point::new(
+                            btn.width() as f32 / 2.0,
+                            btn.height() as f32 / 2.0,
+                        ),
+                    )
+                    .map(|p| (f64::from(p.x()), f64::from(p.y())))
+                })
+                .unwrap_or((78.0, 132.0));
+            empty_tx.emit(Msg::ClickEmptyCreateCard { x, y });
+        });
+        overlay.add_overlay(&empty_create_card);
+        let focus = FocusOverlay::new(&overlay, shell, catalog);
         watch_pane_resize(&overlay, &grid, &column, &shared);
         let shift_cursor =
             TrashShiftCursor::new(&stack, &grid, &column, &shared);
@@ -276,6 +310,7 @@ impl Items {
             preview_confirm,
             preview_detail,
             create,
+            empty_create_card,
             missing,
             delete_preview_shown: Cell::new(false),
             focus,
@@ -328,6 +363,10 @@ impl Items {
             &self.shared.list_columns.borrow(),
             self.shared.thumb_text_font_size.get(),
         );
+    }
+
+    pub fn set_empty_create_visible(&self, visible: bool) {
+        self.empty_create_card.set_visible(visible);
     }
 
     pub fn set_all_selection_count(&self, count: Option<usize>) {
@@ -525,6 +564,41 @@ impl Items {
         self.focus.set_focus_text_font_size(size);
     }
 
+    pub fn set_focus_tag_completer(
+        &self,
+        completer: Rc<dyn crate::domain::QueryCompleter>,
+    ) {
+        self.focus.set_tag_area_completer(completer);
+    }
+
+    pub fn sync_focus_tag_prefs(
+        &self,
+        view_mode: crate::focus::tag_area::model::FocusTagViewMode,
+        collapsed: bool,
+        manual_width: Option<i32>,
+        manual_stowed_height: Option<i32>,
+        stowed_overrides: crate::focus::tag_area::model::StowedOverrides,
+    ) {
+        self.focus.sync_tag_area_prefs(
+            view_mode,
+            collapsed,
+            manual_width,
+            manual_stowed_height,
+            stowed_overrides,
+        );
+    }
+
+    pub fn sync_focus_tag_area(
+        &self,
+        tags: &[(TypedTag, usize)],
+        target_count: usize,
+        readonly: bool,
+        can_mutate: bool,
+    ) {
+        self.focus
+            .sync_tag_area_tags(tags, target_count, readonly, can_mutate);
+    }
+
     pub fn set_open_app_overrides(
         &self,
         overrides: &BTreeMap<String, OpenAppPref>,
@@ -644,5 +718,9 @@ impl Items {
                 .set_label(&format!("＋ タグ '{tag}' を作成する"));
         }
         self.missing.replace(missing);
+    }
+
+    pub fn start_focus_title_edit(&self) -> bool {
+        self.focus.start_title_edit()
     }
 }

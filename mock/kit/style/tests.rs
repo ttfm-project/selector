@@ -896,5 +896,23 @@ fn mock_css_parses_cleanly_and_styles_left_pane_header_bar() {
         ".side-preview-readonly .side-group-type-chip.tag-chip-forbidden:hover"
     ));
     assert!(MOCK_CSS.contains("button.side-group-more-btn"));
+    assert!(MOCK_CSS.contains(".path-card"));
+    assert!(MOCK_CSS.contains(".path-choice-row"));
+    assert!(MOCK_CSS.contains("button.path-check-jump-btn"));
+    assert!(MOCK_CSS.contains(".path-card button.toggle.decal-type-toggle"));
+    let linked_icon = rule_body(
+        MOCK_CSS,
+        ".fc-collapsed-tab:hover .fc-strip-tag-icon,\n\
+         .fc-toggle-strip:hover .fc-strip-tag-icon,\n\
+         .fc-toggle-strip.fc-strip-linked-hover .fc-strip-tag-icon",
+    );
+    assert!(linked_icon.contains("opacity: 1.0"), "{linked_icon}");
+    let linked_chevron = rule_body(
+        MOCK_CSS,
+        ".fc-collapsed-tab:hover .fc-strip-chevron,\n\
+         .fc-toggle-strip:hover .fc-strip-chevron,\n\
+         .fc-toggle-strip.fc-strip-linked-hover .fc-strip-chevron",
+    );
+    assert!(linked_chevron.contains("opacity: 0.50"), "{linked_chevron}");
     crate::on_gtk_thread(assert_css_parses);
 }

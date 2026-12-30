@@ -1,7 +1,8 @@
 use ttfm::autocomplete::{
     fetch_operator_candidates, parse_ttql_context, tokenize_query, TtqlRole,
 };
-use ttfm::query::parse_nowarn;
+use ttfm::query::{parse_nowarn, AggregationNode, Operand};
+use ttfm::types::{SType, TagType};
 use ttfm::QueryNode;
 
 use super::STAR_QUERY;
@@ -137,12 +138,93 @@ pub fn operators() -> Vec<String> {
     fetch_operator_candidates(&parse_ttql_context("a:1 ", TtqlRole::Search))
 }
 
+fn validate_path_value(tag_type: &TagType, raw: &str) -> Result<(), String> {
+    if !matches!(tag_type, TagType::Base(SType::Path | SType::Parentdir)) {
+        return Ok(());
+    }
+    if raw.is_empty()
+        || std::path::Path::new(raw).is_absolute()
+        || raw.starts_with(['*', '?', '['])
+    {
+        return Ok(());
+    }
+    Err(
+        "path / parentdir は / またはワイルドカード（* 等）で始めてください"
+            .to_string(),
+    )
+}
+
+fn validate_path_operand(operand: &Operand) -> Result<(), String> {
+    match operand {
+        Operand::Calculation(calc) => {
+            validate_path_operand(&calc.left)?;
+            validate_path_operand(&calc.right)
+        }
+        Operand::Aggregation(agg) => validate_path_agg(agg),
+        Operand::Query(node) => validate_path_query_nodes(node),
+        Operand::Literal(_)
+        | Operand::TypeRef(_)
+        | Operand::LabelGrouping { .. } => Ok(()),
+    }
+}
+
+fn validate_path_agg(agg: &AggregationNode) -> Result<(), String> {
+    match agg {
+        AggregationNode::Count(node) => validate_path_query_nodes(node),
+        AggregationNode::Arithmetic { inner, .. } => {
+            validate_path_query_nodes(inner)
+        }
+    }
+}
+
+fn validate_path_query_nodes(node: &QueryNode) -> Result<(), String> {
+    match node {
+        QueryNode::TypedTag(tag) => {
+            validate_path_value(&tag.tag_type(), &tag.label.as_str())
+        }
+        QueryNode::ColumnMatch { tag, label } => {
+            validate_path_value(&TagType::Base(*tag), &label.as_str())
+        }
+        QueryNode::And(items)
+        | QueryNode::Or(items)
+        | QueryNode::ChainedComparison(items) => {
+            for item in items {
+                validate_path_query_nodes(item)?;
+            }
+            Ok(())
+        }
+        QueryNode::Difference(left, right) => {
+            validate_path_query_nodes(left)?;
+            validate_path_query_nodes(right)
+        }
+        QueryNode::Comparison(cmp) => {
+            validate_path_operand(&cmp.first)?;
+            for (_, op) in &cmp.rest {
+                validate_path_operand(op)?;
+            }
+            Ok(())
+        }
+        QueryNode::Aggregation(agg) => validate_path_agg(agg),
+        QueryNode::Nest(nest) => {
+            if let Some(left) = &nest.left {
+                validate_path_query_nodes(left)?;
+            }
+            validate_path_operand(&nest.right)
+        }
+        QueryNode::DateTimeRange { first, .. } => validate_path_operand(first),
+        QueryNode::Eval(inner) => validate_path_query_nodes(inner),
+        QueryNode::OriginRef(_) => Ok(()),
+    }
+}
+
 pub fn validate(text: &str) -> Result<QueryNode, String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Err("空クエリは使用できません (*:* を使用)".to_string());
     }
-    parse_nowarn(trimmed).map_err(|error| error.to_string())
+    let node = parse_nowarn(trimmed).map_err(|error| error.to_string())?;
+    validate_path_query_nodes(&node)?;
+    Ok(node)
 }
 
 pub fn partial_type(text: &str) -> Option<&str> {

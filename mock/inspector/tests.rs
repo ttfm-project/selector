@@ -170,6 +170,63 @@ mod mode_model_tests {
             toggle_type_group_override("name", true, false, &m_exp, &m_col);
         assert!(m_exp.is_empty());
         assert_eq!(m_col, vec!["album"]);
+
+        // Pinned default_top keeps initially-expanded Types open even when
+        // their rank drops below the top 3.
+        let default_top = vec![
+            "album".to_string(),
+            "project".to_string(),
+            "status".to_string(),
+        ];
+        let reordered = vec![
+            entry("album"),
+            entry("name"),
+            entry("extension"),
+            entry("project"),
+            entry("status"),
+        ];
+        let (exp, col) =
+            crate::inspector::mode_model::resolve_expanded_types_with_defaults(
+                &reordered,
+                &default_top,
+                &[],
+                &[],
+            );
+        assert_eq!(
+            exp.iter()
+                .map(|e| e.tag_type.to_string())
+                .collect::<Vec<_>>(),
+            vec!["album", "project", "status"]
+        );
+        assert_eq!(
+            col.iter()
+                .map(|e| e.tag_type.to_string())
+                .collect::<Vec<_>>(),
+            vec!["name", "extension"]
+        );
+
+        // Explicit collapse in right pane still closes a pinned default Type.
+        let (m_exp2, m_col2) =
+            toggle_type_group_override("status", true, true, &[], &[]);
+        let (exp2, col2) =
+            crate::inspector::mode_model::resolve_expanded_types_with_defaults(
+                &reordered,
+                &default_top,
+                &m_exp2,
+                &m_col2,
+            );
+        assert_eq!(
+            exp2.iter()
+                .map(|e| e.tag_type.to_string())
+                .collect::<Vec<_>>(),
+            vec!["album", "project"]
+        );
+        assert_eq!(
+            col2.iter()
+                .map(|e| e.tag_type.to_string())
+                .collect::<Vec<_>>(),
+            vec!["name", "extension", "status"]
+        );
     }
 
     #[test]
@@ -227,6 +284,7 @@ mod mode_model_tests {
         sort_attached_tags_for_filter(
             &mut attached,
             &TagFilter::parse("status:todo"),
+            |_| None,
         );
         assert_eq!(attached[0].0, t1);
         assert!(!can_attach_wanted("status:todo", &attached, 1));
@@ -234,13 +292,24 @@ mod mode_model_tests {
         assert_eq!(
             resolve_drag_origin(
                 &[t1.clone(), t2.clone()],
-                &[t1.clone(), t2],
+                &[t1.clone(), t2.clone()],
                 Origin::Library,
+            ),
+            Origin::Library
+        );
+        assert_eq!(
+            resolve_drag_origin(
+                &[t1.clone(), t2.clone()],
+                &[t1.clone(), t2],
+                Origin::Inspector,
             ),
             Origin::Inspector
         );
-        let types =
-            attached_types_for_filter(&attached, &TagFilter::parse("status"));
+        let types = attached_types_for_filter(
+            &attached,
+            &TagFilter::parse("status"),
+            |_| 0,
+        );
         assert_eq!(
             types,
             vec![TypeEntry {
@@ -567,15 +636,17 @@ mod side_tests {
             (parse_tag("project:b").unwrap(), 1),
             (parse_tag("null:ignored").unwrap(), 1),
         ];
+        let rank = |ty: &TagType| match ty.as_str() {
+            "name" => 10,
+            "filename" => 2,
+            "project" => 1,
+            _ => 0,
+        };
         assert_eq!(
-            attached_types_for_filter(&tags, &TagFilter::default()),
+            attached_types_for_filter(&tags, &TagFilter::default(), rank),
             vec![
                 TypeEntry {
-                    tag_type: TagType::from("status"),
-                    match_kind: TypeMatch::Direct,
-                },
-                TypeEntry {
-                    tag_type: TagType::from("project"),
+                    tag_type: TagType::from("name"),
                     match_kind: TypeMatch::Direct,
                 },
                 TypeEntry {
@@ -583,7 +654,11 @@ mod side_tests {
                     match_kind: TypeMatch::Direct,
                 },
                 TypeEntry {
-                    tag_type: TagType::from("name"),
+                    tag_type: TagType::from("project"),
+                    match_kind: TypeMatch::Direct,
+                },
+                TypeEntry {
+                    tag_type: TagType::from("status"),
                     match_kind: TypeMatch::Direct,
                 },
                 TypeEntry {
@@ -593,24 +668,24 @@ mod side_tests {
             ]
         );
         assert_eq!(
-            attached_types_for_filter(&tags, &TagFilter::parse("todo")),
+            attached_types_for_filter(&tags, &TagFilter::parse("todo"), rank,),
             vec![
                 TypeEntry {
                     tag_type: TagType::from("todo_list"),
                     match_kind: TypeMatch::Direct,
                 },
                 TypeEntry {
-                    tag_type: TagType::from("status"),
+                    tag_type: TagType::from("name"),
                     match_kind: TypeMatch::Indirect,
                 },
                 TypeEntry {
-                    tag_type: TagType::from("name"),
+                    tag_type: TagType::from("status"),
                     match_kind: TypeMatch::Indirect,
                 },
             ]
         );
         assert_eq!(
-            attached_types_for_filter(&tags, &TagFilter::parse("name")),
+            attached_types_for_filter(&tags, &TagFilter::parse("name"), rank,),
             vec![
                 TypeEntry {
                     tag_type: TagType::from("name"),
@@ -622,9 +697,8 @@ mod side_tests {
                 },
             ]
         );
-        assert!(
-            attached_types_for_filter(&[], &TagFilter::default()).is_empty()
-        );
+        assert!(attached_types_for_filter(&[], &TagFilter::default(), rank)
+            .is_empty());
     }
 
     #[test]
@@ -635,17 +709,43 @@ mod side_tests {
     }
 
     #[test]
-    fn sort_attached_tags_for_filter_places_exact_first_and_keeps_order() {
+    fn sort_attached_tags_for_filter_places_exact_first_and_ranks_desc() {
         let extra = parse_tag("status:todo_extra").unwrap();
         let proj = parse_tag("project:alpha").unwrap();
         let exact = parse_tag("status:todo").unwrap();
-        let mut items =
-            vec![(extra.clone(), 1), (proj.clone(), 2), (exact.clone(), 1)];
+        let sys = parse_tag("file_id:abc").unwrap();
+        let mut items = vec![
+            (sys.clone(), 1),
+            (extra.clone(), 1),
+            (proj.clone(), 2),
+            (exact.clone(), 1),
+        ];
+        let tag_rank = |t: &TypedTag| match t.to_string().as_str() {
+            "project:alpha" => Some(5),
+            "status:todo" => Some(-20),
+            "status:todo_extra" => Some(-20),
+            _ => None,
+        };
         sort_attached_tags_for_filter(
             &mut items,
             &TagFilter::new("status", "todo"),
+            tag_rank,
         );
-        assert_eq!(items, vec![(exact, 1), (extra, 1), (proj, 2)]);
+        assert_eq!(
+            items,
+            vec![
+                (exact.clone(), 1),
+                (proj.clone(), 2),
+                (extra.clone(), 1),
+                (sys.clone(), 1)
+            ]
+        );
+        sort_attached_tags_for_filter(
+            &mut items,
+            &TagFilter::default(),
+            tag_rank,
+        );
+        assert_eq!(items, vec![(proj, 2), (exact, 1), (extra, 1), (sys, 1)]);
     }
 
     #[test]
@@ -691,7 +791,15 @@ mod side_tests {
         );
         let both = vec![a.clone(), b.clone()];
         assert_eq!(
-            resolve_drag_origin(&[a, b], &both, Origin::Library),
+            resolve_drag_origin(
+                &[a.clone(), b.clone()],
+                &both,
+                Origin::Library
+            ),
+            Origin::Library
+        );
+        assert_eq!(
+            resolve_drag_origin(&[a, b], &both, Origin::Inspector),
             Origin::Inspector
         );
     }
@@ -789,6 +897,7 @@ mod side_tests {
                 side.selected_tag_section.widget_name(),
                 "selected-tags-expander"
             );
+            assert_eq!(side.selected_tag_heading.text(), "");
             assert!(
                 crate::inspector::tests::side_tests::find_optional_by_name(
                     &side.inspector,
@@ -1737,7 +1846,7 @@ mod side_tests {
 
             side.show_inspector(0, Vec::new(), 2);
             let first_type_lbl =
-                side.type_ctrl.chips.borrow()[0].widget.label().to_string();
+                side.type_ctrl.chips.borrow()[0].label.label().to_string();
             assert!(first_type_lbl.starts_with("μ("), "{first_type_lbl}");
 
             side.add_cut_operand("sum(size:)".to_string());
@@ -2201,13 +2310,8 @@ mod side_tests {
             assert!(side
                 .visible_attached_tag_order_for_test()
                 .contains(&tag_a));
-            assert!(!focused_tags.contains(&tag_a), "{focused_tags:?}");
-            assert!(
-                focused_tags.len() >= initial_count.saturating_sub(1),
-                "focused_tags={} initial={}",
-                focused_tags.len(),
-                initial_count
-            );
+            assert!(focused_tags.contains(&tag_a), "{focused_tags:?}");
+            assert_eq!(focused_tags.len(), initial_count);
             assert_eq!(
                 side.library_chip_widget_ptr_for_test(&tag_survivor),
                 Some(survivor_ptr)
@@ -2233,7 +2337,7 @@ mod side_tests {
                 Some(survivor_ptr)
             );
 
-            // Flat Tags mode also reuses chips across focus changes.
+            // Flat Tags mode also keeps and reuses chips across focus changes.
             side.show_tags_tab();
             side.show_inspector(0, Vec::new(), 1);
             let flat_tags = side.visible_library_tag_order_for_test();
@@ -2241,7 +2345,7 @@ mod side_tests {
             let flat_ptr =
                 side.library_chip_widget_ptr_for_test(&flat_target).unwrap();
             side.show_inspector(1, vec![(flat_target.clone(), 1)], 1);
-            assert!(!side
+            assert!(side
                 .visible_library_tag_order_for_test()
                 .contains(&flat_target));
             assert_eq!(
@@ -2257,7 +2361,7 @@ mod side_tests {
                 Some(flat_ptr)
             );
 
-            // Type tab: library type chips are also reused across focus changes.
+            // Type tab: library type chips stay visible and are reused.
             side.show_types_tab();
             side.show_inspector(0, Vec::new(), 1);
             let initial_types: Vec<TagType> = side
@@ -2290,7 +2394,7 @@ mod side_tests {
                 .filter(|e| e.widget.get_visible())
                 .map(|e| e.tag_type.clone())
                 .collect();
-            assert!(!focused_types.contains(&type_a), "{focused_types:?}");
+            assert!(focused_types.contains(&type_a), "{focused_types:?}");
             assert_eq!(
                 side.library_type_chip_widget_ptr_for_test(&type_survivor),
                 Some(type_survivor_ptr)
@@ -2680,6 +2784,7 @@ mod tag_editor_tests {
                 db.clone(),
                 tag,
                 Origin::Library,
+                false,
                 Rc::new(|| {}),
             );
             let weak_root = editor.root.downgrade();
@@ -2702,5 +2807,172 @@ mod tag_editor_tests {
                 "Overlay must not be retained by uncancelled TagInlineEditor"
             );
         });
+    }
+
+    #[test]
+    fn grouped_toggle_skips_type_reload_and_load_more_preserves_frames() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        use relm4::gtk;
+        use relm4::gtk::prelude::*;
+
+        use super::super::{Side, TagList};
+        use crate::app::Msg;
+        use crate::domain::db::{Db, Page, TagCursor, TagFilter, TypeEntry};
+        use crate::domain::{QueryCompleter, TagCatalog};
+        use crate::kit::overlay::Panel;
+        use crate::kit::UiShell;
+
+        struct CountingCatalog {
+            inner: Rc<Db>,
+            type_page_calls: Cell<usize>,
+        }
+
+        impl TagCatalog for CountingCatalog {
+            fn all_type_names(&self) -> Vec<String> {
+                self.inner.all_type_names()
+            }
+            fn tag_rank(&self, tag: &ttfm::TypedTag) -> Option<i64> {
+                self.inner.tag_rank(tag)
+            }
+            fn type_rank(&self, kind: &ttfm::TagType) -> i64 {
+                self.inner.type_rank(kind)
+            }
+            fn knows_tag(&self, tag: &ttfm::TypedTag) -> bool {
+                self.inner.knows_tag(tag)
+            }
+            fn knows_type(&self, kind: &ttfm::TagType) -> bool {
+                self.inner.knows_type(kind)
+            }
+            fn all_type_entry_page_with_seed(
+                &self,
+                filter: &TagFilter,
+                from: TagCursor,
+                random_seed: Option<u64>,
+            ) -> Page<TypeEntry> {
+                self.type_page_calls.set(self.type_page_calls.get() + 1);
+                self.inner.all_type_entry_page_with_seed(
+                    filter,
+                    from,
+                    random_seed,
+                )
+            }
+            fn all_tag_page_with_seed(
+                &self,
+                filter: &TagFilter,
+                from: TagCursor,
+                random_seed: Option<u64>,
+            ) -> Page<ttfm::TypedTag> {
+                self.inner.all_tag_page_with_seed(filter, from, random_seed)
+            }
+            fn tags_for_type_page_with_seed(
+                &self,
+                tag_type: &ttfm::TagType,
+                filter: &TagFilter,
+                offset: usize,
+                limit: usize,
+                random_seed: Option<u64>,
+            ) -> Page<ttfm::TypedTag> {
+                self.inner.tags_for_type_page_with_seed(
+                    tag_type,
+                    filter,
+                    offset,
+                    limit,
+                    random_seed,
+                )
+            }
+        }
+
+        let db = Db::with_samples().unwrap();
+        for i in 0..25 {
+            let ty = ttfm::TagType::from(format!("extra_ty_{i:02}").as_str());
+            db.create_type(&ty).unwrap();
+        }
+        crate::on_gtk_thread(move || {
+            let db = Rc::new(db);
+            let cat = Rc::new(CountingCatalog {
+                inner: db.clone(),
+                type_page_calls: Cell::new(0),
+            });
+            let comp: Rc<dyn QueryCompleter> = db;
+            let (tx, _rx) = relm4::channel::<Msg>();
+            let overlay = gtk::Overlay::new();
+            let shell = UiShell {
+                tx,
+                panel: Panel::new(&overlay),
+            };
+            let side = Side::new(&shell, cat.clone(), comp);
+            side.show_inspector(0, Vec::new(), 0);
+            assert_eq!(cat.type_page_calls.get(), 1);
+
+            let first_frame_before = side.grouped_frames.first_child().unwrap();
+            side.apply_type_overrides(&[], &["status".to_string()]);
+            assert_eq!(
+                cat.type_page_calls.get(),
+                1,
+                "toggling an already-loaded Type must not reload type page"
+            );
+
+            let first_frame_mid = side.grouped_frames.first_child().unwrap();
+            side.load_more(TagList::User);
+            assert_eq!(cat.type_page_calls.get(), 2);
+            let first_frame_after = side.grouped_frames.first_child().unwrap();
+            assert_eq!(
+                first_frame_after, first_frame_mid,
+                "load_more in Grouped mode must preserve existing frames"
+            );
+            assert_ne!(first_frame_after, first_frame_before);
+        });
+    }
+
+    #[test]
+    fn ensure_type_group_expanded_opens_collapsed_type_without_closing_others()
+    {
+        use super::super::mode_model::ensure_type_group_expanded;
+
+        // Already expanded via default_top -> no-op.
+        assert_eq!(
+            ensure_type_group_expanded(
+                "status",
+                true,
+                &["custom".to_string()],
+                &["project".to_string()],
+            ),
+            None
+        );
+        // Default-top type that was manually collapsed -> remove from collapsed.
+        assert_eq!(
+            ensure_type_group_expanded(
+                "status",
+                true,
+                &["custom".to_string()],
+                &["project".to_string(), "status".to_string()],
+            ),
+            Some((vec!["custom".to_string()], vec!["project".to_string()]))
+        );
+        // Non-top collapsed type -> add to expanded, preserving others.
+        assert_eq!(
+            ensure_type_group_expanded(
+                "genre",
+                false,
+                &["custom".to_string()],
+                &["project".to_string()],
+            ),
+            Some((
+                vec!["custom".to_string(), "genre".to_string()],
+                vec!["project".to_string()],
+            ))
+        );
+        // Non-top already manually expanded -> no-op.
+        assert_eq!(
+            ensure_type_group_expanded(
+                "genre",
+                false,
+                &["custom".to_string(), "genre".to_string()],
+                &["project".to_string()],
+            ),
+            None
+        );
     }
 }

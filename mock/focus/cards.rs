@@ -1,11 +1,14 @@
+use std::rc::Rc;
+
 use relm4::gtk;
 use relm4::gtk::gdk;
 use relm4::gtk::prelude::*;
-use ttfm::{Item, ItemKind, TagType};
+use ttfm::{Item, TagType};
 
 use super::focus_top_bar_left_margin;
 use super::model::{
-    focus_medium_card_size, format_item_id_copy_text, format_item_id_tooltip,
+    focus_actions_avail_width, focus_medium_card_size,
+    focus_top_bar_visibility, format_item_id_copy_text, format_item_id_tooltip,
 };
 use super::preview::{Editability, FocusNav, FocusPreviewMode};
 use super::title::build_focus_title_widget;
@@ -16,8 +19,8 @@ use super::widgets::{
 use super::FocusOverlay;
 use crate::app::Msg;
 use crate::domain::tags::{
-    definition_key, icon_name, item_path, item_title, meta_wildcard_hint,
-    parse_tag_title,
+    definition_key, effective_def_kind, icon_name, item_path, item_title,
+    meta_wildcard_hint, parse_tag_title, DefItemKind,
 };
 use crate::kit::dnd;
 use crate::kit::identicon::{
@@ -60,13 +63,15 @@ pub(in crate::focus) enum CardLayout {
 }
 
 fn member_focus_msg(item: &Item) -> Option<Msg> {
-    if item.item_kind == ItemKind::Tag {
-        return parse_tag_title(&definition_key(item)).map(Msg::FocusTag);
+    match effective_def_kind(item) {
+        Some(DefItemKind::Tag) => {
+            parse_tag_title(&definition_key(item)).map(Msg::FocusTag)
+        }
+        Some(DefItemKind::Type) => {
+            Some(Msg::FocusType(TagType::from(definition_key(item))))
+        }
+        None => item.id.is_stored().then(|| Msg::FocusItems(vec![item.id])),
     }
-    if item.item_kind == ItemKind::Type {
-        return Some(Msg::FocusType(TagType::from(definition_key(item))));
-    }
-    item.id.is_stored().then(|| Msg::FocusItems(vec![item.id]))
 }
 
 impl FocusOverlay {
@@ -78,12 +83,14 @@ impl FocusOverlay {
         let Some(nav) = nav.filter(|_| has_focus) else {
             self.nav_prev.set_visible(false);
             self.nav_next.set_visible(false);
+            self.dimmer.queue_allocate();
             return;
         };
         self.nav_prev.set_visible(true);
         self.nav_next.set_visible(true);
         self.nav_prev.set_sensitive(nav.has_prev());
         self.nav_next.set_sensitive(nav.has_next());
+        self.dimmer.queue_allocate();
     }
 
     fn apply_card_layout(&self, layout: CardLayout) {
@@ -108,6 +115,21 @@ impl FocusOverlay {
             "focus-card-viewer",
             layout == CardLayout::Viewer,
         );
+        let show_drawer =
+            matches!(layout, CardLayout::FixedMedium | CardLayout::Compact);
+        self.tag_area.root.set_visible(show_drawer);
+        set_class(&self.nav_prev, "focus-nav-side-compact", show_drawer);
+        set_class(&self.nav_next, "focus-nav-side-compact", show_drawer);
+        set_class(
+            &self.card,
+            "focus-card-with-drawer",
+            layout == CardLayout::FixedMedium,
+        );
+        set_class(
+            &self.card,
+            "focus-card-compact-with-drawer",
+            layout == CardLayout::Compact,
+        );
         self.focus_shell.set_halign(gtk::Align::Fill);
         self.focus_shell.set_valign(gtk::Align::Fill);
         self.focus_shell.set_hexpand(true);
@@ -116,7 +138,9 @@ impl FocusOverlay {
         self.card.set_valign(gtk::Align::Fill);
         self.card.set_hexpand(true);
         self.card.set_vexpand(true);
-        self.card.set_size_request(-1, -1);
+        if !show_drawer {
+            self.card.set_size_request(-1, -1);
+        }
         self.dimmer.queue_allocate();
     }
 
@@ -187,7 +211,7 @@ impl FocusOverlay {
         nav: Option<FocusNav>,
         mode: FocusPreviewMode,
         preview: bool,
-    ) -> gtk::Box {
+    ) -> (gtk::Box, Option<gtk::Label>) {
         let tx = &self.shell.tx;
         let top = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         top.set_widget_name("focus-viewer-bar");
@@ -206,17 +230,19 @@ impl FocusOverlay {
             true,
             preview,
             tx,
+            &self.title_edit_trigger,
         );
         top.append(&title_widget);
         if let Some(toolbar) = toolbar {
             top.append(toolbar);
         }
-        if let Some(nav) = nav {
-            top.append(&build_nav_pos_label(nav));
+        let nav_lbl = nav.map(build_nav_pos_label);
+        if let Some(lbl) = &nav_lbl {
+            top.append(lbl);
         }
         top.append(&build_mode_switcher(mode, tx));
         top.append(&build_close_button(tx));
-        top
+        (top, nav_lbl)
     }
 
     fn action_bar_available_width(&self, layout: CardLayout) -> i32 {
@@ -255,7 +281,7 @@ impl FocusOverlay {
         self.apply_card_layout(CardLayout::Viewer);
         let viewer_id_badge = self.build_viewer_id_badge(focused);
         let toolbar = viewer.toolbar().clone();
-        let top = self.make_viewer_top_bar(
+        let (top, _) = self.make_viewer_top_bar(
             focused,
             title,
             viewer_id_badge.as_ref(),
@@ -271,14 +297,18 @@ impl FocusOverlay {
         actions_bar.set_widget_name("focus-hud-actions");
         actions_bar.add_css_class("focus-hud-bar");
         let avail_w = self.action_bar_available_width(CardLayout::Viewer);
-        actions_bar.append(&self.build_actions_row(
+        let row = self.build_dynamic_actions_row(
             focused,
             stage_pin,
             preview,
             false,
             editability,
             avail_w,
-        ));
+        );
+        actions_bar.append(&row.root);
+        *self.reflow.borrow_mut() = Some(Rc::new(move |w| {
+            row.reflow(focus_actions_avail_width(w, 48))
+        }));
 
         let nav_tx = nav.is_some().then(|| self.shell.tx.clone());
         let overlay = viewer.build_overlay(
@@ -297,7 +327,7 @@ impl FocusOverlay {
             CardLayout::FixedMedium
         };
         self.apply_card_layout(layout);
-        let top = self.make_viewer_top_bar(
+        let (top, nav_lbl) = self.make_viewer_top_bar(
             spec.focused,
             spec.title,
             None,
@@ -317,14 +347,54 @@ impl FocusOverlay {
         self.card.append(&top);
         self.card.append(&spec.built.body);
         let avail_w = self.action_bar_available_width(layout);
-        self.card.append(&self.build_actions_row(
+        let row = self.build_dynamic_actions_row(
             spec.focused,
             spec.stage_pin,
             spec.preview,
             spec.editing,
             spec.editability,
             avail_w,
-        ));
+        );
+        self.card.append(&row.root);
+        if layout == CardLayout::FixedMedium {
+            let live_w = self.dimmer.width();
+            let root_w = if live_w > 0 {
+                live_w
+            } else {
+                self.host_width.get()
+            };
+            let initial_card_w = focus_medium_card_size(root_w, 0).0;
+            let (show_tb, show_nav) = focus_top_bar_visibility(initial_card_w);
+            if let Some(tb) = &spec.built.toolbar {
+                tb.set_visible(show_tb);
+            }
+            if let Some(lbl) = &nav_lbl {
+                lbl.set_visible(show_nav);
+            }
+            let tb_weak = spec.built.toolbar.as_ref().map(|w| w.downgrade());
+            let nav_weak = nav_lbl.as_ref().map(|w| w.downgrade());
+            *self.reflow.borrow_mut() = Some(Rc::new(move |w| {
+                let mut changed = row.reflow(focus_actions_avail_width(w, 36));
+                let (show_tb, show_nav) = focus_top_bar_visibility(w);
+                if let Some(tb) = tb_weak.as_ref().and_then(|t| t.upgrade()) {
+                    if tb.is_visible() != show_tb {
+                        tb.set_visible(show_tb);
+                        changed = true;
+                    }
+                }
+                if let Some(lbl) = nav_weak.as_ref().and_then(|n| n.upgrade()) {
+                    if lbl.is_visible() != show_nav {
+                        lbl.set_visible(show_nav);
+                        changed = true;
+                    }
+                }
+                changed
+            }));
+        } else {
+            *self.reflow.borrow_mut() = Some(Rc::new(move |w| {
+                row.reflow(focus_actions_avail_width(w, 48))
+            }));
+        }
     }
 
     pub(super) fn fill_icon_focus(&self, spec: IconFocusSpec<'_>) {
@@ -369,10 +439,11 @@ impl FocusOverlay {
             spec.focused,
             spec.title,
             "title-2",
-            gtk::pango::EllipsizeMode::None,
+            gtk::pango::EllipsizeMode::Middle,
             false,
             spec.preview,
             tx,
+            &self.title_edit_trigger,
         );
         header.append(&title_widget);
         self.card.append(&header);
@@ -427,13 +498,17 @@ impl FocusOverlay {
             self.card.append(&scroller);
         }
         let avail_w = self.action_bar_available_width(CardLayout::Compact);
-        self.card.append(&self.build_actions_row(
+        let row = self.build_dynamic_actions_row(
             spec.focused,
             spec.stage_pin,
             spec.preview,
             false,
             spec.editability,
             avail_w,
-        ));
+        );
+        self.card.append(&row.root);
+        *self.reflow.borrow_mut() = Some(Rc::new(move |w| {
+            row.reflow(focus_actions_avail_width(w, 48))
+        }));
     }
 }

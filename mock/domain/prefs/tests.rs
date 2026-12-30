@@ -480,3 +480,63 @@ fn side_type_overrides_normalize_disjoint_and_roundtrip() {
     assert_eq!(reloaded.data.side_expanded_types, vec!["extension"]);
     assert_eq!(reloaded.data.side_collapsed_types, vec!["album", "status"]);
 }
+
+#[test]
+fn focus_tag_area_prefs_roundtrip_clamp_and_default_on_legacy() {
+    use crate::focus::tag_area::model::{
+        FocusTagViewMode, STOWED_DRAWER_MAX_H, STOWED_DRAWER_MIN_H,
+        TAG_PANEL_MAX_WIDTH, TAG_PANEL_MIN_WIDTH,
+    };
+
+    let dir = TempHome::new("ui-prefs-focus-tag-area");
+    fs::write(dir.join(UI_PREFS_FILE), "show_headers = true\n").unwrap();
+    let mut store = UiPrefsStore::load(dir.to_path_buf()).unwrap();
+    assert_eq!(store.data.focus_tag_view_mode, FocusTagViewMode::TagList);
+    assert!(!store.data.focus_tag_collapsed);
+    assert_eq!(store.data.focus_tag_width, None);
+    assert_eq!(store.data.focus_stowed_height, None);
+    assert!(store.data.focus_stowed_added.is_empty());
+    assert!(store.data.focus_stowed_removed.is_empty());
+
+    store
+        .set_focus_tag_view_mode(FocusTagViewMode::TagCloud)
+        .unwrap();
+    store.set_focus_tag_collapsed(true).unwrap();
+    store.set_focus_tag_width(Some(240)).unwrap();
+    store.set_focus_stowed_height(Some(180)).unwrap();
+    store
+        .set_focus_stowed_overrides(
+            vec!["project".into(), " Size ".into()],
+            vec!["name".into(), "project".into()],
+        )
+        .unwrap();
+
+    let reloaded = UiPrefsStore::load(dir.to_path_buf()).unwrap();
+    assert_eq!(
+        reloaded.data.focus_tag_view_mode,
+        FocusTagViewMode::TagCloud
+    );
+    assert!(reloaded.data.focus_tag_collapsed);
+    assert_eq!(reloaded.data.focus_tag_width, Some(240));
+    assert_eq!(reloaded.data.focus_stowed_height, Some(180));
+    assert_eq!(reloaded.data.focus_stowed_added, vec!["project", "size"]);
+    assert_eq!(reloaded.data.focus_stowed_removed, vec!["name"]);
+
+    fs::write(
+        dir.join(UI_PREFS_FILE),
+        "focus_tag_width = 9999\nfocus_stowed_height = 5\n",
+    )
+    .unwrap();
+    let clamped = UiPrefsStore::load(dir.to_path_buf()).unwrap();
+    assert_eq!(clamped.data.focus_tag_width, Some(TAG_PANEL_MAX_WIDTH));
+    assert_eq!(clamped.data.focus_stowed_height, Some(STOWED_DRAWER_MIN_H));
+
+    fs::write(
+        dir.join(UI_PREFS_FILE),
+        "focus_tag_width = 10\nfocus_stowed_height = 9999\n",
+    )
+    .unwrap();
+    let clamped2 = UiPrefsStore::load(dir.to_path_buf()).unwrap();
+    assert_eq!(clamped2.data.focus_tag_width, Some(TAG_PANEL_MIN_WIDTH));
+    assert_eq!(clamped2.data.focus_stowed_height, Some(STOWED_DRAWER_MAX_H));
+}

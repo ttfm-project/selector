@@ -8,16 +8,18 @@ use crate::domain::identicon::origin_icon_name;
 pub use crate::domain::tags::resolve_type_properties;
 pub use crate::domain::tags::TypeProperties;
 use crate::domain::tags::{
-    definition_key, escape_ttql_quoted, id_query, is_dir, is_meta_wildcard_tag,
-    item_path, parse_tag_title, tag_definition_query, tag_text,
-    type_definition_query,
+    definition_key, effective_def_kind, escape_ttql_quoted, id_query, is_dir,
+    is_meta_wildcard_tag, item_path, parse_tag_title,
+    registerable_volatile_def, tag_definition_query, tag_text,
+    type_definition_query, DefItemKind, VolatileDefTarget,
 };
 
 pub const FOCUS_ID_TOOLTIP_MAX: usize = 20;
-pub const FOCUS_MEDIUM_BASE_WIDTH: i32 = 560;
+pub const FOCUS_MEDIUM_BASE_WIDTH: i32 = 500;
 pub const FOCUS_MEDIUM_BASE_HEIGHT: i32 = 440;
 pub const FOCUS_COMPACT_BASE_WIDTH: i32 = 400;
-pub const FOCUS_MEDIUM_PANE_RATIO: f64 = 0.72;
+pub const FOCUS_MEDIUM_WIDTH_RATIO: f64 = 0.54;
+pub const FOCUS_MEDIUM_HEIGHT_RATIO: f64 = 0.72;
 pub const FOCUS_CARD_FRAME_MARGIN: i32 = 16;
 
 /// Compute a single axis size scaled by `ratio`, floored at `base`,
@@ -42,13 +44,13 @@ pub fn focus_medium_card_size(pane_w: i32, pane_h: i32) -> (i32, i32) {
         focus_responsive_axis(
             pane_w,
             FOCUS_MEDIUM_BASE_WIDTH,
-            FOCUS_MEDIUM_PANE_RATIO,
+            FOCUS_MEDIUM_WIDTH_RATIO,
             FOCUS_CARD_FRAME_MARGIN,
         ),
         focus_responsive_axis(
             pane_h,
             FOCUS_MEDIUM_BASE_HEIGHT,
-            FOCUS_MEDIUM_PANE_RATIO,
+            FOCUS_MEDIUM_HEIGHT_RATIO,
             FOCUS_CARD_FRAME_MARGIN,
         ),
     )
@@ -61,6 +63,22 @@ pub fn focus_compact_card_width(pane_w: i32, nat_w: i32) -> i32 {
     }
     let avail = (pane_w - FOCUS_CARD_FRAME_MARGIN * 2).max(1);
     nat_w.max(FOCUS_COMPACT_BASE_WIDTH).min(avail)
+}
+
+pub const FOCUS_TOOLBAR_MIN_CARD_WIDTH: i32 = 440;
+pub const FOCUS_NAV_MIN_CARD_WIDTH: i32 = 320;
+
+/// Return `(show_toolbar, show_nav)` for a focus card of width `card_w`.
+pub fn focus_top_bar_visibility(card_w: i32) -> (bool, bool) {
+    (
+        card_w >= FOCUS_TOOLBAR_MIN_CARD_WIDTH,
+        card_w >= FOCUS_NAV_MIN_CARD_WIDTH,
+    )
+}
+
+/// Return available inner width for the focus card action row.
+pub fn focus_actions_avail_width(card_w: i32, pad: i32) -> i32 {
+    (card_w - pad).max(120)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,16 +98,18 @@ pub fn stored_origin_offset(id: ItemId) -> Option<(Origin, i64)> {
 
 /// Select the icon shown on an item/focus card ID tab.
 pub fn card_id_icon(item: &Item, origin: Option<Origin>) -> CardIdIcon {
-    match item.item_kind {
-        ItemKind::File if is_dir(item) => CardIdIcon::Theme("folder-symbolic"),
-        ItemKind::Tag => CardIdIcon::Resource("typedtag-symbolic.svg"),
-        ItemKind::Type => CardIdIcon::Resource("typedtag-type-symbolic.svg"),
-        ItemKind::Volatile => match item.get_tag_value("type").as_deref() {
-            Some("tag") => CardIdIcon::Resource("typedtag-symbolic.svg"),
-            Some("type") => CardIdIcon::Resource("typedtag-type-symbolic.svg"),
-            _ => CardIdIcon::Theme("text-x-generic-symbolic"),
-        },
-        _ => {
+    match effective_def_kind(item) {
+        Some(DefItemKind::Tag) => CardIdIcon::Resource("typedtag-symbolic.svg"),
+        Some(DefItemKind::Type) => {
+            CardIdIcon::Resource("typedtag-type-symbolic.svg")
+        }
+        None if item.item_kind == ItemKind::File && is_dir(item) => {
+            CardIdIcon::Theme("folder-symbolic")
+        }
+        None if item.item_kind == ItemKind::Volatile => {
+            CardIdIcon::Theme("text-x-generic-symbolic")
+        }
+        None => {
             let name = origin
                 .map(origin_icon_name)
                 .unwrap_or("text-x-generic-symbolic");
@@ -180,12 +200,11 @@ pub fn data_type_label(data_type: BiticalType) -> &'static str {
 
 /// Return the associated `TagType` only for `Type` or `Tag` definition items.
 pub fn focus_type_for_definition(item: &Item) -> Option<TagType> {
-    match item.item_kind {
-        ItemKind::Type => Some(TagType::from(definition_key(item))),
-        ItemKind::Tag => parse_tag_title(&definition_key(item))
+    match effective_def_kind(item)? {
+        DefItemKind::Type => Some(TagType::from(definition_key(item))),
+        DefItemKind::Tag => parse_tag_title(&definition_key(item))
             .filter(|tag| !is_meta_wildcard_tag(tag))
             .map(|tag| tag.tag_type()),
-        _ => None,
     }
 }
 
@@ -206,8 +225,9 @@ pub fn type_property_badges(props: &TypeProperties) -> Vec<String> {
     badges
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum FocusAction {
+    RegisterDef(VolatileDefTarget),
     QueryReplace(String),
     QueryAppend(String),
     ShowAsItem(String),
@@ -232,37 +252,40 @@ pub fn types_definition_query(types: &[TagType]) -> Option<String> {
 }
 
 fn definition_query_for_item(item: &Item) -> Option<String> {
-    match item.item_kind {
-        ItemKind::Tag => parse_tag_title(&definition_key(item))
+    match effective_def_kind(item)? {
+        DefItemKind::Tag => parse_tag_title(&definition_key(item))
             .filter(|tag| !is_meta_wildcard_tag(tag))
             .map(|t| tag_definition_query(&t)),
-        ItemKind::Type => {
+        DefItemKind::Type => {
             Some(type_definition_query(&TagType::from(definition_key(item))))
         }
-        _ => None,
     }
 }
 
 pub fn focus_query_operand(item: &Item) -> Option<String> {
-    match item.item_kind {
-        ItemKind::File if is_dir(item) => {
+    match effective_def_kind(item) {
+        Some(DefItemKind::Tag) => parse_tag_title(&definition_key(item))
+            .map(|tag| tag_text(&tag))
+            .or_else(|| Some(definition_key(item))),
+        Some(DefItemKind::Type) => Some(format!("{}:*", definition_key(item))),
+        None if item.item_kind == ItemKind::File && is_dir(item) => {
             let path = item_path(item)?;
             let escaped = escape_ttql_quoted(&path.display().to_string(), true);
             Some(format!("parentdir:\"{escaped}\""))
         }
-        ItemKind::Tag => parse_tag_title(&definition_key(item))
-            .map(|tag| tag_text(&tag))
-            .or_else(|| Some(definition_key(item))),
-        ItemKind::Type => Some(format!("{}:*", definition_key(item))),
-        ItemKind::File | ItemKind::Item | ItemKind::Volatile => None,
+        None => None,
     }
 }
 
 fn stack_query_actions(
     items: &[Item],
-    expected: ItemKind,
+    expected: DefItemKind,
 ) -> Option<Vec<FocusAction>> {
-    if items.len() < 2 || !items.iter().all(|item| item.item_kind == expected) {
+    if items.len() < 2
+        || !items
+            .iter()
+            .all(|item| effective_def_kind(item) == Some(expected))
+    {
         return None;
     }
     let operands: Vec<String> =
@@ -299,10 +322,12 @@ pub fn focus_actions_for(items: &[Item]) -> Vec<FocusAction> {
     let mut actions = match items {
         [only] => match focus_query_operand(only) {
             Some(query) => {
-                let mut list = vec![
-                    FocusAction::QueryReplace(query.clone()),
-                    FocusAction::QueryAppend(query),
-                ];
+                let mut list = Vec::new();
+                if let Some(target) = registerable_volatile_def(only) {
+                    list.push(FocusAction::RegisterDef(target));
+                }
+                list.push(FocusAction::QueryReplace(query.clone()));
+                list.push(FocusAction::QueryAppend(query));
                 if let Some(def_query) = definition_query_for_item(only) {
                     list.push(FocusAction::ShowAsItem(def_query));
                 }
@@ -310,8 +335,8 @@ pub fn focus_actions_for(items: &[Item]) -> Vec<FocusAction> {
             }
             None => vec![FocusAction::OpenExternal],
         },
-        many => stack_query_actions(many, ItemKind::Tag)
-            .or_else(|| stack_query_actions(many, ItemKind::Type))
+        many => stack_query_actions(many, DefItemKind::Tag)
+            .or_else(|| stack_query_actions(many, DefItemKind::Type))
             .unwrap_or_else(|| {
                 let mut list = Vec::new();
                 if let Some(query) = item_stack_query(many) {
@@ -349,7 +374,7 @@ pub fn copy_text_for_selection(
     let from_items = |items: &[Item]| -> Vec<TypedTag> {
         items
             .iter()
-            .filter(|item| item.item_kind == ItemKind::Tag)
+            .filter(|item| effective_def_kind(item) == Some(DefItemKind::Tag))
             .filter_map(|item| parse_tag_title(&definition_key(item)))
             .collect()
     };

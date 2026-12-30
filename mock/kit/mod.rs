@@ -27,7 +27,7 @@ pub use self::icons::{
 pub use self::icons::{bundled_icon_theme_dir, func_max_icon, func_min_icon};
 use self::overlay::Panel;
 pub use self::tag_menus::{
-    build_tag_menu, build_type_menu, tag_menu, type_menu,
+    build_tag_menu, build_type_menu, tag_menu, tag_menu_with_mode, type_menu,
 };
 #[cfg(test)]
 pub use self::tag_menus::{build_tag_menu_readonly, build_type_menu_readonly};

@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use relm4::gtk;
@@ -15,6 +15,7 @@ use crate::kit::dnd;
 use crate::kit::identicon::always_icon_tag_widget;
 use crate::kit::Tx;
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_focus_title_widget(
     focused: &[Item],
     title: String,
@@ -23,6 +24,7 @@ pub(super) fn build_focus_title_widget(
     hexpand: bool,
     preview: bool,
     tx: &Tx,
+    edit_trigger: &Rc<RefCell<Option<Rc<dyn Fn()>>>>,
 ) -> gtk::Widget {
     let editable = focused.len() == 1 && focused[0].id.is_stored() && !preview;
     let slot = gtk::Stack::new();
@@ -95,28 +97,32 @@ pub(super) fn build_focus_title_widget(
 
     let target_id = focused[0].id;
     let editing = Rc::new(Cell::new(false));
+    let enter_edit: Rc<dyn Fn()> = {
+        let (slot_enter, entry_enter, editing_enter, title_enter) = (
+            slot.downgrade(),
+            entry.downgrade(),
+            editing.clone(),
+            title.clone(),
+        );
+        Rc::new(move || {
+            let (Some(slot_w), Some(entry_w)) =
+                (slot_enter.upgrade(), entry_enter.upgrade())
+            else {
+                return;
+            };
+            if editing_enter.replace(true) {
+                return;
+            }
+            entry_w.set_text(&title_enter);
+            slot_w.set_visible_child_name("entry");
+            entry_w.grab_focus();
+            entry_w.select_region(0, -1);
+        })
+    };
+    *edit_trigger.borrow_mut() = Some(enter_edit.clone());
     let click = gtk::GestureClick::new();
     click.set_button(gdk::BUTTON_PRIMARY);
-    let (slot_enter, entry_enter, editing_enter, title_enter) = (
-        slot.downgrade(),
-        entry.downgrade(),
-        editing.clone(),
-        title.clone(),
-    );
-    click.connect_released(move |_, _, _, _| {
-        let (Some(slot_w), Some(entry_w)) =
-            (slot_enter.upgrade(), entry_enter.upgrade())
-        else {
-            return;
-        };
-        if editing_enter.replace(true) {
-            return;
-        }
-        entry_w.set_text(&title_enter);
-        slot_w.set_visible_child_name("entry");
-        entry_w.grab_focus();
-        entry_w.select_region(0, -1);
-    });
+    click.connect_released(move |_, _, _, _| enter_edit());
     display_widget.add_controller(click);
 
     let (slot_ok, editing_ok, tx_ok) =

@@ -14,7 +14,7 @@ use ttfm::autocomplete::{resolve_ttql_candidates, TtqlRole};
 use ttfm::edit::{EditOp, QueryType};
 use ttfm::indexing::Indexer;
 use ttfm::tag::TagRegistry;
-use ttfm::types::{ItemId, Order as SortOrder, Origin, Seed};
+use ttfm::types::{ItemId, Order as SortOrder, Origin, SType, Seed};
 use ttfm::{
     Item, ItemKind, SearchOptions, SearchResponse, Store, TagType, TypedTag,
 };
@@ -78,13 +78,19 @@ pub struct Db {
     page_cache: RefCell<Option<CachedSearch>>,
     epoch: Cell<u64>,
     type_names: RefCell<Option<Vec<String>>>,
+    type_items: RefCell<Option<Vec<Item>>>,
     type_ranks: RefCell<Option<HashMap<String, i64>>>,
     tag_partitions: RefCell<Option<BTreeMap<String, usize>>>,
-    tag_ranks: RefCell<Option<HashMap<String, i64>>>,
+    tag_ranks: RefCell<Option<HashMap<String, (i64, bool)>>>,
     tag_cache: RefCell<Vec<CachedTagQuery>>,
     cross_dict_cache: RefCell<CrossDictCache>,
+    indexed_dirs_cache: RefCell<Option<Vec<PathBuf>>>,
     #[cfg(test)]
     tag_query_count: Cell<usize>,
+    #[cfg(test)]
+    search_query_count: Cell<usize>,
+    #[cfg(test)]
+    write_query_count: Cell<usize>,
     #[cfg(test)]
     read_only: bool,
 }
@@ -128,13 +134,19 @@ impl Db {
             page_cache: RefCell::new(None),
             epoch: Cell::new(0),
             type_names: RefCell::new(None),
+            type_items: RefCell::new(None),
             type_ranks: RefCell::new(None),
             tag_partitions: RefCell::new(None),
             tag_ranks: RefCell::new(None),
             tag_cache: RefCell::new(Vec::new()),
             cross_dict_cache: RefCell::new(CrossDictCache::default()),
+            indexed_dirs_cache: RefCell::new(None),
             #[cfg(test)]
             tag_query_count: Cell::new(0),
+            #[cfg(test)]
+            search_query_count: Cell::new(0),
+            #[cfg(test)]
+            write_query_count: Cell::new(0),
             #[cfg(test)]
             read_only: false,
         })
@@ -210,11 +222,22 @@ impl Db {
         self.epoch.set(self.epoch.get().wrapping_add(1));
         self.page_cache.borrow_mut().take();
         self.type_names.borrow_mut().take();
+        self.type_items.borrow_mut().take();
         self.type_ranks.borrow_mut().take();
         self.tag_partitions.borrow_mut().take();
         self.tag_ranks.borrow_mut().take();
         self.tag_cache.borrow_mut().clear();
         self.cross_dict_cache.borrow_mut().clear();
+        self.indexed_dirs_cache.borrow_mut().take();
+    }
+
+    pub(super) fn invalidate_items_cache(&self) {
+        self.epoch.set(self.epoch.get().wrapping_add(1));
+        self.page_cache.borrow_mut().take();
+    }
+
+    pub(crate) fn invalidate_tag_partitions(&self) {
+        self.tag_partitions.borrow_mut().take();
     }
 
     #[cfg(test)]
@@ -232,6 +255,37 @@ impl Db {
         self.tag_query_count.set(self.tag_query_count.get() + 1);
     }
 
+    #[cfg(test)]
+    pub(crate) fn reset_search_query_count(&self) {
+        self.search_query_count.set(0);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn search_query_count(&self) -> usize {
+        self.search_query_count.get()
+    }
+
+    fn count_search_query(&self) {
+        #[cfg(test)]
+        self.search_query_count
+            .set(self.search_query_count.get() + 1);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_write_query_count(&self) {
+        self.write_query_count.set(0);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn write_query_count(&self) -> usize {
+        self.write_query_count.get()
+    }
+
+    pub(super) fn count_write_query(&self) {
+        #[cfg(test)]
+        self.write_query_count.set(self.write_query_count.get() + 1);
+    }
+
     fn refresh_type_configs(&self) {
         // Fall back to existing registered type configs if DB reload fails.
         let _ = self.registry.load_type_configs(&self.store);
@@ -241,51 +295,151 @@ impl Db {
         resolve_type_properties(&self.registry, tag_type)
     }
 
-    fn tag_partitions(&self) -> BTreeMap<String, usize> {
-        if let Some(cached) = self.tag_partitions.borrow().clone() {
+    pub fn indexed_dirs(&self) -> Vec<PathBuf> {
+        if let Some(cached) = self.indexed_dirs_cache.borrow().clone() {
             return cached;
         }
+        let mut dirs = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        // Best-effort lookup: dir autocomplete simply omits dirs on error.
+        let found_dirs = self.items("is_dir:true").unwrap_or_default();
+        for item in found_dirs {
+            if let Some(p) = super::tags::item_path(&item) {
+                if seen.insert(p.clone()) {
+                    dirs.push(p);
+                }
+            }
+        }
+        // Include parent dirs of indexed files in case dir items are absent.
+        let files = self.items("parentdir:*").unwrap_or_default();
+        for item in files {
+            let parent = super::tags::parentdir(&item);
+            if !parent.is_empty() {
+                let p = PathBuf::from(parent);
+                if seen.insert(p.clone()) {
+                    dirs.push(p);
+                }
+            }
+        }
+        self.indexed_dirs_cache.replace(Some(dirs.clone()));
+        dirs
+    }
+
+    pub fn is_dir_indexed(&self, dir: &Path) -> bool {
+        let mut anchor = dir;
+        while !anchor.exists() {
+            let Some(parent) = anchor.parent() else {
+                return false;
+            };
+            if parent == anchor || parent.as_os_str().is_empty() {
+                return false;
+            }
+            anchor = parent;
+        }
+        let abs = std::path::absolute(anchor)
+            .unwrap_or_else(|_| anchor.to_path_buf());
+        let canon = std::fs::canonicalize(&abs).unwrap_or(abs);
+        // Fall back to false if lookup fails so user receives the warning.
+        self.ids_of(&[canon])
+            .map(|ids| !ids.is_empty())
+            .unwrap_or(false)
+    }
+
+    fn ensure_tag_partitions_loaded(&self) {
+        if self.tag_partitions.borrow().is_some() {
+            return;
+        }
         let counts = scan_tag_partitions(&self.store);
-        self.tag_partitions.replace(Some(counts.clone()));
-        counts
+        self.tag_partitions.replace(Some(counts));
     }
 
     pub(crate) fn partition_origins(&self, type_name: &str) -> usize {
-        self.tag_partitions().get(type_name).copied().unwrap_or(0)
+        self.ensure_tag_partitions_loaded();
+        self.tag_partitions
+            .borrow()
+            .as_ref()
+            .and_then(|map| map.get(type_name).copied())
+            .unwrap_or(0)
+    }
+
+    fn ensure_tag_ranks_loaded(&self) {
+        if self.tag_ranks.borrow().is_some() {
+            return;
+        }
+        let mut ranks = HashMap::new();
+        for item in self.short_hits("tag:*", None) {
+            let stored_def =
+                item.item_kind == ItemKind::Tag && item.id.is_stored();
+            let entry = (item.rank, stored_def);
+            let key = definition_key(&item);
+            if let Some(parsed) = parse_tag_title(&key) {
+                ranks.insert(tag_text(&parsed), entry);
+            }
+            ranks.insert(key, entry);
+        }
+        self.tag_ranks.replace(Some(ranks));
     }
 
     /// Return the stored tag definition's rank if known, using a lazy cache.
     pub fn tag_rank(&self, tag: &TypedTag) -> Option<i64> {
-        if self.tag_ranks.borrow().is_none() {
-            let mut ranks = HashMap::new();
-            for item in self.short_hits("tag:*", None) {
-                let key = definition_key(&item);
-                if let Some(parsed) = parse_tag_title(&key) {
-                    ranks.insert(tag_text(&parsed), item.rank);
-                }
-                ranks.insert(key, item.rank);
-            }
-            self.tag_ranks.replace(Some(ranks));
-        }
+        self.ensure_tag_ranks_loaded();
         let key = tag_text(tag);
-        self.tag_ranks.borrow().as_ref()?.get(&key).copied()
+        self.tag_ranks
+            .borrow()
+            .as_ref()?
+            .get(&key)
+            .map(|(rank, _)| *rank)
     }
 
-    /// Return the stored type definition's rank (defaults to 0).
+    /// Return true if `tag` is already present in the cached tag catalog.
+    pub(crate) fn is_known_tag_cached(&self, tag: &TypedTag) -> bool {
+        self.ensure_tag_ranks_loaded();
+        let key = tag_text(tag);
+        self.tag_ranks
+            .borrow()
+            .as_ref()
+            .is_some_and(|map| map.contains_key(&key))
+    }
+
+    /// Return true if `tag` has a stored `ItemKind::Tag` definition (cached).
+    pub(crate) fn is_stored_tag_def_cached(&self, tag: &TypedTag) -> bool {
+        self.ensure_tag_ranks_loaded();
+        let key = tag_text(tag);
+        self.tag_ranks
+            .borrow()
+            .as_ref()
+            .and_then(|map| map.get(&key))
+            .is_some_and(|(_, stored_def)| *stored_def)
+    }
+
+    /// Return the stored type definition's rank in `1r = 1000` units.
     pub fn type_rank(&self, kind: &TagType) -> i64 {
         if self.type_ranks.borrow().is_none() {
-            let mut ranks = HashMap::new();
-            for item in self.short_hits("type:*", None) {
-                ranks.insert(definition_key(&item), item.rank);
-            }
-            self.type_ranks.replace(Some(ranks));
+            // Definitions table may be absent before indexing; default empty.
+            let map =
+                ttfm::rank::get_type_ranks(&self.store).unwrap_or_default();
+            self.type_ranks.replace(Some(map));
         }
         let key = kind.to_string();
-        self.type_ranks
+        if let Some(rank) = self
+            .type_ranks
             .borrow()
             .as_ref()
             .and_then(|map| map.get(&key).copied())
-            .unwrap_or(0)
+        {
+            return rank;
+        }
+        ttfm::rank::get_rank_by_name(&self.registry, &key)
+            .saturating_mul(super::rank_adjust::RANK_UNIT)
+    }
+
+    fn ensure_type_names_loaded(&self) {
+        if self.type_names.borrow().is_some() {
+            return;
+        }
+        let mut names = self.titles("type:*");
+        names.retain(|name| !name.eq_ignore_ascii_case("null"));
+        self.type_names.replace(Some(names));
     }
 
     pub fn all_type_names(&self) -> Vec<String> {
@@ -293,14 +447,16 @@ impl Db {
     }
 
     fn type_names(&self) -> Vec<String> {
-        if let Some(cached) = self.type_names.borrow().clone() {
-            return cached;
-        }
-        let mut names = self.titles("type:*");
-        names.retain(|name| !name.eq_ignore_ascii_case("null"));
-        let cached = names.clone();
-        self.type_names.replace(Some(cached));
-        names
+        self.ensure_type_names_loaded();
+        self.type_names.borrow().clone().unwrap_or_default()
+    }
+
+    pub(super) fn contains_type_name(&self, name: &str) -> bool {
+        self.ensure_type_names_loaded();
+        self.type_names
+            .borrow()
+            .as_ref()
+            .is_some_and(|names| names.iter().any(|n| n == name))
     }
 
     fn slice_page(
@@ -321,6 +477,29 @@ impl Db {
         resp
     }
 
+    pub(super) fn find_in_type_items_cached(&self, name: &str) -> Option<Item> {
+        if self.type_items.borrow().is_none() {
+            let found = self.items("type:*").ok()?;
+            self.type_items.replace(Some(found));
+        }
+        let guard = self.type_items.borrow();
+        let found = guard.as_ref()?;
+        let mut fallback: Option<&Item> = None;
+        for item in found {
+            if item.item_kind != ItemKind::Type || definition_key(item) != name
+            {
+                continue;
+            }
+            if item.id.is_stored() {
+                return Some(item.clone());
+            }
+            if fallback.is_none() {
+                fallback = Some(item);
+            }
+        }
+        fallback.cloned()
+    }
+
     pub fn search(
         &self,
         query: &str,
@@ -331,6 +510,7 @@ impl Db {
                 cache: false,
                 ..options
             };
+            self.count_search_query();
             return ttfm::search::search_nowarn(
                 &self.store,
                 &self.registry,
@@ -349,6 +529,7 @@ impl Db {
                 cache: false,
                 ..options.clone()
             };
+            self.count_search_query();
             let full = ttfm::search::search_nowarn(
                 &self.store,
                 &self.registry,
@@ -376,8 +557,29 @@ impl Db {
         ))
     }
 
+    pub fn all_items_with_order(
+        &self,
+        query: &str,
+        order: Vec<SortOrder>,
+    ) -> Result<Vec<Item>> {
+        if let Some(cached) = self.page_cache.borrow().as_ref() {
+            if cached.matches(query, &order, Seed::Default, false) {
+                return Ok(cached.items.clone());
+            }
+        }
+        Ok(self
+            .search(
+                query,
+                SearchOptions {
+                    order,
+                    ..Default::default()
+                },
+            )?
+            .results)
+    }
+
     pub fn items(&self, query: &str) -> Result<Vec<Item>> {
-        Ok(self.search(query, SearchOptions::default())?.results)
+        self.all_items_with_order(query, Vec::new())
     }
 
     pub fn panel_candidates(&self, text: &str) -> Vec<String> {
@@ -446,9 +648,13 @@ impl Db {
         offset: usize,
         limit: usize,
         random_seed: Option<u64>,
+        rank_desc: bool,
     ) -> SearchOptions {
         let (order, seed) = match random_seed {
             Some(s) => (vec![SortOrder::random()], Seed::Value(s)),
+            None if rank_desc => {
+                (vec![SortOrder::desc(SType::Rank)], Seed::Default)
+            }
             None => (Vec::new(), Seed::Default),
         };
         SearchOptions {
@@ -470,7 +676,9 @@ impl Db {
         random_seed: Option<u64>,
     ) -> (Vec<String>, bool) {
         self.count_tag_query();
-        let options = Self::short_page_options(offset, limit, random_seed);
+        let rank_desc = query.contains('*');
+        let options =
+            Self::short_page_options(offset, limit, random_seed, rank_desc);
         let found = ttfm::search::search_nowarn(
             &self.store,
             &self.registry,
@@ -502,7 +710,8 @@ impl Db {
         random_seed: Option<u64>,
     ) -> (Vec<Option<TypedTag>>, bool) {
         self.count_tag_query();
-        let options = Self::short_page_options(offset, limit, random_seed);
+        let options =
+            Self::short_page_options(offset, limit, random_seed, false);
         let found = ttfm::search::search_nowarn(
             &self.store,
             &self.registry,
@@ -675,19 +884,21 @@ pub(crate) fn fetch_items_by_ids(db: &Db, ids: &[ItemId]) -> Result<Vec<Item>> {
 pub(crate) fn refresh_focus_items_from(
     db: &Db,
     focus_items: &[Item],
+    fresh_items: &[Item],
 ) -> (Vec<ItemId>, Vec<Item>) {
-    let normal_ids: Vec<ItemId> = focus_items
+    let missing_ids: Vec<ItemId> = focus_items
         .iter()
         .filter(|item| {
             !matches!(item.item_kind, ItemKind::Tag | ItemKind::Type)
                 && item.id.is_stored()
+                && !fresh_items.iter().any(|f| f.id == item.id)
         })
         .map(|item| item.id)
         .collect();
-    let batch = if normal_ids.is_empty() {
+    let batch = if missing_ids.is_empty() {
         Ok(Vec::new())
     } else {
-        fetch_items_by_ids(db, &normal_ids)
+        fetch_items_by_ids(db, &missing_ids)
     };
     let refreshed: Vec<Item> = focus_items
         .iter()
@@ -698,10 +909,16 @@ pub(crate) fn refresh_focus_items_from(
             ItemKind::Type => db
                 .find_type_item(&TagType::from(definition_key(item)))
                 .or_else(|| Some(item.clone())),
-            _ if item.id.is_stored() => match &batch {
-                Ok(found) => found.iter().find(|f| f.id == item.id).cloned(),
-                Err(_) => Some(item.clone()),
-            },
+            _ if item.id.is_stored() => fresh_items
+                .iter()
+                .find(|f| f.id == item.id)
+                .cloned()
+                .or_else(|| match &batch {
+                    Ok(found) => {
+                        found.iter().find(|f| f.id == item.id).cloned()
+                    }
+                    Err(_) => Some(item.clone()),
+                }),
             _ => Some(item.clone()),
         })
         .collect();

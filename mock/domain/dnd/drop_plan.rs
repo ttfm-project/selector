@@ -1,7 +1,7 @@
 use ttfm::query::{BasicOp, ComparisonNode, ComparisonOp, Operand};
 use ttfm::{QueryNode, TypedTag};
 
-use crate::domain::tags::is_droppable;
+use crate::domain::tags::{is_drop_addable, is_droppable};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Branch {
@@ -85,7 +85,7 @@ fn not_equal_tag(comparison: &ComparisonNode) -> Option<TypedTag> {
 
 fn leaf(tag: TypedTag) -> Branch {
     Branch {
-        add: is_droppable(&tag).then_some(tag).into_iter().collect(),
+        add: is_drop_addable(&tag).then_some(tag).into_iter().collect(),
         remove: Vec::new(),
     }
 }
@@ -103,8 +103,12 @@ fn cross(left: &[Branch], right: &[Branch]) -> Vec<Branch> {
 }
 
 fn subtract(mut left: Vec<Branch>, right: &[Branch]) -> Vec<Branch> {
-    let removed: Vec<TypedTag> =
-        right.iter().flat_map(|branch| branch.add.clone()).collect();
+    let removed: Vec<TypedTag> = right
+        .iter()
+        .flat_map(|branch| {
+            branch.add.iter().filter(|t| is_droppable(t)).cloned()
+        })
+        .collect();
     for branch in &mut left {
         extend_unique(&mut branch.remove, &removed);
     }

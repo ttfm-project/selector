@@ -10,8 +10,8 @@ use ttfm::types::{ItemId, SType};
 use ttfm::{Item, ItemKind, Origin, TypedTag};
 
 use super::helpers::{
-    descendants, drain, has_named as find_named, listen, named, pump_layout,
-    pump_once,
+    capture_widget_png, descendants, drain, has_named as find_named, listen,
+    named, pump, pump_layout, pump_once, ScopedCss,
 };
 use crate::app::{
     blocked_by_delete_preview, copy_image_to_clipboard, focus_key_action,
@@ -907,6 +907,12 @@ fn focus_click_reuses_side_library_chips_and_keeps_preview_and_exclusions() {
         let dir = TempHome::new("focus-click-reuse-chips");
         let db = Db::shared_samples();
         let mut app = crate::app::App::new_for_test(db.clone(), &dir);
+        app.window.set_default_size(1200, 780);
+        app.window.present();
+        crate::pump_until(std::time::Duration::from_secs(2), || {
+            app.window.is_mapped() && app.window.width() > 0
+        });
+        pump_layout();
         let main_rs = db.items("name:main.rs").unwrap()[0].clone();
         let tag_project = parse_tag("project:selector").unwrap();
         let tag_status = parse_tag("status:todo").unwrap();
@@ -958,11 +964,32 @@ fn focus_click_reuses_side_library_chips_and_keeps_preview_and_exclusions() {
         let attached = app.side.visible_attached_tag_order_for_test();
         assert!(attached.contains(&tag_project), "{attached:?}");
         assert!(attached.contains(&tag_status), "{attached:?}");
+        let selected_frame = named(&app.side.inspector, "selected-tags-frame");
+        assert!(!selected_frame.is_visible());
+        let drawer_keys = app.list.focus.visible_tag_keys_for_test();
+        assert!(
+            drawer_keys.contains(&"project:selector".to_string())
+                && drawer_keys.contains(&"status:todo".to_string()),
+            "drawer must show attached tags in Medium mode: {drawer_keys:?}"
+        );
+        app.handle(Msg::SetFocusPreviewMode(FocusPreviewMode::Large))
+            .unwrap();
+        app.refresh();
+        assert!(selected_frame.is_visible());
+        app.handle(Msg::SetFocusPreviewMode(FocusPreviewMode::Medium))
+            .unwrap();
+        app.refresh();
+        assert!(!selected_frame.is_visible());
         let focused_lib = app.side.visible_library_tag_order_for_test();
         assert!(
-            !focused_lib.contains(&tag_project)
-                && !focused_lib.contains(&tag_status),
-            "attached tags must not appear in visible library: {focused_lib:?}"
+            focused_lib.contains(&tag_project)
+                && focused_lib.contains(&tag_status),
+            "attached tags must stay visible in library: {focused_lib:?}"
+        );
+        assert_eq!(
+            app.side.library_chip_widget_ptr_for_test(&tag_project),
+            Some(project_ptr),
+            "attached library chip widget must be reused on focus"
         );
         assert_eq!(
             app.side.library_chip_widget_ptr_for_test(&survivor),
@@ -1069,7 +1096,7 @@ fn focus_card_medium_scales_across_large_medium_and_small_windows() {
             pump_layout();
         };
 
-        // Large pane: expands proportionally (72%).
+        // Large pane: expands proportionally (54% width, 72% height).
         let guard = crate::test_window(1100, 740, &overlay);
         items.show(
             false,
@@ -1081,22 +1108,22 @@ fn focus_card_medium_scales_across_large_medium_and_small_windows() {
         );
         wait_size(1100, 740);
         let (lw, lh) = focus_medium_card_size(dimmer.width(), dimmer.height());
-        assert!(lw > 560 && lh > 440, "expected growth: ({lw}, {lh})");
+        assert!(lw > 500 && lh > 440, "expected growth: ({lw}, {lh})");
         assert_eq!((card.width(), card.height()), (lw, lh));
         drop(guard);
 
-        // Medium pane: holds base size 560x440.
+        // Medium pane: holds base size 500x440.
         let guard = crate::test_window(700, 550, &overlay);
         wait_size(700, 550);
-        assert_eq!((card.width(), card.height()), (560, 440));
+        assert_eq!((card.width(), card.height()), (500, 440));
         drop(guard);
 
         // Small pane: shrinks inside frame margin (pane - 32).
         let guard = crate::test_window(480, 380, &overlay);
         wait_size(480, 380);
         let (sw, sh) = focus_medium_card_size(dimmer.width(), dimmer.height());
-        assert!(sw < 560 && sh < 440, "expected shrink: ({sw}, {sh})");
-        assert!(card.width() < 560, "card.width={}", card.width());
+        assert!(sw < 500 && sh < 440, "expected shrink: ({sw}, {sh})");
+        assert!(card.width() < 500, "card.width={}", card.width());
         assert!(card.height() < 440, "card.height={}", card.height());
         assert!(
             card.width() <= dimmer.width(),
@@ -1129,5 +1156,383 @@ fn focus_card_medium_scales_across_large_medium_and_small_windows() {
             card.width(),
             dimmer.width()
         );
+    });
+}
+
+#[test]
+fn app_window_and_focus_card_shrink_together_with_css_and_titlebar() {
+    use std::time::Duration;
+
+    struct ScopedCss {
+        display: gdk::Display,
+        provider: gtk::CssProvider,
+    }
+    impl Drop for ScopedCss {
+        fn drop(&mut self) {
+            gtk::style_context_remove_provider_for_display(
+                &self.display,
+                &self.provider,
+            );
+        }
+    }
+
+    crate::on_gtk_thread(|| {
+        let display = gdk::Display::default().expect("display");
+        let provider = gtk::CssProvider::new();
+        provider.load_from_string(crate::kit::style::MOCK_CSS);
+        gtk::style_context_add_provider_for_display(
+            &display,
+            &provider,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+        let _css_guard = ScopedCss { display, provider };
+        let dir = TempHome::new("focus-shrink-with-css");
+        let db = Rc::new(Db::with_samples().unwrap());
+        let mut app =
+            crate::app::App::new_for_test_with_titlebar(db.clone(), &dir);
+        app.window.present();
+        crate::pump_until(Duration::from_secs(2), || {
+            app.window.is_mapped() && app.window.width() > 0
+        });
+        pump_layout();
+
+        let (win_min_w, _, _, _) =
+            app.window.measure(gtk::Orientation::Horizontal, -1);
+        assert!(
+            win_min_w <= 600,
+            "window min width must shrink below old lock: {win_min_w}"
+        );
+
+        let query_frame = descendants(app.bar.header.upcast_ref())
+            .into_iter()
+            .find(|w| w.has_css_class("ttql-input-box"))
+            .expect("query bar frame must exist");
+        assert!(
+            query_frame.width() >= 550,
+            "query bar must still expand wide at 1200px: {}",
+            query_frame.width()
+        );
+
+        let paned = descendants(app.window.upcast_ref())
+            .into_iter()
+            .find_map(|w| w.downcast::<gtk::Paned>().ok())
+            .expect("main Paned must exist");
+        let dimmer = app.list.focus.dimmer.clone();
+        let card = app.list.focus.card.clone();
+
+        let readme = db.items("name:README.md").unwrap()[0].clone();
+        app.focus_on(vec![readme.id]);
+        app.refresh();
+        crate::pump_until(Duration::from_secs(2), || card.width() >= 500);
+        pump_layout();
+
+        // Narrow center pane while focus card stays open.
+        paned.set_position(360);
+        crate::pump_until(Duration::from_secs(2), || {
+            dimmer.width() > 0 && dimmer.width() <= 380 && card.width() < 400
+        });
+        pump_layout();
+        assert!(
+            card.width() <= dimmer.width() && card.width() < 400,
+            "card={} dimmer={}",
+            card.width(),
+            dimmer.width()
+        );
+        let font_dec = named(&card, "focus-text-font-dec");
+        assert!(!font_dec.is_visible(), "toolbar must hide when narrow");
+        assert!(find_named(&card, "focus-more-actions-btn"));
+
+        // Widen back: toolbar and inline buttons restore.
+        paned.set_position(860);
+        crate::pump_until(Duration::from_secs(2), || {
+            dimmer.width() >= 600 && font_dec.is_visible()
+        });
+        pump_layout();
+        assert!(font_dec.is_visible());
+
+        // Compact card with long title also shrinks inside narrow center pane.
+        let mut long_item =
+            Item::new_empty(ItemId::Stored(199), ItemKind::Item);
+        long_item.tags.push(
+            TypedTag::new(SType::Name, "long_focus_item_title_".repeat(4)),
+            Origin::User,
+        );
+        app.list
+            .show(false, false, &[long_item], Some(false), &[], None);
+        paned.set_position(340);
+        crate::pump_until(Duration::from_secs(2), || {
+            dimmer.width() > 0
+                && dimmer.width() <= 360
+                && card.width() <= dimmer.width()
+        });
+        pump_layout();
+        assert!(
+            card.width() <= dimmer.width(),
+            "compact card={} dimmer={}",
+            card.width(),
+            dimmer.width()
+        );
+    });
+}
+
+#[test]
+fn focus_card_tag_area_drawer_modes_filter_stowed_resize_and_large_fallback() {
+    use crate::focus::tag_area::model::{
+        FocusTagViewMode, COLOR_TYPE_MATCH, COLOR_TYPE_UNMATCH,
+    };
+
+    crate::on_gtk_thread(|| {
+        let cap_dir = std::env::var_os("MOCK_FOCUS_CAPTURE_DIR")
+            .map(std::path::PathBuf::from);
+        let _css = ScopedCss::load();
+        crate::kit::install_default_icon_theme();
+        let _dark_css = cap_dir.as_ref().map(|dir| {
+            fs::create_dir_all(dir).unwrap();
+            ScopedCss::load_str(
+                "@define-color theme_bg_color #242428;\n\
+                 @define-color theme_base_color #1e1e22;\n\
+                 @define-color theme_fg_color #f2f1f0;\n\
+                 window, .background { background-color: #242428; \
+                 color: #f2f1f0; }",
+            )
+        });
+        let snap = |name: &str, widget: &gtk::Widget| {
+            let Some(dir) = &cap_dir else {
+                return;
+            };
+            let path = dir.join(name);
+            let mut last_err = String::new();
+            for _ in 0..8 {
+                widget.queue_draw();
+                pump(std::time::Duration::from_millis(40));
+                match capture_widget_png(widget, &path) {
+                    Ok((w, h)) if w > 0 && h > 0 => return,
+                    Ok((w, h)) => last_err = format!("zero size {w}x{h}"),
+                    Err(err) => last_err = err,
+                }
+            }
+            panic!("capture {name} failed: {last_err}");
+        };
+
+        let dir = TempHome::new("focus-tag-area-drawer-e2e");
+        let db = Rc::new(Db::with_samples().unwrap());
+        let mut app =
+            crate::app::App::new_for_test_with_titlebar(db.clone(), &dir);
+        app.window.present();
+        crate::pump_until(std::time::Duration::from_secs(2), || {
+            app.window.is_mapped() && app.window.width() > 0
+        });
+        let readme = db.items("name:README.md").unwrap()[0].clone();
+        app.handle(Msg::ClickItem {
+            id: readme.id,
+            ctrl: false,
+            shift: false,
+        })
+        .unwrap();
+        app.refresh();
+        pump_layout();
+
+        let win_child = app.window.child().unwrap();
+        let shell = named(&app.list.root, "focus-card-shell");
+        let panel = named(&shell, "fc-tag-panel");
+        assert!(panel.is_visible());
+        let selected_frame = named(&app.side.inspector, "selected-tags-frame");
+        assert!(!selected_frame.is_visible());
+        if app.list.focus.nav_prev.is_visible()
+            && app.list.focus.nav_next.is_visible()
+        {
+            let dimmer = &app.list.focus.dimmer;
+            let sb = shell.compute_bounds(dimmer).unwrap();
+            let pb = app.list.focus.nav_prev.compute_bounds(dimmer).unwrap();
+            let nb = app.list.focus.nav_next.compute_bounds(dimmer).unwrap();
+            assert!(
+                sb.x() >= pb.x() + pb.width() - 0.5,
+                "shell overlaps nav_prev: shell={} prev={}",
+                sb.x(),
+                pb.x() + pb.width()
+            );
+            assert!(
+                sb.x() + sb.width() <= nb.x() + 0.5,
+                "shell overlaps nav_next: shell_end={} next={}",
+                sb.x() + sb.width(),
+                nb.x()
+            );
+        }
+        snap("01_full_medium_tag_list.png", &win_child);
+        snap("01_card_medium_tag_list.png", &shell);
+
+        assert_eq!(
+            app.ui_prefs.data.focus_tag_view_mode,
+            FocusTagViewMode::TagList
+        );
+        let resize_handle = named(&shell, "fc-resize-handle");
+        assert_eq!(
+            resize_handle.cursor().and_then(|c| c.name()).as_deref(),
+            Some("pointer")
+        );
+        let collapse_btn = named(&shell, "fc-collapse-btn");
+        assert!(find_named(&collapse_btn, "fc-strip-chevron"));
+        let motion_on = |w: &gtk::Widget| {
+            let ctrls = w.observe_controllers();
+            (0..ctrls.n_items())
+                .filter_map(|i| ctrls.item(i))
+                .find_map(|c| c.downcast::<gtk::EventControllerMotion>().ok())
+                .expect("EventControllerMotion must exist")
+        };
+        let handle_motion = motion_on(&resize_handle);
+        assert!(!collapse_btn.has_css_class("fc-strip-linked-hover"));
+        handle_motion.emit_by_name::<()>("enter", &[&4.0_f64, &4.0_f64]);
+        assert!(collapse_btn.has_css_class("fc-strip-linked-hover"));
+        handle_motion.emit_by_name::<()>("leave", &[]);
+        assert!(!collapse_btn.has_css_class("fc-strip-linked-hover"));
+
+        let strip_motion = motion_on(&collapse_btn);
+        assert!(!resize_handle.has_css_class("fc-end-cap-linked-hover"));
+        strip_motion.emit_by_name::<()>("enter", &[&4.0_f64, &4.0_f64]);
+        assert!(resize_handle.has_css_class("fc-end-cap-linked-hover"));
+        strip_motion.emit_by_name::<()>("leave", &[]);
+        assert!(!resize_handle.has_css_class("fc-end-cap-linked-hover"));
+
+        let expanded_card_w = app.list.focus.card.width();
+        let dimmer = app.list.focus.dimmer.clone();
+        let exp_bounds = shell.compute_bounds(&dimmer).unwrap();
+        let exp_left = exp_bounds.x();
+        let exp_right =
+            dimmer.width() as f32 - (exp_bounds.x() + exp_bounds.width());
+        assert!(
+            (exp_left - exp_right).abs() <= 2.0,
+            "expanded focus shell must be centered: left={exp_left} right={exp_right}"
+        );
+        for kept in ["mtime", "parentdir", "extension", "size"] {
+            assert!(
+                !app.list.focus.tag_area.is_stowed_for_test(kept),
+                "{kept} must remain in main by default"
+            );
+        }
+        for stowed in [
+            "name",
+            "filename",
+            "path",
+            "stem",
+            "is_dir",
+            "itemfile",
+            "itemfile_type",
+            "itemdata",
+            "filelink",
+            "rank",
+            "selector_rank_boost",
+        ] {
+            assert!(
+                app.list.focus.tag_area.is_stowed_for_test(stowed),
+                "{stowed} must be stowed by default"
+            );
+        }
+        let main_scroll = named(&shell, "fc-main-scroll");
+        let first_lbl = named(&main_scroll, "fc-row-label-col")
+            .downcast::<gtk::Label>()
+            .unwrap();
+        assert!(first_lbl.has_css_class("fc-row-label-col"));
+        let parent_row = named(&main_scroll, "fc-row-type-col")
+            .downcast::<gtk::Label>()
+            .unwrap();
+        assert!(parent_row.wraps());
+
+        // Collapse via message and verify narrow icon-only tab + end-cap.
+        app.handle(Msg::SetFocusTagCollapsed(true)).unwrap();
+        app.refresh();
+        pump_layout();
+        assert_eq!(app.list.focus.card.width(), expanded_card_w);
+        let col_bounds = shell.compute_bounds(&dimmer).unwrap();
+        assert!(
+            (col_bounds.x() - exp_left).abs() <= 1.5,
+            "collapsed shell must keep expanded left x: col={} exp={exp_left}",
+            col_bounds.x()
+        );
+        let tab = named(&shell, "fc-collapsed-tab");
+        assert!(tab.is_visible());
+        assert!(find_named(&tab, "fc-collapsed-end-cap"));
+        assert!(!find_named(&shell, "fc-tag-panel"));
+        snap("02_card_collapsed.png", &shell);
+
+        // Expand back and cycle through TagCloud -> LabelList -> TagList.
+        app.handle(Msg::SetFocusTagCollapsed(false)).unwrap();
+        app.handle(Msg::SetFocusTagViewMode(FocusTagViewMode::TagCloud))
+            .unwrap();
+        app.refresh();
+        pump_layout();
+        assert!(find_named(&shell, "fc-tag-panel"));
+        snap("03_card_tag_cloud.png", &shell);
+
+        app.handle(Msg::SetFocusTagViewMode(FocusTagViewMode::LabelList))
+            .unwrap();
+        app.refresh();
+        pump_layout();
+        assert!(find_named(&shell, "fc-tag-panel"));
+        snap("04_card_label_list.png", &shell);
+
+        app.handle(Msg::SetFocusTagViewMode(FocusTagViewMode::TagList))
+            .unwrap();
+        app.refresh();
+        pump_layout();
+
+        // Filter entry highlights matching characters and auto-expands stowed.
+        let entry = named(&shell, "fc-filter-entry")
+            .downcast::<gtk::Entry>()
+            .unwrap();
+        entry.set_text("proj");
+        pump_layout();
+        let ms = named(&shell, "fc-main-scroll");
+        let proj_lbl = named(&ms, "fc-row-type-col")
+            .downcast::<gtk::Label>()
+            .unwrap();
+        let markup = proj_lbl.label();
+        assert!(
+            markup.contains(COLOR_TYPE_MATCH)
+                && markup.contains(COLOR_TYPE_UNMATCH),
+            "expected filter highlight markup, got: {markup}"
+        );
+        snap("05_card_filter_proj.png", &shell);
+        entry.set_text("README");
+        pump_layout();
+        assert!(find_named(&shell, "fc-stowed-drawer"));
+        snap("06_card_filter_stowed.png", &shell);
+        entry.set_text("");
+        pump_layout();
+
+        // Step selection with Up/Down messages.
+        app.handle(Msg::FocusTagStepSelection(1)).unwrap();
+        app.refresh();
+        pump_layout();
+        let selected_rows = descendants(&named(&shell, "fc-main-scroll"))
+            .into_iter()
+            .filter(|w| w.has_css_class("fc-list-row-selected"))
+            .count();
+        assert_eq!(selected_rows, 1);
+        snap("07_card_selected_tag.png", &shell);
+
+        // Large preview hides Focus Tag Area and shows Right Pane frame.
+        app.handle(Msg::SetFocusPreviewMode(FocusPreviewMode::Large))
+            .unwrap();
+        app.refresh();
+        pump_layout();
+        assert!(!named(&shell, "fc-attach-slot").is_visible());
+        assert!(selected_frame.is_visible());
+        snap("08_full_large_preview.png", &win_child);
+
+        // Returning to Medium restores drawer and hides Right Pane frame.
+        app.handle(Msg::SetFocusPreviewMode(FocusPreviewMode::Medium))
+            .unwrap();
+        app.refresh();
+        pump_layout();
+        assert!(named(&shell, "fc-attach-slot").is_visible());
+        assert!(!selected_frame.is_visible());
+
+        if cap_dir.is_some() {
+            app.handle(Msg::FocusType(ttfm::TagType::from("project")))
+                .unwrap();
+            app.refresh();
+            pump_layout();
+            snap("09_card_compact.png", &shell);
+        }
     });
 }

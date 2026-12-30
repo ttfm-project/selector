@@ -511,3 +511,119 @@ fn blank_area_right_click_respects_cards_trash_and_focus_modes() {
         );
     });
 }
+
+#[test]
+fn empty_create_card_and_uncreatable_right_click_menu() {
+    crate::on_gtk_thread(|| {
+        let dir = TempHome::new("empty-create-card");
+        let db = Rc::new(Db::with_samples().unwrap());
+        let mut app = crate::app::App::new_for_test(db.clone(), &dir);
+        let empty_card = descendants(app.list.root.upcast_ref())
+            .into_iter()
+            .find(|w| w.widget_name() == "empty-create-card")
+            .and_downcast::<gtk::Button>()
+            .expect("empty-create-card button must exist");
+
+        // Non-empty query hides empty-create-card.
+        app.handle(Msg::SetQuery("name:cat.png".into())).unwrap();
+        app.refresh();
+        pump_once();
+        assert!(!app.items.is_empty());
+        assert!(!empty_card.get_visible());
+
+        // Uncreatable 0-hit query hides card and still opens menu with reason.
+        app.handle(Msg::SetQuery("size:999999999".into())).unwrap();
+        app.refresh();
+        pump_once();
+        assert!(app.items.is_empty());
+        assert!(!empty_card.get_visible());
+        app.handle(Msg::OpenCreateMenu { x: 10.0, y: 10.0 })
+            .unwrap();
+        pump_once();
+        let notice = descendants(app.window.upcast_ref())
+            .into_iter()
+            .find(|w| w.widget_name() == "create-menu-disabled")
+            .and_downcast::<gtk::Label>()
+            .expect("uncreatable query must open menu with reason label");
+        assert!(!notice.text().is_empty());
+        app.panel.close();
+
+        // Creatable 0-hit query with 1 choice shows empty-create-card.
+        app.handle(Msg::SetQuery(
+            "item_kind:item & project:no_such_item_99".into(),
+        ))
+        .unwrap();
+        app.refresh();
+        pump_once();
+        assert!(app.items.is_empty());
+        assert!(empty_card.get_visible());
+
+        // Creatable 0-hit query with multiple choices opens menu on click.
+        app.handle(Msg::SetQuery("project:no_such_tag_xyz_99".into()))
+            .unwrap();
+        app.refresh();
+        pump_once();
+        assert!(app.items.is_empty());
+        assert!(empty_card.get_visible());
+        app.handle(Msg::ClickEmptyCreateCard { x: 20.0, y: 20.0 })
+            .unwrap();
+        pump_once();
+        let header = descendants(app.window.upcast_ref())
+            .into_iter()
+            .find(|w| w.widget_name() == "create-menu-header");
+        assert!(header.is_some(), "multi-choice click must open menu");
+        app.panel.close();
+    });
+}
+
+#[test]
+fn volatile_tag_def_stages_as_tag_and_registers_in_db() {
+    crate::on_gtk_thread(|| {
+        let dir = TempHome::new("volatile-tag-def");
+        let db = Rc::new(Db::with_samples().unwrap());
+        let mut app = crate::app::App::new_for_test(db.clone(), &dir);
+        let tag =
+            crate::domain::tags::parse_tag("project:vol_demo_99").unwrap();
+        let mut vol = ttfm::Item::new_empty(
+            ttfm::types::ItemId::Volatile(7),
+            ItemKind::Volatile,
+        );
+        vol.tags
+            .push(TypedTag::new("type", "tag"), ttfm::Origin::Builtin);
+        vol.tags.push(
+            TypedTag::new(SType::Name, "project:vol_demo_99"),
+            ttfm::Origin::Builtin,
+        );
+        app.items = vec![vol.clone()];
+        let def = crate::browser::def_drag_item(&vol)
+            .expect("volatile tag def must yield DefDragItem::Tag");
+        assert!(matches!(
+            def,
+            crate::domain::dnd::DefDragItem::Tag { ref tag, .. }
+                if *tag == crate::domain::tags::parse_tag("project:vol_demo_99").unwrap()
+        ));
+        app.handle(Msg::Dropped(
+            crate::kit::dnd::Payload::DefItems(vec![def]),
+            crate::kit::dnd::Zone::Stage,
+        ))
+        .unwrap();
+        assert!(app
+            .staged
+            .explicit()
+            .iter()
+            .chain(app.staged.temp().iter())
+            .any(|e| matches!(
+                &e.staged,
+                crate::stage::Staged::Tags(ts) if ts == std::slice::from_ref(&tag)
+            )));
+
+        app.handle(Msg::RegisterVolatileDef(
+            crate::domain::tags::VolatileDefTarget::Tag(tag.clone()),
+        ))
+        .unwrap();
+        assert!(
+            db.find_tag_item(&tag).is_some_and(|it| it.id.is_stored()),
+            "registered volatile tag def must be stored in DB"
+        );
+    });
+}

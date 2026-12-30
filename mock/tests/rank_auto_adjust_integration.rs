@@ -10,7 +10,7 @@ use crate::domain::db::{Db, TagCursor, TagFilter};
 use crate::domain::rank_adjust::{
     apply_edit_rank_boost, decay_rank_boosts, format_utc_timestamp,
     parse_utc_timestamp, CREATED_ITEM_RANK, CREATED_TYPE_RANK, EDIT_RANK_CAP,
-    SECONDS_PER_DAY, TAG_RANK_BOOST, TAG_RANK_UPDATED_AT,
+    RANK_UNIT, SECONDS_PER_DAY, TAG_RANK_BOOST, TAG_RANK_UPDATED_AT,
 };
 use crate::domain::tags::id_query;
 use crate::operations::new_item::{
@@ -162,12 +162,15 @@ fn edit_boost_caps_at_14_classifies_as_system_and_decays_daily_to_zero() {
     )
     .unwrap();
 
-    // Boost twice: rank 1 -> 2 -> 3, boost 1 -> 2.
+    // Boost twice: rank 1r -> 2r -> 3r, boost 1r -> 2r.
     apply_edit_rank_boost(&db, &[id], t0).unwrap();
     apply_edit_rank_boost(&db, &[id], t0 + 60).unwrap();
     let boosted = db.items(&id_query(&[id])).unwrap().pop().unwrap();
-    assert_eq!(boosted.rank, 3);
-    assert_eq!(boosted.get_tag_value(TAG_RANK_BOOST).as_deref(), Some("2"));
+    assert_eq!(boosted.rank, 3 * RANK_UNIT);
+    assert_eq!(
+        boosted.get_tag_value(TAG_RANK_BOOST).as_deref(),
+        Some("2000")
+    );
     let updated_raw = boosted.get_tag_value(TAG_RANK_UPDATED_AT).unwrap();
     assert_eq!(parse_utc_timestamp(&updated_raw), Some(t0 + 60));
     assert_eq!(updated_raw, format_utc_timestamp(t0 + 60));
@@ -211,47 +214,215 @@ fn edit_boost_caps_at_14_classifies_as_system_and_decays_daily_to_zero() {
         Some(TypedTag::new("project", "visible"))
     );
 
-    // Decay after 1 day: rank 3 -> 2, boost 2 -> 1.
+    // Decay after 1 day: rank 3r -> 2r, boost 2r -> 1r.
     let decayed_1 = decay_rank_boosts(&db, t0 + 60 + SECONDS_PER_DAY).unwrap();
     assert_eq!(decayed_1, 1);
     let after_1 = db.items(&id_query(&[id])).unwrap().pop().unwrap();
-    assert_eq!(after_1.rank, 2);
-    assert_eq!(after_1.get_tag_value(TAG_RANK_BOOST).as_deref(), Some("1"));
+    assert_eq!(after_1.rank, 2 * RANK_UNIT);
+    assert_eq!(
+        after_1.get_tag_value(TAG_RANK_BOOST).as_deref(),
+        Some("1000")
+    );
 
-    // Decay after another 5 days: clamped to boost 1 -> rank 1, both tags removed.
+    // Decay after another 5 days: clamped to boost 1r -> rank 1r, tags removed.
     let decayed_2 =
         decay_rank_boosts(&db, t0 + 60 + 6 * SECONDS_PER_DAY).unwrap();
     assert_eq!(decayed_2, 1);
     let after_2 = db.items(&id_query(&[id])).unwrap().pop().unwrap();
-    assert_eq!(after_2.rank, 1);
+    assert_eq!(after_2.rank, RANK_UNIT);
     assert!(after_2.get_tag_value(TAG_RANK_BOOST).is_none());
     assert!(after_2.get_tag_value(TAG_RANK_UPDATED_AT).is_none());
 
-    // Cap at 14: set rank 13 -> boost to 14 -> further boost leaves rank 14 untouched.
-    db.edit_noconfirm(&id_query(&[id]), Some("rank:13"), QueryType::Tag)
-        .unwrap();
+    // Cap at 14r: set rank 13r -> boost to 14r -> further boost leaves 14r.
+    db.edit_noconfirm(
+        &id_query(&[id]),
+        Some(&format!("rank:{}", 13 * RANK_UNIT)),
+        QueryType::Tag,
+    )
+    .unwrap();
     apply_edit_rank_boost(&db, &[id], t0).unwrap();
     let at_cap = db.items(&id_query(&[id])).unwrap().pop().unwrap();
     assert_eq!(at_cap.rank, EDIT_RANK_CAP);
-    assert_eq!(at_cap.get_tag_value(TAG_RANK_BOOST).as_deref(), Some("1"));
+    assert_eq!(
+        at_cap.get_tag_value(TAG_RANK_BOOST).as_deref(),
+        Some("1000")
+    );
     apply_edit_rank_boost(&db, &[id], t0 + 10).unwrap();
     let still_cap = db.items(&id_query(&[id])).unwrap().pop().unwrap();
     assert_eq!(still_cap.rank, EDIT_RANK_CAP);
     assert_eq!(
         still_cap.get_tag_value(TAG_RANK_BOOST).as_deref(),
-        Some("1")
+        Some("1000")
     );
 
-    // Decay from rank 0 + boost 1 returns to rank 0.
+    // Decay from rank 0 + boost 1r returns to rank 0.
     let zero_ids =
         run_plan(&db, &build_create_spec(&star[0], &CreateChoice::Item, "z"));
     let zid = zero_ids[0];
     db.edit_noconfirm(&id_query(&[zid]), Some("rank:0"), QueryType::Tag)
         .unwrap();
     apply_edit_rank_boost(&db, &[zid], t0).unwrap();
-    assert_eq!(db.items(&id_query(&[zid])).unwrap()[0].rank, 1);
+    assert_eq!(db.items(&id_query(&[zid])).unwrap()[0].rank, RANK_UNIT);
     decay_rank_boosts(&db, t0 + SECONDS_PER_DAY).unwrap();
     let z_done = db.items(&id_query(&[zid])).unwrap().pop().unwrap();
     assert_eq!(z_done.rank, 0);
     assert!(z_done.get_tag_value(TAG_RANK_BOOST).is_none());
+}
+
+#[test]
+fn db_set_type_ranks_persists_custom_and_builtin_type_ranks() {
+    let db = Db::with_samples().unwrap();
+    assert_eq!(db.type_rank(&TagType::from("size")), 8_000);
+    assert_eq!(db.type_rank(&TagType::from("mtime")), 7_000);
+    assert_eq!(db.type_rank(&TagType::from("parentdir")), 6_000);
+    assert_eq!(db.type_rank(&TagType::from("project")), 11_000);
+
+    let project = TagType::from("project");
+    let mtime = TagType::from("mtime");
+    db.set_type_ranks(&[(project.clone(), 15_000), (mtime.clone(), 16_000)])
+        .unwrap();
+
+    assert_eq!(db.type_rank(&project), 15_000);
+    assert_eq!(db.type_rank(&mtime), 16_000);
+
+    let page = db.all_type_entry_page_with_seed(
+        &TagFilter::default(),
+        TagCursor::default(),
+        None,
+    );
+    let mtime_pos = page
+        .entries
+        .iter()
+        .position(|e| e.tag_type == mtime)
+        .expect("mtime must appear in type page");
+    let project_pos = page
+        .entries
+        .iter()
+        .position(|e| e.tag_type == project)
+        .expect("project must appear in type page");
+    assert!(
+        mtime_pos < project_pos,
+        "mtime (16r) must precede project (15r)"
+    );
+
+    db.set_type_ranks(&[(mtime.clone(), 12_000)]).unwrap();
+    assert_eq!(db.type_rank(&mtime), 12_000);
+}
+
+#[test]
+fn rank_boost_replace_strategy_and_single_query_focus_attach_and_rename() {
+    use std::rc::Rc;
+
+    use crate::app::{App, Msg};
+
+    let db = Db::with_samples().unwrap();
+    let home = TempHome::new("rank-single-query");
+    let t0 = 1_760_000_000_i64;
+    let readme = db
+        .items("name:README.md")
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+
+    // First boost sets initial boost tags; second boost configures
+    // strategy:replace; third boost must take exactly 1 write (no Untag).
+    apply_edit_rank_boost(&db, &[readme.id], t0).unwrap();
+    apply_edit_rank_boost(&db, &[readme.id], t0 + 60).unwrap();
+    assert!(db.has_rank_boost_replace_strategy());
+
+    let item_before_third = db.items(&id_query(&[readme.id])).unwrap();
+    db.reset_write_query_count();
+    db.reset_search_query_count();
+    crate::domain::rank_adjust::apply_edit_rank_boost_items(
+        &db,
+        &item_before_third,
+        t0 + 120,
+    )
+    .unwrap();
+    assert_eq!(db.write_query_count(), 1);
+    assert_eq!(db.search_query_count(), 0);
+    let after_third = db.items(&id_query(&[readme.id])).unwrap().pop().unwrap();
+    let boost_entries: Vec<_> = after_third
+        .tags
+        .entries
+        .iter()
+        .filter(|e| e.typed_tag.tag_type().as_str() == TAG_RANK_BOOST)
+        .collect();
+    assert_eq!(boost_entries.len(), 1);
+    assert_eq!(boost_entries[0].typed_tag.label.as_str(), "3000");
+
+    // In App focus mode: attaching a new tag uses 1 write (tag + rank boost).
+    crate::on_gtk_thread(move || {
+        let db = Rc::new(db);
+        let mut app = App::new_for_test(db.clone(), &home);
+        app.focus_on(vec![readme.id]);
+        app.refresh();
+
+        let prev_rank = app.found(&[readme.id])[0].rank;
+        db.reset_write_query_count();
+        app.attach(&[readme.id], TypedTag::new("project", "single_q"))
+            .unwrap();
+        app.refresh();
+        assert_eq!(db.write_query_count(), 1);
+        let updated = app.found(&[readme.id]).pop().unwrap();
+        assert_eq!(updated.rank, prev_rank + RANK_UNIT);
+
+        // Re-attaching an already-present tag must not boost rank.
+        let rank_before_dup = updated.rank;
+        app.attach(&[readme.id], TypedTag::new("project", "single_q"))
+            .unwrap();
+        app.refresh();
+        assert_eq!(app.found(&[readme.id])[0].rank, rank_before_dup);
+
+        // Renaming focused item uses 1 write (name + rank boost).
+        db.reset_write_query_count();
+        app.handle(Msg::RenameFocusedItem(
+            readme.id,
+            "README_renamed.md".to_string(),
+        ))
+        .unwrap();
+        app.refresh();
+        assert_eq!(db.write_query_count(), 1);
+        assert_eq!(
+            app.found(&[readme.id])[0].rank,
+            rank_before_dup + RANK_UNIT
+        );
+
+        // Stage an item to verify deleted == 0 skips drop_missing_staged_items
+        // and attaching/untagging a defined tag preserves right-pane library.
+        let known_tag = TypedTag::new("project", "defined_fast");
+        assert!(db.create_tag(&known_tag).unwrap());
+        app.reload().unwrap();
+        app.refresh();
+        app.stage(crate::stage::Staged::Items(vec![
+            crate::stage::StagedItem::new(readme.id, "README".into(), false),
+        ]));
+
+        let epoch_before = app.tags_epoch;
+        db.reset_write_query_count();
+        db.reset_search_query_count();
+        db.reset_tag_query_count();
+        app.attach(&[readme.id], known_tag.clone()).unwrap();
+        app.refresh();
+        assert_eq!(db.write_query_count(), 1);
+        assert_eq!(db.search_query_count(), 1);
+        assert_eq!(db.tag_query_count(), 0);
+        assert_eq!(app.tags_epoch, epoch_before);
+
+        db.reset_search_query_count();
+        db.reset_tag_query_count();
+        app.edit_tags(&[readme.id], &[], &[known_tag.clone()])
+            .unwrap();
+        assert!(!app.modal.is_open());
+        app.refresh();
+        assert!(!app.found(&[readme.id])[0]
+            .tags
+            .entries
+            .iter()
+            .any(|e| e.typed_tag == known_tag));
+        assert_eq!(db.search_query_count(), 1);
+        assert_eq!(db.tag_query_count(), 0);
+        assert_eq!(app.tags_epoch, epoch_before);
+    });
 }

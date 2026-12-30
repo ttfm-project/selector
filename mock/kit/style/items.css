@@ -347,3 +347,13 @@ button.list-columns-header-btn:active {
     outline-offset: -2px;
     background-color: rgba(53, 132, 228, 0.12);
 }
+button.empty-create-card {
+    min-width: 112px;
+    min-height: 112px;
+    margin: 16px 0 0 22px;
+    opacity: 0.45;
+    border-style: dashed;
+}
+button.empty-create-card:hover {
+    opacity: 0.78;
+}

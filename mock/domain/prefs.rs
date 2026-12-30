@@ -15,6 +15,10 @@ use crate::browser::prefs::{
 use crate::focus::preview::{
     clamp_text_font_size, PreviewKind, TEXT_FONT_SIZE_DEFAULT,
 };
+use crate::focus::tag_area::model::{
+    clamp_stowed_drawer_height, clamp_tag_panel_width, FocusTagViewMode,
+    StowedOverrides,
+};
 use crate::navigation::layout::PaneSplit;
 
 pub const UI_PREFS_FILE: &str = "ui.toml";
@@ -170,6 +174,18 @@ pub struct UiPrefsData {
     pub side_expanded_types: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub side_collapsed_types: Vec<String>,
+    #[serde(default)]
+    pub focus_tag_view_mode: FocusTagViewMode,
+    #[serde(default)]
+    pub focus_tag_collapsed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_tag_width: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_stowed_height: Option<i32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub focus_stowed_added: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub focus_stowed_removed: Vec<String>,
 }
 
 impl Default for UiPrefsData {
@@ -195,6 +211,12 @@ impl Default for UiPrefsData {
             open_apps: BTreeMap::new(),
             side_expanded_types: Vec::new(),
             side_collapsed_types: Vec::new(),
+            focus_tag_view_mode: FocusTagViewMode::default(),
+            focus_tag_collapsed: false,
+            focus_tag_width: None,
+            focus_stowed_height: None,
+            focus_stowed_added: Vec::new(),
+            focus_stowed_removed: Vec::new(),
         }
     }
 }
@@ -253,6 +275,15 @@ fn read_data(path: &Path) -> Result<UiPrefsData, String> {
     );
     data.side_expanded_types = exp;
     data.side_collapsed_types = col;
+    data.focus_tag_width = data.focus_tag_width.map(clamp_tag_panel_width);
+    data.focus_stowed_height =
+        data.focus_stowed_height.map(clamp_stowed_drawer_height);
+    let stowed = StowedOverrides::normalized(
+        &data.focus_stowed_added,
+        &data.focus_stowed_removed,
+    );
+    data.focus_stowed_added = stowed.added;
+    data.focus_stowed_removed = stowed.removed;
     Ok(data)
 }
 
@@ -523,6 +554,54 @@ impl UiPrefsStore {
         let mut next = self.data.clone();
         next.side_expanded_types = exp;
         next.side_collapsed_types = col;
+        self.try_save(next)
+    }
+
+    pub fn set_focus_tag_view_mode(
+        &mut self,
+        mode: FocusTagViewMode,
+    ) -> Result<(), String> {
+        let mut next = self.data.clone();
+        next.focus_tag_view_mode = mode;
+        self.try_save(next)
+    }
+
+    pub fn set_focus_tag_collapsed(
+        &mut self,
+        collapsed: bool,
+    ) -> Result<(), String> {
+        let mut next = self.data.clone();
+        next.focus_tag_collapsed = collapsed;
+        self.try_save(next)
+    }
+
+    pub fn set_focus_tag_width(
+        &mut self,
+        width: Option<i32>,
+    ) -> Result<(), String> {
+        let mut next = self.data.clone();
+        next.focus_tag_width = width.map(clamp_tag_panel_width);
+        self.try_save(next)
+    }
+
+    pub fn set_focus_stowed_height(
+        &mut self,
+        height: Option<i32>,
+    ) -> Result<(), String> {
+        let mut next = self.data.clone();
+        next.focus_stowed_height = height.map(clamp_stowed_drawer_height);
+        self.try_save(next)
+    }
+
+    pub fn set_focus_stowed_overrides(
+        &mut self,
+        added: Vec<String>,
+        removed: Vec<String>,
+    ) -> Result<(), String> {
+        let mut next = self.data.clone();
+        let norm = StowedOverrides::normalized(&added, &removed);
+        next.focus_stowed_added = norm.added;
+        next.focus_stowed_removed = norm.removed;
         self.try_save(next)
     }
 }

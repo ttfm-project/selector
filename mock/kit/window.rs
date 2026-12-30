@@ -370,7 +370,7 @@ pub(crate) fn route_keys(
                 None => glib::Propagation::Proceed,
             };
         }
-        match focus_key_action(
+        if let Some(KeyAction::Emit(msg)) = focus_key_action(
             key,
             state,
             focus_flag.get(),
@@ -378,12 +378,31 @@ pub(crate) fn route_keys(
             typing,
             overlaid,
         ) {
-            Some(KeyAction::Emit(msg)) => {
-                tx.emit(msg);
-                glib::Propagation::Stop
-            }
-            None => glib::Propagation::Proceed,
+            tx.emit(msg);
+            return glib::Propagation::Stop;
         }
+        let in_textview =
+            widget.as_ref().is_some_and(|w| w.is::<gtk::TextView>());
+        let plain = !state.intersects(
+            gdk::ModifierType::CONTROL_MASK
+                | gdk::ModifierType::ALT_MASK
+                | gdk::ModifierType::SHIFT_MASK
+                | gdk::ModifierType::SUPER_MASK,
+        );
+        if focus_flag.get() && !typing && !overlaid && !in_textview && plain {
+            match key {
+                gdk::Key::Up => {
+                    tx.emit(Msg::FocusTagStepSelection(-1));
+                    return glib::Propagation::Stop;
+                }
+                gdk::Key::Down => {
+                    tx.emit(Msg::FocusTagStepSelection(1));
+                    return glib::Propagation::Stop;
+                }
+                _ => {}
+            }
+        }
+        glib::Propagation::Proceed
     });
     window.add_controller(keys);
 }

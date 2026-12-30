@@ -185,6 +185,19 @@ mod query_tests {
     }
 
     #[test]
+    fn validate_rejects_relative_path_and_parentdir_queries() {
+        assert!(validate("path:xxx").is_err());
+        assert!(validate("parentdir:rel/dir").is_err());
+        assert!(validate("project:a & path:foo.txt").is_err());
+        assert!(validate("path:").is_ok());
+        assert!(validate("path:*").is_ok());
+        assert!(validate("path:*foo*").is_ok());
+        assert!(validate("path:/tmp/a.txt").is_ok());
+        assert!(validate("parentdir:\"/a b\"").is_ok());
+        assert!(validate("parentdir:*").is_ok());
+    }
+
+    #[test]
     fn forbidden_type_is_rejected_by_standard_registry() {
         assert!(!tags::is_editable(&TagType::from("size")));
         assert!(!tags::is_editable(&TagType::from("hash")));
@@ -1846,5 +1859,80 @@ mod partial_type_tests {
     fn text_with_a_label_is_a_whole_operand() {
         assert_eq!(partial_type("project:selector"), None);
         assert_eq!(partial_type("size:>1MB"), None);
+    }
+
+    #[test]
+    fn block_edit_keeps_popover_open_on_invalid_path() {
+        use super::super::block::panel_content;
+        use super::super::BlockPart;
+        use crate::app::Msg;
+        use crate::kit::overlay::Panel;
+        use crate::kit::UiShell;
+        use relm4::gtk;
+        use relm4::gtk::prelude::*;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        crate::on_gtk_thread(|| {
+            let (tx, rx) = relm4::channel::<Msg>();
+            let overlay = gtk::Overlay::new();
+            let panel = Panel::new(&overlay);
+            let shell = UiShell {
+                tx,
+                panel: panel.clone(),
+            };
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            let sink = seen.clone();
+            relm4::gtk::glib::spawn_future_local(async move {
+                while let Some(msg) = rx.recv().await {
+                    sink.borrow_mut().push(msg);
+                }
+            });
+            let comp: Rc<dyn crate::domain::QueryCompleter> =
+                Rc::new(crate::domain::db::Db::with_samples().unwrap());
+            let anchor = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            overlay.set_child(Some(&anchor));
+            let content = panel_content(
+                &shell,
+                &comp,
+                0,
+                "path:/tmp/a.txt",
+                BlockPart::Label,
+            );
+            panel.open(&anchor, 0.0, 0.0, &content);
+            let all = crate::widget_descendants(content.upcast_ref());
+            let entry = all
+                .iter()
+                .find_map(|w| w.downcast_ref::<gtk::Entry>().cloned())
+                .expect("block edit entry");
+            let err = all
+                .iter()
+                .find(|w| w.widget_name() == "block-edit-error")
+                .and_then(|w| w.downcast_ref::<gtk::Label>().cloned())
+                .expect("block edit error label");
+
+            entry.set_text("xxx");
+            entry.emit_by_name::<()>("activate", &[]);
+            let main = relm4::gtk::glib::MainContext::default();
+            while main.iteration(false) {}
+            assert!(err.is_visible());
+            assert!(!err.text().is_empty());
+            assert!(
+                !seen
+                    .borrow()
+                    .iter()
+                    .any(|m| matches!(m, Msg::ReplaceBlock(_, _))),
+                "invalid path must not emit ReplaceBlock"
+            );
+
+            entry.set_text("/tmp/b.txt");
+            assert!(!err.is_visible());
+            entry.emit_by_name::<()>("activate", &[]);
+            while main.iteration(false) {}
+            assert!(seen.borrow().iter().any(|m| matches!(
+                m,
+                Msg::ReplaceBlock(0, tok) if tok == "path:/tmp/b.txt"
+            )));
+        });
     }
 }

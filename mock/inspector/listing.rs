@@ -3,7 +3,6 @@ use std::rc::Rc;
 
 use relm4::gtk;
 use relm4::gtk::prelude::*;
-use ttfm::{TagType, TypedTag};
 
 use super::mode_model::{
     attached_max_chips_height, attached_toggle_label, SideViewMode,
@@ -67,40 +66,6 @@ impl Listing {
     pub(super) fn renew(&self, key: ListingKey) {
         self.reset();
         self.loaded_for.replace(Some(key));
-    }
-
-    pub(super) fn sync_excluded_tags(&self, excluded: &[TypedTag]) {
-        for entry in self.chips.borrow().iter() {
-            let visible = !excluded.contains(&entry.tag);
-            if entry.compact.root.get_visible() != visible {
-                entry.compact.root.set_visible(visible);
-            }
-        }
-    }
-
-    pub(super) fn sync_excluded_types(&self, excluded: &[TagType]) {
-        for entry in self.type_chips.borrow().iter() {
-            let visible = !excluded.contains(&entry.tag_type);
-            if entry.widget.get_visible() != visible {
-                entry.widget.set_visible(visible);
-            }
-        }
-    }
-
-    pub(super) fn visible_tag_count(&self) -> usize {
-        self.chips
-            .borrow()
-            .iter()
-            .filter(|e| e.compact.root.get_visible())
-            .count()
-    }
-
-    pub(super) fn visible_type_count(&self) -> usize {
-        self.type_chips
-            .borrow()
-            .iter()
-            .filter(|e| e.widget.get_visible())
-            .count()
     }
 
     pub(super) fn cursor(&self) -> Option<TagCursor> {

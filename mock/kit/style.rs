@@ -19,6 +19,8 @@ pub const MOCK_CSS: &str = concat!(
     "\n",
     include_str!("style/overlays.css"),
     "\n",
+    include_str!("style/path_card.css"),
+    "\n",
     include_str!("style/focus.css"),
 );
 

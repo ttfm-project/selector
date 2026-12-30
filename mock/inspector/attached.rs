@@ -1,23 +1,24 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use relm4::gtk;
 use relm4::gtk::glib;
 use relm4::gtk::prelude::*;
+use ttfm::types::SType;
 use ttfm::{TagType, TypedTag};
 
 use super::cut::{CutEntry, CutKind};
 use super::listing::sync_wrap_compaction;
 use super::mode_model::{
-    attached_types_for_filter, selected_tags_heading, selected_types_heading,
+    attached_types_for_filter, format_inspector_heading,
     sort_attached_tags_for_filter,
 };
 use super::selection::{selectable_tag_chip, ChipEntry, TagChipSpec};
-use super::tag_editor::TagInlineEditor;
+use super::tag_editor::{TagInlineEditor, TypeInlineEditor};
 use super::{replaced, tag_chip_classes, ShownAttached, Side};
-use crate::domain::db::TagFilter;
 use crate::domain::tags::{
-    can_replace_tag, can_untag, format_tag_display, format_tag_label,
-    is_meta_wildcard_tag,
+    can_delete_library_type, can_replace_tag, can_untag, format_tag_display,
+    format_tag_label, is_meta_wildcard_tag,
 };
 use crate::kit::dnd::{self, Origin, Zone};
 use crate::kit::identicon::CompactTagChip;
@@ -119,9 +120,18 @@ impl Side {
         if let Some(ed) = active {
             ed.cancel();
         }
+        let active_ty = self.editing_type.borrow_mut().take();
+        if let Some(ed) = active_ty {
+            ed.cancel();
+        }
     }
 
-    pub fn start_inline_edit(&self, tag: &TypedTag, origin: Origin) -> bool {
+    pub fn start_inline_edit(
+        &self,
+        tag: &TypedTag,
+        origin: Origin,
+        label_only: bool,
+    ) -> bool {
         if self.modes.is_preview_readonly()
             || is_meta_wildcard_tag(tag)
             || !can_replace_tag(&tag.tag_type())
@@ -150,6 +160,7 @@ impl Side {
             self.completer.clone(),
             tag.clone(),
             origin,
+            label_only,
             finish,
         );
         if let Some(c) = chip {
@@ -164,13 +175,97 @@ impl Side {
         true
     }
 
-    pub fn start_edit_selected_tag(&self) -> bool {
-        if self.modes.is_type_mode() || self.modes.is_preview_readonly() {
+    fn find_type_chip_for_edit(
+        &self,
+        tag_type: &TagType,
+    ) -> Option<(gtk::Box, gtk::Label)> {
+        if self.modes.is_grouped_mode() {
+            if let Some((_, w, lbl)) = self
+                .grouped_type_chips
+                .borrow()
+                .iter()
+                .find(|(t, w, _)| t == tag_type && w.get_visible())
+            {
+                return Some((w.clone(), lbl.clone()));
+            }
+        }
+        if let Some(entry) = self
+            .attached_type_chips
+            .borrow()
+            .iter()
+            .find(|e| &e.tag_type == tag_type && e.widget.get_visible())
+        {
+            return Some((entry.widget.clone(), entry.label.clone()));
+        }
+        self.tags
+            .type_chips
+            .borrow()
+            .iter()
+            .find(|e| &e.tag_type == tag_type && e.widget.get_visible())
+            .map(|e| (e.widget.clone(), e.label.clone()))
+    }
+
+    pub fn start_type_inline_edit(&self, tag_type: &TagType) -> bool {
+        if self.modes.is_preview_readonly()
+            || !can_delete_library_type(tag_type)
+        {
             return false;
+        }
+        self.cancel_inline_edit();
+        let target = self.find_type_chip_for_edit(tag_type);
+        let editing_ref = Rc::downgrade(&self.editing_type);
+        let slot = self.floating_editor_slot.downgrade();
+        let target_finish =
+            target.as_ref().map(|(w, l)| (w.downgrade(), l.downgrade()));
+        let finish: Rc<dyn Fn()> = Rc::new(move || {
+            if let Some(ed_cell) = editing_ref.upgrade() {
+                ed_cell.borrow_mut().take();
+            }
+            if let Some((w_ref, l_ref)) = &target_finish {
+                if let (Some(w), Some(l)) = (w_ref.upgrade(), l_ref.upgrade()) {
+                    w.remove_css_class("tag-chip-editing");
+                    let mut child = w.first_child();
+                    while let Some(c) = child {
+                        child = c.next_sibling();
+                        if c != *l.upcast_ref::<gtk::Widget>() {
+                            w.remove(&c);
+                        }
+                    }
+                    l.set_visible(true);
+                }
+            }
+            if let Some(slot) = slot.upgrade() {
+                clear(&slot);
+                slot.set_visible(false);
+            }
+        });
+        let editor = TypeInlineEditor::new(
+            &self.shell,
+            self.completer.clone(),
+            tag_type.clone(),
+            finish,
+        );
+        if let Some((w, l)) = target {
+            w.add_css_class("tag-chip-editing");
+            l.set_visible(false);
+            w.append(&editor.root);
+        } else {
+            clear(&self.floating_editor_slot);
+            self.floating_editor_slot.append(&editor.root);
+            self.floating_editor_slot.set_visible(true);
+        }
+        self.editing_type.replace(Some(editor.clone()));
+        editor.focus_initial();
+        true
+    }
+
+    pub fn selected_single_tag_for_edit(&self) -> Option<(TypedTag, Origin)> {
+        if self.modes.is_type_mode() || self.modes.is_preview_readonly() {
+            return None;
         }
         let selected = self.tag_ctrl.selection.borrow().items().to_vec();
         let [tag] = selected.as_slice() else {
-            return false;
+            return None;
         };
         let in_attached =
             self.attached_chips.borrow().iter().any(|e| &e.tag == tag);
@@ -179,7 +274,16 @@ impl Side {
         } else {
             Origin::Library
         };
-        self.start_inline_edit(tag, origin)
+        Some((tag.clone(), origin))
+    }
+
+    pub fn start_edit_selected_tag(&self) -> bool {
+        let Some((tag, origin)) = self.selected_single_tag_for_edit() else {
+            return false;
+        };
+        let label_only =
+            origin == Origin::Library && self.modes.is_grouped_mode();
+        self.start_inline_edit(&tag, origin, label_only)
     }
 
     fn sync_attached_layout(&self) {
@@ -225,28 +329,35 @@ impl Side {
         targets: usize,
         tags: &[(TypedTag, usize)],
     ) {
-        self.selected_tag_overlay.set_visible(targets > 0);
-        self.selected_tag_box.set_visible(targets > 0);
-        if targets == 0 {
+        let show_frame = targets > 0 && !self.card_tag_area_active.get();
+        self.selected_tag_overlay.set_visible(show_frame);
+        self.selected_tag_box.set_visible(show_frame);
+        if !show_frame {
             self.attached_collapse.expanded.set(false);
         }
+        let fallback_name = tags
+            .iter()
+            .find(|(t, _)| t.tag_type() == TagType::Base(SType::Name))
+            .map(|(t, _)| t.label.as_str());
+        let stored_title = self.inspector_title.borrow().clone();
+        let heading = format_inspector_heading(
+            stored_title.as_deref().or(fallback_name.as_deref()),
+            targets,
+        );
+        self.selected_tag_heading.set_text(&heading);
+        self.selected_tag_heading.set_tooltip_text(
+            (!heading.is_empty()).then_some(heading.as_str()),
+        );
         let filter = self.finder.filter();
         if self.modes.is_type_mode() {
-            let (filtered, total) = if targets == 0 {
-                (Vec::new(), 0)
+            self.attached.set_single_per_row(false);
+            let filtered = if targets == 0 {
+                Vec::new()
             } else {
-                let total =
-                    attached_types_for_filter(tags, &TagFilter::default())
-                        .len();
-                (attached_types_for_filter(tags, &filter), total)
+                attached_types_for_filter(tags, &filter, |ty| {
+                    self.catalog.type_rank(ty)
+                })
             };
-            let heading = selected_types_heading(
-                targets,
-                filtered.len(),
-                total,
-                !filter.is_empty(),
-            );
-            self.selected_tag_section.set_label(Some(&heading));
             if !replaced(
                 &self.shown_attached,
                 ShownAttached::Types(targets, filtered.clone()),
@@ -265,34 +376,27 @@ impl Side {
                 self.attached_type_chips.borrow_mut().push(chip);
             }
             self.attached_keys.borrow_mut().clear();
-            let next_keys: Vec<TagType> =
-                filtered.iter().map(|e| e.tag_type.clone()).collect();
-            if *self.attached_type_keys.borrow() != next_keys {
-                *self.attached_type_keys.borrow_mut() = next_keys.clone();
-                self.tags.sync_excluded_types(&next_keys);
-            }
             self.rebuild_type_chips();
             self.type_ctrl.retain_visible();
             self.sync_attached_layout();
             return;
         }
 
+        self.attached.set_single_per_row(true);
         let mut filtered: Vec<(TypedTag, usize)> = if targets == 0 {
             Vec::new()
         } else {
             tags.iter()
-                .filter(|(tag, _)| filter.admits(tag))
+                .filter(|(tag, _)| {
+                    tag.tag_type() != TagType::Base(SType::Name)
+                        && filter.admits(tag)
+                })
                 .cloned()
                 .collect()
         };
-        sort_attached_tags_for_filter(&mut filtered, &filter);
-        let heading = selected_tags_heading(
-            targets,
-            filtered.len(),
-            tags.len(),
-            !filter.is_empty(),
-        );
-        self.selected_tag_section.set_label(Some(&heading));
+        sort_attached_tags_for_filter(&mut filtered, &filter, |tag| {
+            self.catalog.tag_rank(tag)
+        });
         if !replaced(
             &self.shown_attached,
             ShownAttached::Tags(targets, filtered.clone()),
@@ -309,18 +413,10 @@ impl Side {
         for (tag, count) in &filtered {
             self.attached_chip(tag, *count, targets);
         }
-        self.attached_type_keys.borrow_mut().clear();
         let next_keys: Vec<TypedTag> =
             filtered.iter().map(|(tag, _)| tag.clone()).collect();
         if *self.attached_keys.borrow() != next_keys {
-            *self.attached_keys.borrow_mut() = next_keys.clone();
-            self.tags.sync_excluded_tags(&next_keys);
-            for entry in self.grouped_tag_chips.borrow().iter() {
-                let visible = !next_keys.contains(&entry.tag);
-                if entry.compact.root.get_visible() != visible {
-                    entry.compact.root.set_visible(visible);
-                }
-            }
+            *self.attached_keys.borrow_mut() = next_keys;
         }
         self.rebuild_tag_chips();
         self.tag_ctrl.retain_visible();

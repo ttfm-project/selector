@@ -598,7 +598,7 @@ impl Bar {
         pack_window_buttons(&header);
 
         let frame = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-        frame.set_size_request(600, 38);
+        frame.set_size_request(200, 38);
         frame.set_hexpand(true);
         frame.set_margin_end(WINDOW_DRAG_MARGIN);
         frame.add_css_class("ttql-input-box");

@@ -15,7 +15,10 @@ pub(crate) use crate::domain::dnd::{
     should_auto_demote_stage_drop, side_filter_drop_target,
     side_tag_drop_action, staged_payload_id, SideTagAction,
 };
-use crate::domain::rank_adjust::{apply_edit_rank_boost, now_unix_secs};
+use crate::domain::rank_adjust::{
+    any_item_needs_boost, apply_edit_rank_boost, apply_edit_rank_boost_items,
+    now_unix_secs,
+};
 use crate::domain::tags::{id_query, is_editable, tag_text};
 use crate::kit::dialogs::Prompt;
 use crate::kit::dnd::{Payload, Zone};
@@ -24,10 +27,10 @@ use crate::operations::decal_dialog::{
     build_decal_modal_form, build_decal_side, build_dir_drop_modal_form,
     gtk_label, DirDropChoice,
 };
-use crate::operations::dir_drop::{
-    analyze_dir_drop, build_copy_new_target, build_parentdir_edit,
-    build_restore_path_edit, copy_type_query, item_copy_filename,
-    DirDropAnalysis,
+use crate::operations::dir_drop::{analyze_dir_drop, DirDropAnalysis};
+use crate::operations::path_card::{
+    is_relocate_tag, source_items_from_items, InitialFocus, OpKind,
+    PathCardRequest, RealPathEnv,
 };
 use crate::query_bar::apply_func_to_block;
 
@@ -95,7 +98,7 @@ impl App {
             .collect()
     }
 
-    fn apply_query_to(&mut self, ids: &[ItemId]) -> Outcome {
+    fn apply_query_to(&mut self, ids: &[ItemId]) -> Result<bool, String> {
         if self.query.error.is_some() {
             return Err("構文エラー中はドロップ操作を実行できません".into());
         }
@@ -104,7 +107,7 @@ impl App {
         let branch = match branches.as_slice() {
             [] => {
                 self.note("付与・削除可能なタグ条件がありません");
-                return Ok(());
+                return Ok(false);
             }
             [only] => only.clone(),
             many => {
@@ -114,19 +117,35 @@ impl App {
                 let hint = gtk_label("反映する OR 分岐を選択してください");
                 let title = "OR 条件タグ付与の選択";
                 match self.modal.ask(title, &hint, &labels) {
-                    None => return Ok(()),
+                    None => return Ok(false),
                     Some(index) if index == many.len() => merged(many),
                     Some(index) => many[index].clone(),
                 }
             }
         };
-        self.edit_tags(ids, &branch.add, &branch.remove)
+        let (relocate_tags, normal_add): (Vec<_>, Vec<_>) = branch
+            .add
+            .into_iter()
+            .partition(|tag| is_relocate_tag(&tag.tag_type()));
+        if !relocate_tags.is_empty() {
+            self.open_path_card_for_relocate(
+                ids,
+                &relocate_tags,
+                &normal_add,
+                &branch.remove,
+            )?;
+            return Ok(true);
+        }
+        let outcome =
+            self.edit_tags_outcome(ids, &normal_add, &branch.remove)?;
+        Ok(outcome.changed)
     }
 
     pub(crate) fn files_dropped(&mut self, paths: Vec<PathBuf>) -> Outcome {
         let lookup =
             |error: anyhow::Error| format!("登録状況を確認できません: {error}");
         let mut ids = self.db.ids_of(&paths).map_err(lookup)?;
+        let mut registered_new = false;
         if ids.len() < paths.len() {
             let names: Vec<String> =
                 paths.iter().map(|p| p.display().to_string()).collect();
@@ -139,9 +158,13 @@ impl App {
             let registered = self.db.register(&paths);
             ids = registered
                 .map_err(|error| format!("登録に失敗しました: {error}"))?;
+            registered_new = true;
+        }
+        let reloaded = self.apply_query_to(&ids)?;
+        if registered_new && !reloaded {
             self.reload()?;
         }
-        self.apply_query_to(&ids)
+        Ok(())
     }
 
     pub(crate) fn staged_clicked(&mut self, id: StageId) -> Outcome {
@@ -222,20 +245,32 @@ impl App {
                 opts,
                 &mut prompt,
             )
-            .map_err(|e| format!("タグのコピーに失敗しました: {e}"))?;
+            .map_err(|e| format!("タグの複写に失敗しました: {e}"))?;
         if res.updated == 0 {
-            self.note("コピーは適用されませんでした");
+            self.note("複写は適用されませんでした");
             return Ok(());
         }
         if boost_normal_targets
             && !to_ids.is_empty()
             && !query_touches_rank(type_query)
         {
-            if let Err(err) =
-                apply_edit_rank_boost(&self.db, to_ids, now_unix_secs())
-            {
+            let now = now_unix_secs();
+            let may_copy_boost = type_query.contains('*')
+                || type_query.to_ascii_lowercase().contains("selector_rank");
+            let boost_res = if may_copy_boost {
+                apply_edit_rank_boost(&self.db, to_ids, now)
+            } else {
+                match self.resolve_known_target_items(to_ids) {
+                    Some(items) if any_item_needs_boost(&items) => {
+                        apply_edit_rank_boost_items(&self.db, &items, now)
+                    }
+                    Some(_) => Ok(0),
+                    None => apply_edit_rank_boost(&self.db, to_ids, now),
+                }
+            };
+            if let Err(err) = boost_res {
                 self.note(format!(
-                    "タグをコピーしました ({} 件更新 / ランク更新失敗: {err})",
+                    "タグを複写しました ({} 件更新 / ランク更新失敗: {err})",
                     res.updated
                 ));
                 self.reload()?;
@@ -244,105 +279,7 @@ impl App {
         }
         self.clear_selection_if_unfocused();
         self.reload()?;
-        self.note(format!("タグをコピーしました ({} 件更新)", res.updated));
-        Ok(())
-    }
-
-    fn execute_dir_move(&mut self, analysis: &DirDropAnalysis) -> Outcome {
-        let mut updated = 0usize;
-        let opts =
-            || WriteOptions::interactive().on_confirm(ConfirmMode::Never);
-        let mut prompt = Prompt(&self.modal);
-        if !analysis.move_relocate_ids.is_empty() {
-            let search = id_query(&analysis.move_relocate_ids);
-            let edit = build_parentdir_edit(&analysis.dest_dir);
-            let res = self
-                .db
-                .edit_with_options(
-                    &search,
-                    Some(&edit),
-                    QueryType::Tag,
-                    opts(),
-                    &mut prompt,
-                )
-                .map_err(|e| format!("移動に失敗しました: {e}"))?;
-            updated += res.updated + res.fs_ops;
-        }
-        for (id, dest_path) in &analysis.move_itemfile_targets {
-            let search = id_query(&[*id]);
-            let edit = build_restore_path_edit(dest_path);
-            let res = match self.db.edit_with_options(
-                &search,
-                Some(&edit),
-                QueryType::Tag,
-                opts(),
-                &mut prompt,
-            ) {
-                Ok(res) => res,
-                Err(e) => {
-                    if updated > 0 {
-                        // Best-effort refresh so earlier moves stay visible.
-                        let _ = self.reload();
-                    }
-                    return Err(format!("移動に失敗しました: {e}"));
-                }
-            };
-            updated += res.updated + res.fs_ops;
-        }
-        if updated == 0 {
-            self.note("移動は適用されませんでした");
-            return Ok(());
-        }
-        self.clear_selection_if_unfocused();
-        self.reload()?;
-        self.note(format!("ファイルを移動しました ({updated} 件)"));
-        Ok(())
-    }
-
-    fn execute_dir_copy(
-        &mut self,
-        from_items: &[Item],
-        analysis: &DirDropAnalysis,
-        inherit_tags: bool,
-    ) -> Outcome {
-        let tq = copy_type_query(inherit_tags);
-        let opts =
-            || WriteOptions::interactive().on_confirm(ConfirmMode::Never);
-        let mut prompt = Prompt(&self.modal);
-        let mut updated = 0usize;
-        for id in &analysis.copy_source_ids {
-            let Some(item) = from_items.iter().find(|it| it.id == *id) else {
-                continue;
-            };
-            let Some(filename) = item_copy_filename(item) else {
-                continue;
-            };
-            let from_q = id_query(&[*id]);
-            let to_q = build_copy_new_target(&analysis.dest_dir, &filename);
-            let res = match self.db.decal_with_options(
-                &from_q,
-                tq,
-                &to_q,
-                opts(),
-                &mut prompt,
-            ) {
-                Ok(res) => res,
-                Err(e) => {
-                    if updated > 0 {
-                        let _ = self.reload();
-                    }
-                    return Err(format!("コピーに失敗しました: {e}"));
-                }
-            };
-            updated += res.updated;
-        }
-        if updated == 0 {
-            self.note("コピーは適用されませんでした");
-            return Ok(());
-        }
-        self.clear_selection_if_unfocused();
-        self.reload()?;
-        self.note(format!("ファイルをコピーしました ({updated} 件)"));
+        self.note(format!("タグを複写しました ({} 件更新)", res.updated));
         Ok(())
     }
 
@@ -354,6 +291,54 @@ impl App {
     ) -> Outcome {
         let to_ids: Vec<ItemId> = to_items.iter().map(|i| i.id).collect();
         let decal_entries = collect_decal_entries(from_items, &to_ids);
+        let eligible: Vec<Item> = from_items
+            .iter()
+            .filter(|it| {
+                analysis.copy_source_ids.contains(&it.id)
+                    || analysis.move_relocate_ids.contains(&it.id)
+                    || analysis.move_abstract_item_ids.contains(&it.id)
+                    || analysis
+                        .move_itemfile_targets
+                        .iter()
+                        .any(|(id, _)| *id == it.id)
+            })
+            .cloned()
+            .collect();
+        let sources =
+            source_items_from_items(&eligible, Some(&analysis.dest_dir));
+        let env =
+            RealPathEnv::from_db(&self.db, &eligible, Some(&analysis.dest_dir));
+        let db_refresh = self.db.clone();
+        let path_req = PathCardRequest {
+            op: if analysis.can_move() {
+                OpKind::Move
+            } else {
+                OpKind::Copy
+            },
+            show_back: true,
+            initial_focus: InitialFocus::Confirm,
+            sources,
+            dest_dir: Some(analysis.dest_dir.clone()),
+            relocate_tags: Vec::new(),
+            skipped_non_file: analysis.skipped_non_file_count,
+            env,
+            on_refresh: Some(std::rc::Rc::new(move |paths| {
+                db_refresh
+                    .register(paths)
+                    .map(|_| ())
+                    .map_err(|e| format!("index の更新に失敗しました: {e}"))
+            })),
+        };
+        let path_icons = match (eligible.as_slice(), to_items) {
+            ([only_from], [only_to]) => (
+                Some(self.list.item_main_icon_widget(only_from, 32)),
+                Some(self.list.item_main_icon_widget(only_to, 32)),
+            ),
+            (_, [only_to]) => {
+                (None, Some(self.list.item_main_icon_widget(only_to, 32)))
+            }
+            _ => (None, None),
+        };
         let form = build_dir_drop_modal_form(
             || {
                 (
@@ -367,6 +352,8 @@ impl App {
             },
             &analysis,
             &decal_entries,
+            path_req,
+            path_icons,
             &self.modal,
         );
         if self.modal.run_custom_card(&form.root, true, None).is_none() {
@@ -374,10 +361,7 @@ impl App {
         }
         match form.resolve_choice()? {
             None => Ok(()),
-            Some(DirDropChoice::Move) => self.execute_dir_move(&analysis),
-            Some(DirDropChoice::Copy { inherit_tags }) => {
-                self.execute_dir_copy(from_items, &analysis, inherit_tags)
-            }
+            Some(DirDropChoice::Path(plan)) => self.execute_path_card(&plan),
             Some(DirDropChoice::Decal(type_query)) => {
                 let from_ids: Vec<ItemId> =
                     from_items.iter().map(|i| i.id).collect();
@@ -435,7 +419,7 @@ impl App {
     ) -> Outcome {
         let entries = collect_decal_entries(from_items, to_ids);
         if entries.is_empty() {
-            self.note("コピー可能なタグがありません");
+            self.note("複写可能なタグがありません");
             return Ok(());
         }
         let from_side = build_decal_side(from_items, |it, sz| {
@@ -447,9 +431,9 @@ impl App {
         let form =
             build_decal_modal_form(&from_side, &to_side, &entries, &self.modal);
         let answer = self.modal.ask_inline_actions(
-            "タグのコピー",
+            "タグの複写",
             &form.root,
-            "コピー",
+            "複写",
             "キャンセル",
             false,
             true,
@@ -480,6 +464,80 @@ impl App {
                 Ok(())
             }
             DropAction::RemoveInspectorTags(tags) => self.remove_tags(&tags),
+            DropAction::UntagAndReorderType {
+                tags,
+                ordered_types,
+                insert_before,
+            } => {
+                let outcome = self.remove_tags_without_reload(&tags)?;
+                if !outcome.changed {
+                    return Ok(());
+                }
+                let updated_types = if let Some(first) = tags.first() {
+                    self.apply_type_rank_reorder(
+                        &ordered_types,
+                        &first.tag_type(),
+                        insert_before,
+                    )?
+                } else {
+                    Vec::new()
+                };
+                let expanded_changed = if let Some(first) = tags.first() {
+                    if let Some((exp, col)) =
+                        self.side.plan_expand_type_group(&first.tag_type())
+                    {
+                        self.ui_prefs.set_side_type_overrides(
+                            exp.clone(),
+                            col.clone(),
+                        )?;
+                        self.side.set_type_overrides_deferred(&exp, &col);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                let in_place_ok = !expanded_changed
+                    && (updated_types.is_empty()
+                        || self.side.refresh_type_order(&updated_types));
+                let bump_tags = outcome.library_changed || !in_place_ok;
+                if self.can_reload_focus_only(outcome.may_have_deleted_items) {
+                    self.reload_focus_only(bump_tags)?;
+                } else {
+                    self.reload_inner(bump_tags)?;
+                }
+                if outcome.may_have_deleted_items {
+                    self.drop_missing_staged_items()?;
+                }
+                Ok(())
+            }
+            DropAction::UntagAndReorderTag {
+                tags,
+                ordered_tags,
+                insert_before,
+            } => {
+                let outcome = self.remove_tags_without_reload(&tags)?;
+                if !outcome.changed {
+                    return Ok(());
+                }
+                if let Some(first) = tags.first() {
+                    self.apply_tag_rank_reorder(
+                        &ordered_tags,
+                        first,
+                        insert_before,
+                    )?;
+                }
+                if self.can_reload_focus_only(outcome.may_have_deleted_items) {
+                    self.reload_focus_only(true)?;
+                } else {
+                    self.reload()?;
+                }
+                if outcome.may_have_deleted_items {
+                    self.drop_missing_staged_items()?;
+                }
+                Ok(())
+            }
             DropAction::DeleteLibraryTags(tags) => {
                 self.start_delete_library_tags(&tags)
             }
@@ -558,7 +616,9 @@ impl App {
                 }
                 Ok(())
             }
-            DropAction::ApplyQueryToItems(ids) => self.apply_query_to(&ids),
+            DropAction::ApplyQueryToItems(ids) => {
+                self.apply_query_to(&ids).map(|_| ())
+            }
             DropAction::AttachTags { target, tags } => {
                 let onto = self.resolve_attach_target(target);
                 self.attach_many(&onto, &tags)
@@ -573,9 +633,24 @@ impl App {
                 let edit =
                     tags.iter().map(tag_text).collect::<Vec<_>>().join(" ");
                 let mut prompt = Prompt(&self.modal);
+                let confirm = if tags
+                    .iter()
+                    .all(|t| matches!(t.tag_type(), ttfm::TagType::Custom(_)))
+                {
+                    ConfirmMode::Never
+                } else {
+                    ConfirmMode::Always
+                };
+                let opts = WriteOptions::interactive().on_confirm(confirm);
                 let res = self
                     .db
-                    .edit(&query, Some(&edit), QueryType::Tag, &mut prompt)
+                    .edit_with_options(
+                        &query,
+                        Some(&edit),
+                        QueryType::Tag,
+                        opts,
+                        &mut prompt,
+                    )
                     .map_err(|e| format!("編集に失敗しました: {e}"))?;
                 if res.updated == 0 {
                     self.note("編集は適用されませんでした");
@@ -601,10 +676,10 @@ impl App {
                     .filter_map(|d| self.resolve_def_item(d))
                     .collect();
                 let Some(to_item) = self.resolve_target_def_item(&to) else {
-                    return Err("コピー先の定義アイテムが見つかりません".into());
+                    return Err("複写先の定義アイテムが見つかりません".into());
                 };
                 let Some(to_query) = to.def_query() else {
-                    return Err("コピー先の定義アイテムが見つかりません".into());
+                    return Err("複写先の定義アイテムが見つかりません".into());
                 };
                 let from_query = from
                     .iter()

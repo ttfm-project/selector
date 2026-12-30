@@ -78,12 +78,23 @@ pub enum Payload {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Zone {
     Stage,
-    StageItems { stage_id: StageId, ids: Vec<ItemId> },
+    StageItems {
+        stage_id: StageId,
+        ids: Vec<ItemId>,
+    },
     Trash,
     Home,
     Pinned(Option<usize>),
     Favorites,
     Side,
+    SideAt {
+        ordered_types: Vec<TagType>,
+        insert_before: usize,
+    },
+    SideTagAt {
+        ordered_tags: Vec<TypedTag>,
+        insert_before: usize,
+    },
     SideSelected,
     SideTypeTab,
     SideFuncButton(QueryFunc),
@@ -117,6 +128,16 @@ pub enum DropAction {
     DeleteBlock(usize),
     RemoveCut(u64),
     RemoveInspectorTags(Vec<TypedTag>),
+    UntagAndReorderType {
+        tags: Vec<TypedTag>,
+        ordered_types: Vec<TagType>,
+        insert_before: usize,
+    },
+    UntagAndReorderTag {
+        tags: Vec<TypedTag>,
+        ordered_tags: Vec<TypedTag>,
+        insert_before: usize,
+    },
     DeleteLibraryTags(Vec<TypedTag>),
     DeleteLibraryTypes(Vec<TagType>),
     StageItems(Vec<ItemId>),
@@ -349,7 +370,7 @@ pub fn can_accept_drop(payload: &Payload, zone: &Zone, focused: bool) -> bool {
                     _ => false,
                 }
         }
-        Zone::Side => {
+        Zone::Side | Zone::SideAt { .. } | Zone::SideTagAt { .. } => {
             focused
                 && match payload {
                     Payload::Tag(t, Origin::Inspector) => {
@@ -467,6 +488,8 @@ pub fn should_auto_clear_finder_drop(zone: &Zone) -> bool {
     !matches!(
         zone,
         Zone::Side
+            | Zone::SideAt { .. }
+            | Zone::SideTagAt { .. }
             | Zone::SideSelected
             | Zone::SideTypeTab
             | Zone::SideFuncButton(_)

@@ -80,15 +80,27 @@ fn operand_panel(
 ) {
     let entry = gtk::Entry::new();
     entry.set_text(part_text(token, part));
+    let err_label = gtk::Label::new(None);
+    err_label.set_widget_name("block-edit-error");
+    err_label.add_css_class("error");
+    err_label.set_halign(gtk::Align::Start);
+    err_label.set_xalign(0.0);
+    err_label.set_wrap(true);
+    err_label.set_max_width_chars(34);
+    err_label.set_visible(false);
     let list = gtk::Box::new(gtk::Orientation::Vertical, 2);
     fill_candidates(&list, shell, completer.as_ref(), index, token, part, "");
-    let (filling, comp_c, shown, text) = (
+    let (filling, comp_c, shown, text, err_clear) = (
         shell.clone(),
         completer.clone(),
         list.clone(),
         token.to_string(),
+        err_label.downgrade(),
     );
     entry.connect_changed(move |entry| {
+        if let Some(err) = err_clear.upgrade() {
+            err.set_visible(false);
+        }
         let typed = entry.text();
         fill_candidates(
             &shown,
@@ -100,13 +112,22 @@ fn operand_panel(
             &typed,
         );
     });
-    let (committing, text) = (shell.clone(), token.to_string());
+    let (committing, text, err_show) =
+        (shell.clone(), token.to_string(), err_label.downgrade());
     entry.connect_activate(move |entry| {
-        committing.panel.close();
         let next = replace_block_part(&text, part, &entry.text());
+        if let Err(msg) = validate(&next) {
+            if let Some(err) = err_show.upgrade() {
+                err.set_text(&msg);
+                err.set_visible(true);
+            }
+            return;
+        }
+        committing.panel.close();
         committing.tx.emit(Msg::ReplaceBlock(index, next));
     });
     content.append(&entry);
+    content.append(&err_label);
     let scroller = scrolled(&list, false);
     scroller.set_size_request(260, 170);
     content.append(&scroller);

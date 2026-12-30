@@ -70,6 +70,8 @@ impl App {
         let db_epoch = self.db.epoch();
         let response = self.page(0, n)?;
         self.items = response.results;
+        self.items_dirty = false;
+        self.empty_create_cache = None;
         self.has_more = response.has_more;
         self.loaded_query = Some(LoadedQuery {
             query,
@@ -86,16 +88,68 @@ impl App {
         Ok(())
     }
 
-    pub(crate) fn reload(&mut self) -> Outcome {
-        self.tags_epoch += 1;
-        self.search(self.items.len().max(PAGE_SIZE))?;
+    pub(crate) fn can_reload_focus_only(
+        &self,
+        item_deletion_possible: bool,
+    ) -> bool {
+        self.has_focus()
+            && !item_deletion_possible
+            && self.delete_preview.is_none()
+            && matches!(self.active_query().trim(), "*" | "*:*")
+            && self
+                .focus_items
+                .iter()
+                .all(|i| !matches!(i.item_kind, ItemKind::Tag | ItemKind::Type))
+    }
+
+    pub(crate) fn reload_focus_only(
+        &mut self,
+        bump_tags_epoch: bool,
+    ) -> Outcome {
+        if bump_tags_epoch {
+            self.tags_epoch += 1;
+        }
         if !self.focus_items.is_empty() {
             let (ids, items) =
-                refresh_focus_items_from(&self.db, &self.focus_items);
+                refresh_focus_items_from(&self.db, &self.focus_items, &[]);
+            for refreshed in &items {
+                if let Some(slot) =
+                    self.items.iter_mut().find(|i| i.id == refreshed.id)
+                {
+                    *slot = refreshed.clone();
+                }
+            }
+            self.focus = ids;
+            self.focus_items = items;
+        }
+        self.items_dirty = true;
+        Ok(())
+    }
+
+    pub(crate) fn reload_inner(&mut self, bump_tags_epoch: bool) -> Outcome {
+        if bump_tags_epoch {
+            self.tags_epoch += 1;
+        }
+        self.empty_create_cache = None;
+        self.search(self.items.len().max(PAGE_SIZE))?;
+        if !self.focus_items.is_empty() {
+            let (ids, items) = refresh_focus_items_from(
+                &self.db,
+                &self.focus_items,
+                &self.items,
+            );
             self.focus = ids;
             self.focus_items = items;
         }
         Ok(())
+    }
+
+    pub(crate) fn reload(&mut self) -> Outcome {
+        self.reload_inner(true)
+    }
+
+    pub(crate) fn reload_preserving_library(&mut self) -> Outcome {
+        self.reload_inner(false)
     }
 
     pub(super) fn handle_reload(&mut self) -> Outcome {
@@ -302,7 +356,7 @@ impl App {
             let listed = self.items.iter().any(|item| {
                 item.item_kind == ItemKind::Tag && definition_key(item) == text
             });
-            listed || self.db.knows_tag(tag)
+            listed || self.db.is_known_tag_cached(tag) || self.db.knows_tag(tag)
         };
         blocks(&self.query.committed)
             .iter()

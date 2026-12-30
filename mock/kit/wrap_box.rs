@@ -9,6 +9,7 @@ fn wrap_row_items(
     sizes: &[(i32, i32)],
     max_width: i32,
     col_spacing: i32,
+    single_per_row: bool,
 ) -> Vec<(i32, Vec<(i32, i32, i32)>)> {
     if sizes.is_empty() {
         return Vec::new();
@@ -20,7 +21,8 @@ fn wrap_row_items(
 
     for &(w, h) in sizes {
         let next_x = if row.is_empty() { 0 } else { x + col_spacing };
-        let wraps = !row.is_empty() && max_width > 0 && next_x + w > max_width;
+        let wraps = !row.is_empty()
+            && (single_per_row || (max_width > 0 && next_x + w > max_width));
         if wraps {
             rows.push((row_h, std::mem::take(&mut row)));
             row_h = 0;
@@ -43,8 +45,9 @@ fn layout_wrap_items_with_align(
     col_spacing: i32,
     row_spacing: i32,
     center_rows: bool,
+    single_per_row: bool,
 ) -> (Vec<(i32, i32, i32, i32)>, i32) {
-    let rows = wrap_row_items(sizes, max_width, col_spacing);
+    let rows = wrap_row_items(sizes, max_width, col_spacing, single_per_row);
     if rows.is_empty() {
         return (Vec::new(), 0);
     }
@@ -61,6 +64,7 @@ fn layout_wrap_items_with_align(
 }
 
 /// Compute wrapped `(x, y, w, h)` positions and total height for items.
+#[cfg(test)]
 pub fn layout_wrap_items(
     sizes: &[(i32, i32)],
     max_width: i32,
@@ -73,10 +77,12 @@ pub fn layout_wrap_items(
         col_spacing,
         row_spacing,
         false,
+        false,
     )
 }
 
 /// Compute wrapped `(x, y, w, h)` positions with each row centered.
+#[cfg(test)]
 pub fn layout_wrap_items_centered(
     sizes: &[(i32, i32)],
     max_width: i32,
@@ -89,10 +95,12 @@ pub fn layout_wrap_items_centered(
         col_spacing,
         row_spacing,
         true,
+        false,
     )
 }
 
 /// Count how many wrapped items fit within `max_height` (at least 1 row).
+#[cfg(test)]
 pub fn visible_count_within_height(
     sizes: &[(i32, i32)],
     max_width: i32,
@@ -100,9 +108,27 @@ pub fn visible_count_within_height(
     col_spacing: i32,
     row_spacing: i32,
 ) -> usize {
+    visible_count_within_height_mode(
+        sizes,
+        max_width,
+        max_height,
+        col_spacing,
+        row_spacing,
+        false,
+    )
+}
+
+fn visible_count_within_height_mode(
+    sizes: &[(i32, i32)],
+    max_width: i32,
+    max_height: i32,
+    col_spacing: i32,
+    row_spacing: i32,
+    single_per_row: bool,
+) -> usize {
     let mut count = 0;
     let mut y = 0;
-    let rows = wrap_row_items(sizes, max_width, col_spacing);
+    let rows = wrap_row_items(sizes, max_width, col_spacing, single_per_row);
     for (idx, (row_h, row)) in rows.into_iter().enumerate() {
         let next_y = if idx == 0 {
             row_h
@@ -179,6 +205,7 @@ mod imp {
         pub col_spacing: Cell<i32>,
         pub row_spacing: Cell<i32>,
         pub center_rows: Cell<bool>,
+        pub single_per_row: Cell<bool>,
     }
 
     #[glib::object_subclass]
@@ -227,8 +254,14 @@ mod imp {
                 return (min_h, nat_h, -1, -1);
             }
             let sizes = measure_wrapped_children(&children, for_size);
-            let (_, total_h) =
-                layout_wrap_items(&sizes, for_size, col_spacing, row_spacing);
+            let (_, total_h) = layout_wrap_items_with_align(
+                &sizes,
+                for_size,
+                col_spacing,
+                row_spacing,
+                false,
+                self.single_per_row.get(),
+            );
             (total_h, total_h, -1, -1)
         }
 
@@ -244,21 +277,14 @@ mod imp {
                 return;
             }
             let sizes = measure_wrapped_children(&children, width);
-            let (rects, _) = if self.center_rows.get() {
-                layout_wrap_items_centered(
-                    &sizes,
-                    width,
-                    self.col_spacing.get(),
-                    self.row_spacing.get(),
-                )
-            } else {
-                layout_wrap_items(
-                    &sizes,
-                    width,
-                    self.col_spacing.get(),
-                    self.row_spacing.get(),
-                )
-            };
+            let (rects, _) = layout_wrap_items_with_align(
+                &sizes,
+                width,
+                self.col_spacing.get(),
+                self.row_spacing.get(),
+                self.center_rows.get(),
+                self.single_per_row.get(),
+            );
             for (child, (x, y, w, h)) in children.into_iter().zip(rects) {
                 child.size_allocate(&gtk::Allocation::new(x, y, w, h), -1);
             }
@@ -338,6 +364,17 @@ impl WrapBox {
         obj
     }
 
+    pub fn set_single_per_row(&self, single: bool) {
+        if let Some(layout) = self
+            .layout_manager()
+            .and_then(|lm| lm.downcast::<WrapLayout>().ok())
+        {
+            if layout.imp().single_per_row.replace(single) != single {
+                self.queue_resize();
+            }
+        }
+    }
+
     pub fn append(&self, child: &impl IsA<gtk::Widget>) {
         child.set_parent(self);
     }
@@ -388,12 +425,13 @@ impl WrapBox {
         else {
             return children.len();
         };
-        visible_count_within_height(
+        visible_count_within_height_mode(
             &sizes,
             max_width,
             max_height,
             layout.imp().col_spacing.get(),
             layout.imp().row_spacing.get(),
+            layout.imp().single_per_row.get(),
         )
     }
 }
@@ -535,5 +573,32 @@ mod tests {
         // Row 2 width = 120 -> offset = (200 - 120) / 2 = 40
         assert_eq!(centered[2], (40, 28, 120, 20));
         assert_eq!(h_center, 48);
+    }
+
+    #[test]
+    fn wrap_box_single_per_row_places_each_child_on_its_own_row() {
+        crate::on_gtk_thread(|| {
+            let wrap = WrapBox::new(6, 6);
+            wrap.set_single_per_row(true);
+            let a = gtk::Label::new(Some("a:1"));
+            let b = gtk::Label::new(Some("b:2"));
+            let c = gtk::Label::new(Some("c:3"));
+            for w in [&a, &b, &c] {
+                wrap.append(w);
+            }
+            let box_root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            box_root.append(&wrap);
+            let _win = crate::test_window(360, 240, &box_root);
+            let ctx = gtk::glib::MainContext::default();
+            while ctx.iteration(false) {}
+
+            let y_of = |w: &gtk::Label| {
+                w.compute_point(&wrap, &gtk::graphene::Point::zero())
+                    .unwrap()
+                    .y()
+            };
+            assert!(y_of(&b) > y_of(&a) + 1.0);
+            assert!(y_of(&c) > y_of(&b) + 1.0);
+        });
     }
 }

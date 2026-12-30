@@ -937,7 +937,7 @@ fn refresh_focus_items_reloads_stored_definition_from_db() {
     )
     .unwrap();
 
-    let (ids, refreshed) = refresh_focus_items_from(&db, &[stale.clone()]);
+    let (ids, refreshed) = refresh_focus_items_from(&db, &[stale.clone()], &[]);
     assert_eq!(ids, vec![stale.id]);
     assert_eq!(refreshed.len(), 1);
     assert_eq!(item_title(&refreshed[0]), "FocusDisplay");
@@ -1698,4 +1698,68 @@ fn update_refresh_strategy_skips_redundant_full_refresh() {
             .any(|e| matches!(&e.staged, super::Staged::Items(pairs)
                 if pairs.iter().any(|item| item.id == main_rs.id))));
     });
+}
+
+#[test]
+fn should_clear_after_edit_keeps_focus_on_tag_untag() {
+    use super::edit::should_clear_after_edit;
+    assert!(!should_clear_after_edit(false, false, true));
+    assert!(should_clear_after_edit(true, false, true));
+    assert!(should_clear_after_edit(false, true, true));
+    assert!(should_clear_after_edit(false, false, false));
+}
+
+#[test]
+fn confirm_mode_for_tag_edit_skips_confirm_only_for_custom_tags() {
+    use ttfm::config::ConfirmMode;
+
+    use super::edit::confirm_mode_for_tag_edit;
+
+    let custom_a = parse_tag("status:todo").unwrap();
+    let custom_b = parse_tag("project:a").unwrap();
+    let builtin_name = parse_tag("name:foo.txt").unwrap();
+    let builtin_path = parse_tag("path:/tmp/foo.txt").unwrap();
+
+    assert_eq!(
+        confirm_mode_for_tag_edit(std::slice::from_ref(&custom_a), &[]),
+        ConfirmMode::Never
+    );
+    assert_eq!(
+        confirm_mode_for_tag_edit(&[], std::slice::from_ref(&custom_a)),
+        ConfirmMode::Never
+    );
+    assert_eq!(
+        confirm_mode_for_tag_edit(
+            std::slice::from_ref(&custom_b),
+            std::slice::from_ref(&custom_a),
+        ),
+        ConfirmMode::Never
+    );
+    assert_eq!(
+        confirm_mode_for_tag_edit(std::slice::from_ref(&builtin_name), &[]),
+        ConfirmMode::Always
+    );
+    assert_eq!(
+        confirm_mode_for_tag_edit(&[], std::slice::from_ref(&builtin_path)),
+        ConfirmMode::Always
+    );
+    assert_eq!(
+        confirm_mode_for_tag_edit(&[], std::slice::from_ref(&builtin_name)),
+        ConfirmMode::Always
+    );
+    assert_eq!(
+        confirm_mode_for_tag_edit(
+            std::slice::from_ref(&custom_a),
+            std::slice::from_ref(&builtin_name),
+        ),
+        ConfirmMode::Always
+    );
+    assert_eq!(
+        confirm_mode_for_tag_edit(
+            std::slice::from_ref(&builtin_name),
+            std::slice::from_ref(&custom_a),
+        ),
+        ConfirmMode::Always
+    );
+    assert_eq!(confirm_mode_for_tag_edit(&[], &[]), ConfirmMode::Always);
 }

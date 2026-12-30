@@ -86,6 +86,14 @@ impl App {
     }
 
     pub(super) fn copy_selection(&self) {
+        if self.has_focus()
+            && self.focus_preview_mode
+                != crate::focus::preview::FocusPreviewMode::Large
+        {
+            if let Some(tag) = self.list.focus.tag_area.selected_tag() {
+                return self.copy_text(&tag.to_string());
+            }
+        }
         let focused = self.focused_items();
         let selected_ids = self.selected_item_ids_for_ui();
         let selected = self.found(&selected_ids);
@@ -149,20 +157,33 @@ impl App {
         find_items(&self.db, &self.items, &self.focus_items, ids)
     }
 
-    pub(super) fn target_tags(
-        &self,
-        targets: &[ItemId],
-    ) -> Vec<(TypedTag, usize)> {
+    pub(super) fn target_tags_from(items: &[Item]) -> Vec<(TypedTag, usize)> {
         let mut counted: Vec<(TypedTag, usize)> = Vec::new();
-        for item in self.found(targets) {
-            for tag in item_all_tags(&item) {
-                match counted.iter_mut().find(|(known, _)| *known == tag) {
-                    Some((_, count)) => *count += 1,
-                    None => counted.push((tag, 1)),
+        let mut indices: std::collections::HashMap<String, Vec<usize>> =
+            std::collections::HashMap::new();
+        for item in items {
+            for tag in item_all_tags(item) {
+                let key = tag.to_string();
+                let bucket = indices.entry(key).or_default();
+                if let Some(&idx) =
+                    bucket.iter().find(|&&i| counted[i].0 == tag)
+                {
+                    counted[idx].1 += 1;
+                } else {
+                    bucket.push(counted.len());
+                    counted.push((tag, 1));
                 }
             }
         }
         counted
+    }
+
+    #[cfg(test)]
+    pub(super) fn target_tags(
+        &self,
+        targets: &[ItemId],
+    ) -> Vec<(TypedTag, usize)> {
+        Self::target_tags_from(&self.found(targets))
     }
 
     pub(crate) fn has_focus(&self) -> bool {

@@ -267,7 +267,11 @@ fn inline_tag_edit_focuses_label_moves_to_type_and_completes() {
         );
         pump_once();
 
-        assert!(side.start_inline_edit(&status_todo, DndOrigin::Inspector));
+        assert!(side.start_inline_edit(
+            &status_todo,
+            DndOrigin::Inspector,
+            false
+        ));
         pump_once();
 
         let chip = descendants(&side.inspector.clone().upcast())
@@ -688,7 +692,11 @@ fn inline_tag_edit_cancel_via_panel_escape_path_does_not_reenter_borrow() {
         side.show_inspector(1, vec![(status_todo.clone(), 1)], 1);
         pump_once();
 
-        assert!(side.start_inline_edit(&status_todo, DndOrigin::Inspector));
+        assert!(side.start_inline_edit(
+            &status_todo,
+            DndOrigin::Inspector,
+            false
+        ));
         pump_once();
         assert!(descendants(side.inspector.upcast_ref())
             .into_iter()

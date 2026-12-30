@@ -396,15 +396,24 @@ pub fn type_chip_text(tag_type: &TagType) -> String {
 pub fn sort_attached_tags_for_filter(
     tags: &mut [(TypedTag, usize)],
     filter: &TagFilter,
+    rank_of: impl Fn(&TypedTag) -> Option<i64>,
 ) {
-    if !filter.is_empty() {
-        tags.sort_by_key(|(tag, _)| !filter.is_exact_tag(tag));
-    }
+    tags.sort_by(|(a, _), (b, _)| {
+        let exact_ord = if filter.is_empty() {
+            std::cmp::Ordering::Equal
+        } else {
+            (!filter.is_exact_tag(a)).cmp(&(!filter.is_exact_tag(b)))
+        };
+        exact_ord
+            .then_with(|| rank_of(b).cmp(&rank_of(a)))
+            .then_with(|| a.to_string().cmp(&b.to_string()))
+    });
 }
 
 pub fn attached_types_for_filter(
     tags: &[(TypedTag, usize)],
     filter: &TagFilter,
+    type_rank: impl Fn(&TagType) -> i64,
 ) -> Vec<TypeEntry> {
     let mut types: Vec<TypeEntry> = Vec::new();
     for (tag, _) in tags {
@@ -426,9 +435,16 @@ pub fn attached_types_for_filter(
             });
         }
     }
-    if !filter.is_empty() {
-        types.sort_by_key(|entry| entry.match_kind);
-    }
+    types.sort_by(|a, b| {
+        let tier_ord = if filter.is_empty() {
+            std::cmp::Ordering::Equal
+        } else {
+            a.match_kind.cmp(&b.match_kind)
+        };
+        tier_ord
+            .then_with(|| type_rank(&b.tag_type).cmp(&type_rank(&a.tag_type)))
+            .then_with(|| a.tag_type.to_string().cmp(&b.tag_type.to_string()))
+    });
     types
 }
 
@@ -453,7 +469,7 @@ pub fn resolve_drag_origin(
     attached: &[TypedTag],
     fallback: Origin,
 ) -> Origin {
-    if targets.len() <= 1 {
+    if targets.len() <= 1 || fallback != Origin::Inspector {
         return fallback;
     }
     if targets.iter().all(|tag| attached.contains(tag)) {
@@ -492,6 +508,15 @@ pub fn attached_toggle_label(
     Some(format!("全て表示 (残り {hidden_count} 件)"))
 }
 
+pub fn format_inspector_heading(title: Option<&str>, targets: usize) -> String {
+    match title.filter(|t| !t.is_empty()) {
+        Some(t) => t.to_string(),
+        None if targets > 0 => format!("対象 {targets} 件"),
+        None => String::new(),
+    }
+}
+
+#[cfg(test)]
 pub fn selected_tags_heading(
     targets: usize,
     shown: usize,
@@ -505,6 +530,7 @@ pub fn selected_tags_heading(
     }
 }
 
+#[cfg(test)]
 pub fn selected_types_heading(
     targets: usize,
     shown: usize,
@@ -551,8 +577,25 @@ pub fn cut_type_tooltip(types: &[TagType]) -> String {
 
 /// Partition `ordered_types` into expanded frames and collapsed chips while
 /// preserving rank/name order in both vectors.
+#[cfg(test)]
 pub fn resolve_expanded_types(
     ordered_types: &[TypeEntry],
+    manual_expanded: &[String],
+    manual_collapsed: &[String],
+) -> (Vec<TypeEntry>, Vec<TypeEntry>) {
+    resolve_expanded_types_with_defaults(
+        ordered_types,
+        &[],
+        manual_expanded,
+        manual_collapsed,
+    )
+}
+
+/// Partition `ordered_types` using an already-established `default_top`
+/// baseline so rank changes never auto-collapse or auto-expand Type frames.
+pub fn resolve_expanded_types_with_defaults(
+    ordered_types: &[TypeEntry],
+    default_top: &[String],
     manual_expanded: &[String],
     manual_collapsed: &[String],
 ) -> (Vec<TypeEntry>, Vec<TypeEntry>) {
@@ -560,7 +603,11 @@ pub fn resolve_expanded_types(
     let mut collapsed = Vec::new();
     for (idx, entry) in ordered_types.iter().enumerate() {
         let name = entry.tag_type.to_string();
-        let in_top = idx < DEFAULT_EXPANDED_TYPE_COUNT;
+        let in_top = if default_top.is_empty() {
+            idx < DEFAULT_EXPANDED_TYPE_COUNT
+        } else {
+            default_top.iter().any(|n| n == &name)
+        };
         let is_exp = (in_top && !manual_collapsed.iter().any(|n| n == &name))
             || manual_expanded.iter().any(|n| n == &name);
         if is_exp {
@@ -595,4 +642,24 @@ pub fn toggle_type_group_override(
         }
     }
     (exp, col)
+}
+
+/// Ensure `type_name` is expanded in Grouped mode without collapsing
+/// any other Type frames. Returns `Some((exp, col))` only if changed.
+pub fn ensure_type_group_expanded(
+    type_name: &str,
+    in_default_top: bool,
+    manual_expanded: &[String],
+    manual_collapsed: &[String],
+) -> Option<(Vec<String>, Vec<String>)> {
+    let mut exp = manual_expanded.to_vec();
+    let mut col = manual_collapsed.to_vec();
+    let col_before = col.len();
+    col.retain(|n| n != type_name);
+    let mut changed = col.len() != col_before;
+    if !in_default_top && !exp.iter().any(|n| n == type_name) {
+        exp.push(type_name.to_string());
+        changed = true;
+    }
+    changed.then_some((exp, col))
 }

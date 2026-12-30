@@ -194,6 +194,14 @@ impl App {
                 return Ok(());
             }
         }
+        let preserve_library =
+            !matches!(item.item_kind, ItemKind::Tag | ItemKind::Type)
+                && self.db.partition_origins(
+                    crate::domain::rank_adjust::TAG_RANK_BOOST,
+                ) > 0
+                && self.db.partition_origins(
+                    crate::domain::rank_adjust::TAG_RANK_UPDATED_AT,
+                ) > 0;
         let target_id = if is_ttfm_managed_text(&item) {
             let mut prompt = Prompt(&self.modal);
             let mut input = InlineSaveInput {
@@ -206,13 +214,14 @@ impl App {
             };
             let resp = self
                 .db
-                .edit_with_data_input(
+                .edit_with_data_input_scoped(
                     &id_query(&[item_id]),
                     Some("itemdata:"),
                     QueryType::Tag,
                     opts,
                     &mut prompt,
                     &mut input,
+                    preserve_library,
                 )
                 .map_err(|e| format!("保存に失敗しました: {e}"))?;
             resolve_saved_id(item_id, &resp)
@@ -229,14 +238,31 @@ impl App {
             self.drafts.remove(target_id)?;
         }
         self.list.end_inline_edit();
-        self.boost_rank_or_note(&[target_id], "保存しました");
-        self.reload()?;
+        let can_preserve = preserve_library && target_id == item_id;
+        if target_id == item_id {
+            self.boost_rank_items_scoped_or_note(
+                &[item],
+                "保存しました",
+                can_preserve,
+            );
+        } else {
+            self.boost_rank_or_note(&[target_id], "保存しました");
+        }
+        if can_preserve && self.can_reload_focus_only(false) {
+            self.reload_focus_only(false)?;
+        } else if can_preserve {
+            self.reload_preserving_library()?;
+        } else {
+            self.reload()?;
+        }
         let mut changed_ids = vec![item_id];
         if target_id != item_id {
             changed_ids.push(target_id);
         }
         self.list.invalidate_thumbnails(&changed_ids);
-        self.focus_on(vec![target_id]);
+        if self.focus != [target_id] {
+            self.focus_on(vec![target_id]);
+        }
         Ok(())
     }
 
@@ -359,6 +385,33 @@ impl App {
                 format!("名前を変更しました: {trimmed}"),
             )
         };
+        let mut boost_inlined = false;
+        let query = if qtype == QueryType::Tag {
+            let now = crate::domain::rank_adjust::now_unix_secs();
+            if let Some((had_tags, upd)) =
+                crate::domain::rank_adjust::plan_single_bucket_boost(
+                    std::slice::from_ref(only),
+                    now,
+                )
+            {
+                if had_tags {
+                    let _ = self.db.ensure_rank_boost_replace_strategy();
+                }
+                if !had_tags || self.db.has_rank_boost_replace_strategy() {
+                    boost_inlined = true;
+                    format!(
+                        "{query} {}",
+                        crate::domain::rank_adjust::format_boost_tags(upd)
+                    )
+                } else {
+                    query
+                }
+            } else {
+                query
+            }
+        } else {
+            query
+        };
         let resp = self
             .db
             .edit_noconfirm(&search_q, Some(&query), qtype)
@@ -366,9 +419,13 @@ impl App {
         if resp.updated + resp.fs_ops + resp.deleted == 0 {
             return Err("名前を変更できませんでした".into());
         }
-        self.boost_rank_or_note(&[target_id], &ok_note);
+        if boost_inlined {
+            self.note(&ok_note);
+        } else {
+            self.boost_rank_items_or_note(std::slice::from_ref(only), &ok_note);
+        }
         self.reload()?;
-        if !is_def {
+        if !is_def && self.focus != [target_id] {
             self.focus_on(vec![target_id]);
         }
         Ok(())

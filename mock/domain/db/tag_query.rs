@@ -578,10 +578,7 @@ impl Db {
     pub fn find_type_item(&self, tag_type: &TagType) -> Option<Item> {
         let name = tag_type.to_string();
         // Type lookup is best-effort; search errors treat the item as absent.
-        let found = self.items("type:*").ok()?;
-        found.into_iter().find(|item| {
-            item.item_kind == ItemKind::Type && definition_key(item) == name
-        })
+        self.find_in_type_items_cached(&name)
     }
 
     #[cfg(test)]
@@ -999,6 +996,6 @@ impl Db {
 
     pub fn knows_type(&self, tag_type: &TagType) -> bool {
         let name = tag_type.to_string();
-        !name.eq_ignore_ascii_case("null") && self.type_names().contains(&name)
+        !name.eq_ignore_ascii_case("null") && self.contains_type_name(&name)
     }
 }

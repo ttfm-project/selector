@@ -143,7 +143,7 @@ fn build_mini_card(side: &DecalSide, compact: bool) -> gtk::Widget {
     overlay.upcast()
 }
 
-pub(super) fn build_direction_cards(
+pub(crate) fn build_direction_cards(
     from: &DecalSide,
     to: &DecalSide,
     compact: bool,

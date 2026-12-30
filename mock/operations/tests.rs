@@ -275,7 +275,8 @@ mod new_item_tests {
             CreateExecPlan::Single {
                 search: "new::".into(),
                 edit: Some(format!(
-                    "name:\"{PROVISIONAL_ITEM_NAME}\" rank:1 project:alpha"
+                    "name:\"{PROVISIONAL_ITEM_NAME}\" rank:{} project:alpha",
+                    crate::domain::rank_adjust::CREATED_ITEM_RANK
                 )),
             }
         );
@@ -695,6 +696,7 @@ mod decal_dialog_tests {
                 dest_dir: PathBuf::from("/tmp/dest"),
                 move_relocate_ids: vec![ItemId::Stored(1)],
                 move_itemfile_targets: Vec::new(),
+                move_abstract_item_ids: Vec::new(),
                 copy_source_ids: vec![ItemId::Stored(1)],
                 skipped_non_file_count: 0,
             };
@@ -709,10 +711,43 @@ mod decal_dialog_tests {
                 let overlay = gtk::Overlay::new();
                 let header = gtk::Box::new(gtk::Orientation::Horizontal, 0);
                 let modal = Modal::new(&overlay, &header);
+                let env = crate::operations::path_card::MockPathEnv::new(
+                    &["/tmp/src/a.txt"],
+                    &["/", "/tmp", "/tmp/src", "/tmp/dest"],
+                    &[],
+                    &[],
+                    &["/", "/tmp/"],
+                );
+                let path_req = crate::operations::path_card::PathCardRequest {
+                    op: crate::operations::path_card::OpKind::Move,
+                    show_back: true,
+                    initial_focus:
+                        crate::operations::path_card::InitialFocus::Confirm,
+                    sources: vec![
+                        crate::operations::path_card::PathSourceItem {
+                            item_id: ItemId::Stored(1),
+                            from_path: "/tmp/src/a.txt".into(),
+                            is_itemfile: false,
+                            is_hardlink_entry: false,
+                            is_dir: false,
+                            is_abstract_item: false,
+                            display_name: None,
+                            default_filename: None,
+                            default_to_path: Some("/tmp/dest/a.txt".into()),
+                        },
+                    ],
+                    dest_dir: Some(PathBuf::from("/tmp/dest")),
+                    relocate_tags: Vec::new(),
+                    skipped_non_file: 0,
+                    env,
+                    on_refresh: None,
+                };
                 let form = build_dir_drop_modal_form(
                     make_sides,
                     &analysis,
                     decal_entries,
+                    path_req,
+                    (None, None),
                     &modal,
                 );
                 let weak_root = form.root.downgrade();
@@ -725,9 +760,9 @@ mod decal_dialog_tests {
                     "DirDropModalForm must not retain strong reference cycles"
                 );
                 assert!(
-                weak_modal_backdrop.upgrade().is_none(),
-                "Modal must not retain strong reference cycles after dir drop"
-            );
+                    weak_modal_backdrop.upgrade().is_none(),
+                    "Modal must not retain strong reference cycles after dir drop"
+                );
             }
         });
     }

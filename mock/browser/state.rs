@@ -8,7 +8,7 @@ use relm4::gtk::gio;
 use relm4::gtk::glib;
 use relm4::gtk::prelude::*;
 use ttfm::types::ItemId;
-use ttfm::{Item, ItemKind, TagType};
+use ttfm::{Item, TagType};
 
 use super::paging::{should_page_near_end, step_page_check_wait};
 use super::prefs::{CardSize, DefaultItemIcon, ItemIconMode, ThumbDisplayMode};
@@ -16,7 +16,8 @@ use super::thumb_view::ThumbController;
 use crate::app::Msg;
 use crate::domain::dnd::{DefDragItem, DropItemTarget};
 use crate::domain::tags::{
-    definition_key, item_path, item_title, parse_tag_title,
+    definition_key, effective_def_kind, item_path, item_title, parse_tag_title,
+    DefItemKind,
 };
 use crate::domain::TagCatalog;
 use crate::kit::dnd::{self, Payload};
@@ -358,17 +359,16 @@ impl Shared {
     }
 }
 
-pub(in crate::browser) fn def_drag_item(item: &Item) -> Option<DefDragItem> {
-    match item.item_kind {
-        ItemKind::Tag => {
+pub(crate) fn def_drag_item(item: &Item) -> Option<DefDragItem> {
+    match effective_def_kind(item)? {
+        DefItemKind::Tag => {
             let tag = parse_tag_title(&definition_key(item))?;
             Some(DefDragItem::Tag { id: item.id, tag })
         }
-        ItemKind::Type => Some(DefDragItem::Type {
+        DefItemKind::Type => Some(DefDragItem::Type {
             id: item.id,
             tag_type: TagType::from(definition_key(item)),
         }),
-        _ => None,
     }
 }
 

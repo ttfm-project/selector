@@ -10,7 +10,12 @@ pub struct TempHome(PathBuf);
 impl TempHome {
     pub fn new(tag: &str) -> Self {
         let serial = NEXT.fetch_add(1, Ordering::Relaxed);
-        let name = format!("selector-{tag}-{}-{serial}", std::process::id());
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let name =
+            format!("selector-{tag}-{}-{stamp}-{serial}", std::process::id());
         let dir = std::env::temp_dir().join(name);
         fs::create_dir_all(&dir).expect("the temporary home must be creatable");
         Self(dir)

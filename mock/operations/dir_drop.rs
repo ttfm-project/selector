@@ -10,6 +10,7 @@ pub struct DirDropAnalysis {
     pub dest_dir: PathBuf,
     pub move_relocate_ids: Vec<ItemId>,
     pub move_itemfile_targets: Vec<(ItemId, PathBuf)>,
+    pub move_abstract_item_ids: Vec<ItemId>,
     pub copy_source_ids: Vec<ItemId>,
     pub skipped_non_file_count: usize,
 }
@@ -18,6 +19,7 @@ impl DirDropAnalysis {
     pub fn can_move(&self) -> bool {
         !self.move_relocate_ids.is_empty()
             || !self.move_itemfile_targets.is_empty()
+            || !self.move_abstract_item_ids.is_empty()
     }
 
     pub fn can_copy(&self) -> bool {
@@ -62,11 +64,16 @@ pub fn analyze_dir_drop(
         dest_dir: dest_dir.clone(),
         move_relocate_ids: Vec::new(),
         move_itemfile_targets: Vec::new(),
+        move_abstract_item_ids: Vec::new(),
         copy_source_ids: Vec::new(),
         skipped_non_file_count: 0,
     };
     for item in from_items {
         if item.id == dest.id {
+            continue;
+        }
+        if item.item_kind == ItemKind::Item {
+            analysis.move_abstract_item_ids.push(item.id);
             continue;
         }
         if item.item_kind != ItemKind::File {
@@ -103,6 +110,7 @@ pub fn analyze_dir_drop(
     Some(analysis)
 }
 
+#[cfg(test)]
 pub fn build_parentdir_edit(dest_dir: &Path) -> String {
     let escaped = escape_ttql_quoted(&dest_dir.to_string_lossy(), false);
     format!("parentdir:\"{escaped}\"")
@@ -113,6 +121,7 @@ pub fn build_restore_path_edit(dest_path: &Path) -> String {
     format!("path:\"{escaped}\"")
 }
 
+#[cfg(test)]
 pub fn build_copy_new_target(dest_dir: &Path, filename: &str) -> String {
     let full = dest_dir.join(filename);
     let escaped = escape_ttql_quoted(&full.to_string_lossy(), false);
@@ -203,6 +212,7 @@ mod tests {
         let housed = mk_itemfile(3, "/villa/itemfile/3/memo.md", "memo.md");
         let abs = mk_abstract(4, "note");
         let child_dir = mk_dir(5, "/tmp/src", "child");
+        let tag_def = Item::new_empty(ItemId::Stored(6), ItemKind::Tag);
 
         let res = analyze_dir_drop(
             &[
@@ -211,6 +221,7 @@ mod tests {
                 housed.clone(),
                 abs.clone(),
                 child_dir.clone(),
+                tag_def,
                 dest.clone(),
             ],
             &[dest.clone()],
@@ -226,6 +237,7 @@ mod tests {
             res.move_itemfile_targets,
             vec![(ItemId::Stored(3), PathBuf::from("/tmp/dest/memo.md"))]
         );
+        assert_eq!(res.move_abstract_item_ids, vec![ItemId::Stored(4)]);
         assert_eq!(
             res.copy_source_ids,
             vec![
@@ -255,10 +267,11 @@ mod tests {
 
         let only_abs = analyze_dir_drop(&[abs], &[mk_dir(10, "/tmp", "dest")])
             .expect("single dir");
-        assert!(!only_abs.can_move());
+        assert!(only_abs.can_move());
         assert!(!only_abs.can_copy());
-        assert!(!only_abs.has_file_action());
-        assert_eq!(only_abs.skipped_non_file_count, 1);
+        assert!(only_abs.has_file_action());
+        assert_eq!(only_abs.move_abstract_item_ids, vec![ItemId::Stored(4)]);
+        assert_eq!(only_abs.skipped_non_file_count, 0);
     }
 
     #[test]

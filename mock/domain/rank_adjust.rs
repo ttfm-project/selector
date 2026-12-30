@@ -8,13 +8,157 @@ use ttfm::Item;
 use super::db::Db;
 use super::tags::id_query;
 
-pub const CREATED_ITEM_RANK: i64 = 1;
-pub const CREATED_TYPE_RANK: i64 = ttfm::rank::SystemRank::NAME + 1;
-pub const EDIT_RANK_CAP: i64 = 14;
+pub const RANK_UNIT: i64 = 1_000;
+pub const RANK_SUB_UNIT: i64 = 100;
+pub const EDIT_RANK_STEP: i64 = RANK_UNIT;
+pub const CREATED_ITEM_RANK: i64 = RANK_UNIT;
+pub const CREATED_TYPE_RANK: i64 =
+    (ttfm::rank::SystemRank::NAME + 1) * RANK_UNIT;
+pub const EDIT_RANK_CAP: i64 = 14 * RANK_UNIT;
 pub const SECONDS_PER_DAY: i64 = 86_400;
 pub const SELECTOR_TAG_PREFIX: &str = "selector_";
 pub const TAG_RANK_BOOST: &str = "selector_rank_boost";
 pub const TAG_RANK_UPDATED_AT: &str = "selector_rank_updated_at";
+
+/// Format a TTFM `i64` rank in Selector `r` units (`1r = 1000`).
+pub fn format_rank_r(raw: i64) -> String {
+    let sign = if raw < 0 { "-" } else { "" };
+    let abs = raw.unsigned_abs();
+    let whole = abs / (RANK_UNIT as u64);
+    let frac = abs % (RANK_UNIT as u64);
+    if frac == 0 {
+        return format!("{sign}{whole}r");
+    }
+    let frac_str = format!("{frac:03}");
+    let trimmed = frac_str.trim_end_matches('0');
+    format!("{sign}{whole}.{trimmed}r")
+}
+
+fn find_upper_tie_run(
+    others: &[(String, i64)],
+    pos: usize,
+    lower: i64,
+) -> (usize, i64) {
+    let mut run_start = pos - 1;
+    let mut step = RANK_SUB_UNIT;
+    while run_start > 0 {
+        let n = (pos - run_start + 1) as i64;
+        let ceiling = others[run_start - 1].1;
+        if ceiling.saturating_sub(lower) >= (n + 1) * RANK_SUB_UNIT {
+            step = RANK_SUB_UNIT;
+            break;
+        }
+        if ceiling.saturating_sub(lower) >= n + 1 {
+            step = (ceiling - lower) / (n + 1);
+            break;
+        }
+        run_start -= 1;
+    }
+    (run_start, step)
+}
+
+fn find_lower_tie_run(
+    others: &[(String, i64)],
+    pos: usize,
+    upper: i64,
+) -> (usize, i64) {
+    let mut run_end = pos + 1;
+    let mut step = RANK_SUB_UNIT;
+    while run_end < others.len() {
+        let n = (run_end - pos + 1) as i64;
+        let floor = others[run_end].1;
+        if upper.saturating_sub(floor) >= (n + 1) * RANK_SUB_UNIT {
+            step = RANK_SUB_UNIT;
+            break;
+        }
+        if upper.saturating_sub(floor) >= n + 1 {
+            step = (upper - floor) / (n + 1);
+            break;
+        }
+        run_end += 1;
+    }
+    (run_end, step)
+}
+
+fn redistribute_tied_ranks(
+    others: &[(String, i64)],
+    moving_type: &str,
+    pos: usize,
+    upper: i64,
+    lower: i64,
+) -> Vec<(String, i64)> {
+    let (run_start, up_step) = find_upper_tie_run(others, pos, lower);
+    let (run_end, down_step) = find_lower_tie_run(others, pos, upper);
+    let up_count = pos - run_start;
+    let down_count = run_end - pos;
+    if down_count < up_count {
+        let mut updates =
+            vec![(moving_type.to_string(), upper.saturating_sub(down_step))];
+        for offset in 0..down_count {
+            let idx = pos + offset;
+            let dropped = upper.saturating_sub(down_step * (offset as i64 + 2));
+            if others[idx].1 != dropped {
+                updates.push((others[idx].0.clone(), dropped));
+            }
+        }
+        return updates;
+    }
+    let mut updates =
+        vec![(moving_type.to_string(), lower.saturating_add(up_step))];
+    for offset in 0..up_count {
+        let idx = pos - 1 - offset;
+        let bumped = lower.saturating_add(up_step * (offset as i64 + 2));
+        if others[idx].1 != bumped {
+            updates.push((others[idx].0.clone(), bumped));
+        }
+    }
+    updates
+}
+
+/// Compute minimal `type_rank` updates to insert `moving_type` before `index`.
+pub fn compute_type_reorder_ranks(
+    ordered_types: &[(String, i64)],
+    moving_type: &str,
+    insert_before_idx: usize,
+) -> Option<Vec<(String, i64)>> {
+    let clamped = insert_before_idx.min(ordered_types.len());
+    if let Some(cur) =
+        ordered_types.iter().position(|(ty, _)| ty == moving_type)
+    {
+        if clamped == cur || clamped == cur + 1 {
+            return None;
+        }
+    }
+    let pos = ordered_types[..clamped]
+        .iter()
+        .filter(|(ty, _)| ty != moving_type)
+        .count();
+    let others: Vec<(String, i64)> = ordered_types
+        .iter()
+        .filter(|(ty, _)| ty != moving_type)
+        .cloned()
+        .collect();
+    if others.is_empty() {
+        return None;
+    }
+    let upper = (pos > 0).then(|| others[pos - 1].1);
+    let lower = (pos < others.len()).then(|| others[pos].1);
+    match (upper, lower) {
+        (None, Some(l)) => {
+            Some(vec![(moving_type.to_string(), l.saturating_add(RANK_UNIT))])
+        }
+        (Some(u), None) => {
+            Some(vec![(moving_type.to_string(), u.saturating_sub(RANK_UNIT))])
+        }
+        (Some(u), Some(l)) if u - l >= 2 => {
+            Some(vec![(moving_type.to_string(), l + (u - l) / 2)])
+        }
+        (Some(u), Some(l)) => {
+            Some(redistribute_tied_ranks(&others, moving_type, pos, u, l))
+        }
+        (None, None) => None,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RankUpdate {
@@ -107,7 +251,7 @@ pub fn parse_utc_timestamp(raw: &str) -> Option<i64> {
     Some(days * SECONDS_PER_DAY + hour * 3600 + min * 60 + sec)
 }
 
-/// Plan a `+1` rank boost on user edit (capped at `EDIT_RANK_CAP`).
+/// Plan a `+1r` (`+1000`) rank boost on user edit (capped at `EDIT_RANK_CAP`).
 pub fn plan_edit_boost(
     current_rank: i64,
     current_boost: i64,
@@ -116,15 +260,16 @@ pub fn plan_edit_boost(
     if current_rank >= EDIT_RANK_CAP {
         return None;
     }
+    let delta = (EDIT_RANK_CAP - current_rank).min(EDIT_RANK_STEP);
     let boost_base = current_boost.max(0);
     Some(RankUpdate {
-        new_rank: (current_rank + 1).min(EDIT_RANK_CAP),
-        new_boost: (boost_base + 1).min(EDIT_RANK_CAP),
+        new_rank: current_rank + delta,
+        new_boost: (boost_base + delta).min(EDIT_RANK_CAP),
         new_updated_at: Some(now_secs),
     })
 }
 
-/// Plan daily `-1` decay for boosted rank metadata.
+/// Plan daily `-1r` (`-1000`) decay for boosted rank metadata.
 pub fn plan_daily_decay(
     current_rank: i64,
     current_boost: i64,
@@ -143,11 +288,13 @@ pub fn plan_daily_decay(
         return None;
     }
     let elapsed_days = elapsed / SECONDS_PER_DAY;
-    let decay = elapsed_days.min(current_boost);
+    let decay = elapsed_days
+        .saturating_mul(EDIT_RANK_STEP)
+        .min(current_boost);
     let new_boost = current_boost - decay;
     let new_rank = (current_rank - decay).max(0);
-    let new_updated_at =
-        (new_boost > 0).then_some(updated_at_secs + decay * SECONDS_PER_DAY);
+    let new_updated_at = (new_boost > 0)
+        .then_some(updated_at_secs + elapsed_days * SECONDS_PER_DAY);
     Some(RankUpdate {
         new_rank,
         new_boost,
@@ -167,40 +314,147 @@ fn item_updated_at_secs(item: &Item) -> Option<i64> {
         .and_then(|v| parse_utc_timestamp(&v))
 }
 
+/// Format `rank:` and boost metadata tags for a single `QueryType::Tag` edit.
+pub fn format_boost_tags(upd: RankUpdate) -> String {
+    match upd.new_updated_at {
+        Some(ts) => {
+            let iso = format_utc_timestamp(ts);
+            format!(
+                "rank:{} {TAG_RANK_BOOST}:{} {TAG_RANK_UPDATED_AT}:\"{iso}\"",
+                upd.new_rank, upd.new_boost
+            )
+        }
+        None => format!("rank:{}", upd.new_rank),
+    }
+}
+
+/// Return true if any stored item in `items` is below `EDIT_RANK_CAP`.
+pub fn any_item_needs_boost(items: &[Item]) -> bool {
+    items
+        .iter()
+        .any(|it| it.id.is_stored() && it.rank < EDIT_RANK_CAP)
+}
+
+/// Return true if at least one item in `items` does not already have all `tags`.
+pub fn items_missing_any_tag(items: &[Item], tags: &[ttfm::TypedTag]) -> bool {
+    items.iter().any(|item| {
+        tags.iter()
+            .any(|tag| !item.tags.entries.iter().any(|e| e.typed_tag == *tag))
+    })
+}
+
+/// If every stored item in `items` shares one `RankUpdate`, return
+/// `(any_had_boost_tags, update)` so callers can inline it into `EditOp::Tag`.
+pub fn plan_single_bucket_boost(
+    items: &[Item],
+    now_secs: i64,
+) -> Option<(bool, RankUpdate)> {
+    let mut shared: Option<RankUpdate> = None;
+    let mut any_had_tags = false;
+    for item in items {
+        if !item.id.is_stored() {
+            return None;
+        }
+        let boost = item_boost_value(item);
+        let upd = plan_edit_boost(item.rank, boost, now_secs)?;
+        let had = item.get_tag_value(TAG_RANK_BOOST).is_some()
+            || item.get_tag_value(TAG_RANK_UPDATED_AT).is_some();
+        any_had_tags |= had;
+        match shared {
+            None => shared = Some(upd),
+            Some(prev) if prev == upd => {}
+            Some(_) => return None,
+        }
+    }
+    shared.map(|upd| (any_had_tags, upd))
+}
+
 fn apply_rank_update_buckets(
     db: &Db,
     updates: Vec<(ItemId, bool, RankUpdate)>,
+    preserve_library: bool,
 ) -> Result<usize, String> {
+    if updates.is_empty() {
+        return Ok(0);
+    }
+    let needs_replace = updates
+        .iter()
+        .any(|(_, had, upd)| *had && upd.new_updated_at.is_some());
+    let mut created_strategy = false;
+    if needs_replace {
+        created_strategy =
+            db.ensure_rank_boost_replace_strategy().unwrap_or(false);
+    }
+    let preserve = preserve_library && !created_strategy;
+    let replace_active = db.has_rank_boost_replace_strategy();
     let mut buckets: BTreeMap<(i64, i64, Option<i64>, bool), Vec<ItemId>> =
         BTreeMap::new();
     let count = updates.len();
     for (id, had_tags, upd) in updates {
-        let key = (upd.new_rank, upd.new_boost, upd.new_updated_at, had_tags);
+        let needs_untag =
+            had_tags && (upd.new_updated_at.is_none() || !replace_active);
+        let key =
+            (upd.new_rank, upd.new_boost, upd.new_updated_at, needs_untag);
         buckets.entry(key).or_default().push(id);
     }
-    for ((new_rank, new_boost, new_updated_at, had_tags), ids) in buckets {
+    for ((new_rank, new_boost, new_updated_at, needs_untag), ids) in buckets {
         let search = id_query(&ids);
-        if had_tags {
+        if needs_untag {
             let untag = format!("{TAG_RANK_BOOST}: {TAG_RANK_UPDATED_AT}:");
-            db.edit_noconfirm(&search, Some(&untag), QueryType::Untag)
-                .map_err(|e| {
-                    format!("ランク更新タグの除去に失敗しました: {e}")
-                })?;
+            db.edit_noconfirm_scoped(
+                &search,
+                Some(&untag),
+                QueryType::Untag,
+                preserve,
+            )
+            .map_err(|e| format!("ランク更新タグの除去に失敗しました: {e}"))?;
         }
-        let edit = match new_updated_at {
-            Some(ts) => {
-                let iso = format_utc_timestamp(ts);
-                format!(
-                    "rank:{new_rank} {TAG_RANK_BOOST}:{new_boost} \
-                     {TAG_RANK_UPDATED_AT}:\"{iso}\""
-                )
-            }
-            None => format!("rank:{new_rank}"),
+        let upd = RankUpdate {
+            new_rank,
+            new_boost,
+            new_updated_at,
         };
-        db.edit_noconfirm(&search, Some(&edit), QueryType::Tag)
-            .map_err(|e| format!("ランク更新に失敗しました: {e}"))?;
+        let edit = format_boost_tags(upd);
+        db.edit_noconfirm_scoped(
+            &search,
+            Some(&edit),
+            QueryType::Tag,
+            preserve,
+        )
+        .map_err(|e| format!("ランク更新に失敗しました: {e}"))?;
     }
     Ok(count)
+}
+
+/// Apply `+1` rank boost using already-loaded `Item` snapshots (0 read queries).
+pub fn apply_edit_rank_boost_items(
+    db: &Db,
+    items: &[Item],
+    now_secs: i64,
+) -> Result<usize, String> {
+    apply_edit_rank_boost_items_scoped(db, items, now_secs, false)
+}
+
+/// Same as `apply_edit_rank_boost_items`, optionally preserving library caches.
+pub fn apply_edit_rank_boost_items_scoped(
+    db: &Db,
+    items: &[Item],
+    now_secs: i64,
+    preserve_library: bool,
+) -> Result<usize, String> {
+    let mut updates = Vec::new();
+    for item in items {
+        if !item.id.is_stored() {
+            continue;
+        }
+        let boost = item_boost_value(item);
+        let had_tags = item.get_tag_value(TAG_RANK_BOOST).is_some()
+            || item.get_tag_value(TAG_RANK_UPDATED_AT).is_some();
+        if let Some(upd) = plan_edit_boost(item.rank, boost, now_secs) {
+            updates.push((item.id, had_tags, upd));
+        }
+    }
+    apply_rank_update_buckets(db, updates, preserve_library)
 }
 
 /// Apply `+1` rank boost (up to `EDIT_RANK_CAP`) to stored items after user edit.
@@ -217,16 +471,7 @@ pub fn apply_edit_rank_boost(
     let items = db
         .items(&id_query(&stored))
         .map_err(|e| format!("ランク更新対象を取得できません: {e}"))?;
-    let mut updates = Vec::new();
-    for item in items {
-        let boost = item_boost_value(&item);
-        let had_tags = item.get_tag_value(TAG_RANK_BOOST).is_some()
-            || item.get_tag_value(TAG_RANK_UPDATED_AT).is_some();
-        if let Some(upd) = plan_edit_boost(item.rank, boost, now_secs) {
-            updates.push((item.id, had_tags, upd));
-        }
-    }
-    apply_rank_update_buckets(db, updates)
+    apply_edit_rank_boost_items(db, &items, now_secs)
 }
 
 /// Decay all items with `selector_rank_boost` by elapsed full UTC days.
@@ -260,7 +505,7 @@ pub fn decay_rank_boosts(db: &Db, now_secs: i64) -> Result<usize, String> {
             updates.push((item.id, true, upd));
         }
     }
-    apply_rank_update_buckets(db, updates)
+    apply_rank_update_buckets(db, updates, false)
 }
 
 #[cfg(test)]
@@ -293,49 +538,117 @@ mod tests {
     }
 
     #[test]
+    fn format_rank_r_formats_without_floats_or_trailing_zeros() {
+        assert_eq!(format_rank_r(15_000), "15r");
+        assert_eq!(format_rank_r(14_500), "14.5r");
+        assert_eq!(format_rank_r(14_250), "14.25r");
+        assert_eq!(format_rank_r(100), "0.1r");
+        assert_eq!(format_rank_r(1), "0.001r");
+        assert_eq!(format_rank_r(0), "0r");
+        assert_eq!(format_rank_r(-1_000), "-1r");
+        assert_eq!(format_rank_r(-1_250), "-1.25r");
+    }
+
+    #[test]
+    fn compute_type_reorder_ranks_handles_bounds_midpoints_and_ties() {
+        let ordered = vec![
+            ("project".to_string(), 14_000),
+            ("status".to_string(), 12_000),
+            ("topic".to_string(), 10_000),
+        ];
+        assert_eq!(compute_type_reorder_ranks(&ordered, "project", 0), None);
+        assert_eq!(compute_type_reorder_ranks(&ordered, "project", 1), None);
+        assert_eq!(
+            compute_type_reorder_ranks(&ordered, "topic", 0),
+            Some(vec![("topic".to_string(), 15_000)])
+        );
+        assert_eq!(
+            compute_type_reorder_ranks(&ordered, "project", 3),
+            Some(vec![("project".to_string(), 9_000)])
+        );
+        assert_eq!(
+            compute_type_reorder_ranks(&ordered, "topic", 1),
+            Some(vec![("topic".to_string(), 13_000)])
+        );
+
+        let tied = vec![
+            ("a".to_string(), 10_000),
+            ("b".to_string(), 10_000),
+            ("c".to_string(), 9_000),
+        ];
+        assert_eq!(
+            compute_type_reorder_ranks(&tied, "c", 1),
+            Some(vec![("c".to_string(), 10_100), ("a".to_string(), 10_200),])
+        );
+
+        // Long tie run: lowering "a" near the tail pushes the shorter lower
+        // side ("e") down instead of rewriting all upper tied entries.
+        let long_tied = vec![
+            ("a".to_string(), 11_000),
+            ("b".to_string(), 11_000),
+            ("c".to_string(), 11_000),
+            ("d".to_string(), 11_000),
+            ("e".to_string(), 11_000),
+        ];
+        let down = compute_type_reorder_ranks(&long_tied, "a", 4).unwrap();
+        assert_eq!(
+            down,
+            vec![("a".to_string(), 10_900), ("e".to_string(), 10_800)]
+        );
+    }
+
+    #[test]
     fn plan_edit_boost_and_daily_decay_respect_cap_and_zero_floor() {
         let now = 1_760_000_000;
         assert_eq!(
-            plan_edit_boost(1, 0, now),
+            plan_edit_boost(1_000, 0, now),
             Some(RankUpdate {
-                new_rank: 2,
-                new_boost: 1,
+                new_rank: 2_000,
+                new_boost: 1_000,
                 new_updated_at: Some(now),
             })
         );
         assert_eq!(
-            plan_edit_boost(13, 2, now),
+            plan_edit_boost(13_000, 2_000, now),
             Some(RankUpdate {
-                new_rank: 14,
-                new_boost: 3,
+                new_rank: 14_000,
+                new_boost: 3_000,
                 new_updated_at: Some(now),
             })
         );
-        assert_eq!(plan_edit_boost(14, 1, now), None);
-        assert_eq!(plan_edit_boost(20, 0, now), None);
+        assert_eq!(
+            plan_edit_boost(13_500, 2_000, now),
+            Some(RankUpdate {
+                new_rank: 14_000,
+                new_boost: 2_500,
+                new_updated_at: Some(now),
+            })
+        );
+        assert_eq!(plan_edit_boost(14_000, 1_000, now), None);
+        assert_eq!(plan_edit_boost(20_000, 0, now), None);
 
         assert_eq!(
-            plan_daily_decay(3, 2, now, now + SECONDS_PER_DAY - 1),
+            plan_daily_decay(3_000, 2_000, now, now + SECONDS_PER_DAY - 1),
             None
         );
         assert_eq!(
-            plan_daily_decay(3, 2, now, now + SECONDS_PER_DAY),
+            plan_daily_decay(3_000, 2_000, now, now + SECONDS_PER_DAY),
             Some(RankUpdate {
-                new_rank: 2,
-                new_boost: 1,
+                new_rank: 2_000,
+                new_boost: 1_000,
                 new_updated_at: Some(now + SECONDS_PER_DAY),
             })
         );
         assert_eq!(
-            plan_daily_decay(3, 2, now, now + 5 * SECONDS_PER_DAY),
+            plan_daily_decay(3_000, 2_000, now, now + 5 * SECONDS_PER_DAY),
             Some(RankUpdate {
-                new_rank: 1,
+                new_rank: 1_000,
                 new_boost: 0,
                 new_updated_at: None,
             })
         );
         assert_eq!(
-            plan_daily_decay(1, 1, now, now + SECONDS_PER_DAY),
+            plan_daily_decay(1_000, 1_000, now, now + SECONDS_PER_DAY),
             Some(RankUpdate {
                 new_rank: 0,
                 new_boost: 0,
@@ -350,5 +663,45 @@ mod tests {
         assert_eq!(parse_utc_timestamp("2023-02-29T00:00:00Z"), None);
         assert_eq!(parse_utc_timestamp("2024-02-31T00:00:00Z"), None);
         assert_eq!(parse_utc_timestamp("2024-04-31T00:00:00Z"), None);
+    }
+
+    #[test]
+    fn plan_single_bucket_boost_and_missing_tag_helpers() {
+        let now = 1_760_000_000;
+        let mut a = Item::new_empty(ItemId::Stored(1), ttfm::ItemKind::File);
+        a.rank = 1_000;
+        a.tags
+            .push(ttfm::TypedTag::new("project", "alpha"), ttfm::Origin::User);
+        let (had, upd) =
+            plan_single_bucket_boost(std::slice::from_ref(&a), now).unwrap();
+        assert!(!had);
+        assert_eq!(upd.new_rank, 2_000);
+        assert_eq!(upd.new_boost, 1_000);
+        assert_eq!(
+            format_boost_tags(upd),
+            format!(
+                "rank:2000 {TAG_RANK_BOOST}:1000 \
+                 {TAG_RANK_UPDATED_AT}:\"{}\"",
+                format_utc_timestamp(now)
+            )
+        );
+        assert!(!items_missing_any_tag(
+            std::slice::from_ref(&a),
+            &[ttfm::TypedTag::new("project", "alpha")]
+        ));
+        assert!(items_missing_any_tag(
+            std::slice::from_ref(&a),
+            &[ttfm::TypedTag::new("project", "beta")]
+        ));
+
+        let mut b = Item::new_empty(ItemId::Stored(2), ttfm::ItemKind::File);
+        b.rank = 3_000;
+        assert!(plan_single_bucket_boost(&[a.clone(), b], now).is_none());
+
+        a.rank = EDIT_RANK_CAP;
+        assert!(!any_item_needs_boost(std::slice::from_ref(&a)));
+        assert!(
+            plan_single_bucket_boost(std::slice::from_ref(&a), now).is_none()
+        );
     }
 }

@@ -488,6 +488,16 @@ impl WeakModal {
             modal.set_primary_sensitive(sensitive);
         }
     }
+
+    pub fn set_card_width(&self, width: i32) {
+        if let Some(modal) = self.upgrade() {
+            modal.set_card_width(width);
+        }
+    }
+
+    pub fn backdrop_width(&self) -> i32 {
+        self.upgrade().map_or(0, |modal| modal.backdrop_width())
+    }
 }
 
 fn is_on_modal_backdrop(gesture: &gtk::GestureClick, x: f64, y: f64) -> bool {
@@ -593,6 +603,16 @@ impl Modal {
         if let Some(btn) = self.primary_btn.borrow().as_ref() {
             btn.set_sensitive(sensitive);
         }
+    }
+
+    pub fn set_card_width(&self, width: i32) {
+        if !self.card.has_css_class("modal-card-bare") {
+            self.card.set_size_request(width, -1);
+        }
+    }
+
+    pub fn backdrop_width(&self) -> i32 {
+        self.backdrop.width()
     }
 
     /// Run a modal loop with an arbitrary caller-supplied body widget.

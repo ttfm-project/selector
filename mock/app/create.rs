@@ -11,9 +11,9 @@ use crate::domain::tags::{
 use crate::kit::dialogs::Prompt;
 use crate::kit::scrolled;
 use crate::operations::create_dialog::{
-    build_create_menu_widget, creation_destination_text, creation_tags_text,
-    fill_type_candidate_buttons, format_inherited_tags,
-    tag_or_type_status_text,
+    build_create_menu_notice, build_create_menu_widget,
+    creation_destination_text, creation_tags_text, fill_type_candidate_buttons,
+    format_inherited_tags, tag_or_type_status_text,
 };
 use crate::operations::new_item::{
     branch_supports_choice, build_create_spec, check_dir_writable,
@@ -37,6 +37,63 @@ impl App {
         }
     }
 
+    pub(super) fn can_create_for_current_query(&self) -> bool {
+        if self.has_focus()
+            || self.delete_preview.is_some()
+            || self.query.error.is_some()
+        {
+            return false;
+        }
+        let Ok(mut branches) = plan_creation_branches(&self.query.committed)
+        else {
+            return false;
+        };
+        validate_branch_dirs(&mut branches, check_dir_writable);
+        let templates = discover_os_templates(self.templates_dir());
+        !creation_menu_items(&branches, &templates).is_empty()
+    }
+
+    pub(super) fn can_create_for_current_query_cached(&mut self) -> bool {
+        if self.has_focus()
+            || self.delete_preview.is_some()
+            || self.query.error.is_some()
+        {
+            return false;
+        }
+        let tpl_dir = self.templates_dir().map(std::path::Path::to_path_buf);
+        if let Some((ref q, ref cached_tpl, val)) = self.empty_create_cache {
+            if q == &self.query.committed && cached_tpl == &tpl_dir {
+                return val;
+            }
+        }
+        let val = self.can_create_for_current_query();
+        self.empty_create_cache =
+            Some((self.query.committed.clone(), tpl_dir, val));
+        val
+    }
+
+    pub(super) fn click_empty_create_card(
+        &mut self,
+        x: f64,
+        y: f64,
+    ) -> Outcome {
+        if self.has_focus()
+            || self.delete_preview.is_some()
+            || self.query.error.is_some()
+        {
+            return Ok(());
+        }
+        let mut branches = plan_creation_branches(&self.query.committed)
+            .map_err(|error| format!("クエリを解釈できません: {error}"))?;
+        validate_branch_dirs(&mut branches, check_dir_writable);
+        let templates = discover_os_templates(self.templates_dir());
+        let menu_items = creation_menu_items(&branches, &templates);
+        if menu_items.len() == 1 {
+            return self.create_new_item(menu_items[0].choice.clone());
+        }
+        self.open_create_menu(x, y)
+    }
+
     pub(super) fn open_create_menu(&mut self, x: f64, y: f64) -> Outcome {
         if self.has_focus()
             || self.delete_preview.is_some()
@@ -52,22 +109,22 @@ impl App {
         let header = creation_menu_header(&branches);
         let disabled = unwritable_file_notice(&branches);
         if menu_items.is_empty() {
-            if disabled.is_some() {
-                let widget = build_create_menu_widget(
+            let widget = if let Some(reason) = disabled.as_deref() {
+                build_create_menu_widget(
                     &header,
                     &[],
-                    disabled.as_deref(),
+                    Some(reason),
                     &self.tx,
                     &self.panel,
-                );
-                self.panel.open(&self.list.stack, x, y, &widget);
-                return Ok(());
-            }
-            let reason = branches
-                .iter()
-                .find_map(|b| b.uncreatable_reason.as_deref())
-                .unwrap_or("現在のクエリからは新規作成できません");
-            self.note(reason);
+                )
+            } else {
+                let reason = branches
+                    .iter()
+                    .find_map(|b| b.uncreatable_reason.as_deref())
+                    .unwrap_or("現在のクエリからは新規作成できません");
+                build_create_menu_notice(&header, reason)
+            };
+            self.panel.open(&self.list.stack, x, y, &widget);
             return Ok(());
         }
         let widget = build_create_menu_widget(
@@ -223,41 +280,55 @@ impl App {
         });
         let mut prompt = Prompt(&self.modal);
         let opts = WriteOptions::interactive().on_confirm(ConfirmMode::Never);
-        let (target_query, ok_note) = match parsed {
+        let (target_query, default_rank, ok_note) = match parsed {
             ParsedTagOrType::Type(tag_type) => {
-                let created = self
-                    .db
-                    .create_type(&tag_type)
-                    .map_err(|e| format!("Type を登録できません: {e}"))?;
+                let created = if edit_str.is_some() {
+                    self.db.create_type_deferred_rank(&tag_type)
+                } else {
+                    self.db.create_type(&tag_type)
+                }
+                .map_err(|e| format!("Type を登録できません: {e}"))?;
                 if !created {
                     self.note(format!("Type は既に存在します: {tag_type}"));
                     return Ok(());
                 }
                 (
                     type_definition_query(&tag_type),
+                    crate::domain::rank_adjust::CREATED_TYPE_RANK,
                     format!("Type を登録しました: {tag_type}"),
                 )
             }
             ParsedTagOrType::Tag(tag) => {
-                let created = self
-                    .db
-                    .create_tag(&tag)
-                    .map_err(|e| format!("タグ定義を登録できません: {e}"))?;
+                let created = if edit_str.is_some() {
+                    self.db.create_tag_deferred_rank(&tag)
+                } else {
+                    self.db.create_tag(&tag)
+                }
+                .map_err(|e| format!("タグ定義を登録できません: {e}"))?;
                 if !created {
                     self.note(format!("タグ定義は既に存在します: {tag}"));
                     return Ok(());
                 }
                 (
                     tag_definition_query(&tag),
+                    crate::domain::rank_adjust::CREATED_ITEM_RANK,
                     format!("タグ定義を登録しました: {tag}"),
                 )
             }
         };
         if let Some(edit) = edit_str {
+            let has_explicit_rank = inherited.iter().any(|t| {
+                t.tag_type() == ttfm::TagType::Base(ttfm::types::SType::Rank)
+            });
+            let combined = if has_explicit_rank {
+                edit
+            } else {
+                format!("{edit} rank:{default_rank}")
+            };
             self.db
                 .edit_with_options(
                     &target_query,
-                    Some(&edit),
+                    Some(&combined),
                     QueryType::Tag,
                     opts,
                     &mut prompt,

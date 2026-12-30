@@ -10,8 +10,8 @@ use super::overlay::Panel;
 use super::{Tx, UiShell};
 use crate::app::{ChipTarget, Msg, QueryApplyMode};
 use crate::domain::tags::{
-    can_replace_tag, is_meta_wildcard_tag, tag_definition_query,
-    type_definition_query,
+    can_delete_library_type, can_replace_tag, is_meta_wildcard_tag,
+    tag_definition_query, type_definition_query,
 };
 
 fn four_action_menu(
@@ -38,11 +38,30 @@ pub fn tag_menu(
     origin: Origin,
     removable: bool,
 ) {
+    tag_menu_with_mode(widget, shell, tag, origin, removable, false);
+}
+
+/// Attach the shared right-click context menu for tag chips with edit mode.
+pub fn tag_menu_with_mode(
+    widget: &impl IsA<gtk::Widget>,
+    shell: &UiShell,
+    tag: TypedTag,
+    origin: Origin,
+    removable: bool,
+    label_only: bool,
+) {
     context_menu(widget, shell, move |panel, tx| {
         if dnd::is_drag_blocked() {
             return Some(build_tag_menu_readonly(panel, tx, tag.clone()));
         }
-        Some(build_tag_menu(panel, tx, tag.clone(), origin, removable))
+        Some(build_tag_menu_with_mode(
+            panel,
+            tx,
+            tag.clone(),
+            origin,
+            removable,
+            label_only,
+        ))
     });
 }
 
@@ -66,6 +85,18 @@ pub fn build_tag_menu(
     origin: Origin,
     removable: bool,
 ) -> gtk::Box {
+    build_tag_menu_with_mode(panel, tx, tag, origin, removable, false)
+}
+
+/// Build the vertical menu box for tag actions, labeling label-only edit.
+pub fn build_tag_menu_with_mode(
+    panel: &Panel,
+    tx: &Tx,
+    tag: TypedTag,
+    origin: Origin,
+    removable: bool,
+    label_only: bool,
+) -> gtk::Box {
     let menu = four_action_menu(
         panel,
         tx,
@@ -88,12 +119,18 @@ pub fn build_tag_menu(
         ));
     }
     if !is_meta_wildcard_tag(&tag) && can_replace_tag(&tag.tag_type()) {
+        let edit_label = if label_only {
+            "Labelを編集"
+        } else {
+            "タグを編集"
+        };
         menu.prepend(&panel.button(
-            "タグを編集",
+            edit_label,
             tx,
             Msg::StartEditTag {
                 tag: tag.clone(),
                 origin,
+                label_only,
             },
         ));
     }
@@ -117,6 +154,13 @@ pub fn build_type_menu(panel: &Panel, tx: &Tx, tag_type: TagType) -> gtk::Box {
         Msg::Dropped(payload, Zone::Stage),
         Msg::FocusType(tag_type.clone()),
     );
+    if can_delete_library_type(&tag_type) {
+        menu.prepend(&panel.button(
+            "Typeを編集",
+            tx,
+            Msg::StartEditType(tag_type.clone()),
+        ));
+    }
     menu.append(&panel.button(
         "アイテムとして表示",
         tx,

@@ -171,16 +171,19 @@ impl Db {
         kind_filter: &str,
     ) -> Vec<(String, Option<AttrKind>)> {
         let mut ordered = BTreeMap::new();
-        for name in self.tag_partitions().into_keys() {
-            let role_ok = match scope {
-                TagScope::User => is_custom_name(&name),
-                TagScope::System => {
-                    !is_custom_name(&name) && !is_extra_system_attr(&name)
+        self.ensure_tag_partitions_loaded();
+        if let Some(parts) = self.tag_partitions.borrow().as_ref() {
+            for name in parts.keys() {
+                let role_ok = match scope {
+                    TagScope::User => is_custom_name(name),
+                    TagScope::System => {
+                        !is_custom_name(name) && !is_extra_system_attr(name)
+                    }
+                    TagScope::All => !is_extra_system_attr(name),
+                };
+                if role_ok && name.contains(kind_filter) {
+                    ordered.insert(name.clone(), None);
                 }
-                TagScope::All => !is_extra_system_attr(&name),
-            };
-            if role_ok && name.contains(kind_filter) {
-                ordered.insert(name, None);
             }
         }
         if scope.includes_system() {

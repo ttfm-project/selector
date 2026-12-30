@@ -5,6 +5,7 @@ use ttfm::{TagType, TypedTag};
 
 use super::dnd::Origin;
 use super::overlay::Panel;
+use super::tag_menus::{build_tag_menu_with_mode, build_type_menu};
 use super::{
     build_tag_menu, build_tag_menu_readonly, build_type_menu_readonly,
 };
@@ -75,6 +76,58 @@ fn build_tag_menu_omits_show_as_item_for_meta_wildcards() {
             TagType::from("project"),
         ));
         assert_eq!(ro_type, vec!["フォーカス"]);
+
+        let lbl_only = labels(&build_tag_menu_with_mode(
+            &panel,
+            &tx,
+            parse_tag("project:a").unwrap(),
+            Origin::Library,
+            false,
+            true,
+        ));
+        assert_eq!(lbl_only.first().map(String::as_str), Some("Labelを編集"));
+
+        let custom_type =
+            labels(&build_type_menu(&panel, &tx, TagType::from("project")));
+        assert_eq!(custom_type.first().map(String::as_str), Some("Typeを編集"));
+        let sys_type = labels(&build_type_menu(
+            &panel,
+            &tx,
+            TagType::Base(SType::Parentdir),
+        ));
+        assert!(!sys_type.iter().any(|l| l == "Typeを編集"));
+
+        let fid_chip = super::identicon::CompactTagChip::new_wrapping(
+            "file_id",
+            None,
+            "deadbeef01",
+            None,
+            "deadbeef01",
+            "file_id:deadbeef01",
+            "tag-chip",
+        );
+        fid_chip.apply_max_width(800);
+        assert!(
+            fid_chip.compact_box.is_visible(),
+            "file_id label must remain iconized even without prefix"
+        );
+        assert!(!fid_chip.full_widget().is_visible());
+
+        let long_chip = super::identicon::CompactTagChip::new_wrapping(
+            "parentdir",
+            None,
+            "/very/long/path/that/should/wrap/instead/of/iconizing",
+            None,
+            "/very/long/path/that/should/wrap/instead/of/iconizing",
+            "parentdir:/very/long/path/that/should/wrap/instead/of/iconizing",
+            "tag-chip",
+        );
+        long_chip.apply_max_width(80);
+        assert!(
+            !long_chip.compact_box.is_visible(),
+            "non-file_id wrapping chip must not auto-iconize on overflow"
+        );
+        assert!(long_chip.full_widget().is_visible());
     });
 }
 
@@ -388,6 +441,30 @@ mod overlay_tests {
             assert!(primary.is_sensitive());
             modal.submit(0);
             assert_eq!(modal.answer.get(), Some(Some(0)));
+        });
+    }
+
+    #[test]
+    fn modal_set_card_width_updates_and_resets_width() {
+        crate::on_gtk_thread(|| {
+            let overlay = gtk::Overlay::new();
+            let header = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            let modal = crate::kit::overlay::Modal::new(&overlay, &header);
+
+            assert_eq!(modal.card.size_request(), (480, -1));
+            modal.set_card_width(640);
+            assert_eq!(modal.card.size_request(), (640, -1));
+
+            let weak = modal.downgrade();
+            weak.set_card_width(700);
+            assert_eq!(modal.card.size_request(), (700, -1));
+
+            modal.set_bare_card(true);
+            modal.set_card_width(600);
+            assert_eq!(modal.card.size_request(), (-1, -1));
+
+            modal.set_bare_card(false);
+            assert_eq!(modal.card.size_request(), (480, -1));
         });
     }
 

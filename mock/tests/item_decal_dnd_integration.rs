@@ -410,6 +410,27 @@ fn dir_drop_modal_switches_cards_back_move_copy_and_inherit_toggle() {
             analyze_dir_drop(&[src.clone()], &[dst.clone()]).expect("dir drop");
         let entries = collect_decal_entries(&[src.clone()], &[dst.id]);
 
+        let env = crate::operations::path_card::MockPathEnv::new(
+            &["/tmp/src/photo.png"],
+            &["/", "/tmp", "/tmp/src", "/tmp/dest"],
+            &[],
+            &[],
+            &["/", "/tmp/"],
+        );
+        let path_req = crate::operations::path_card::PathCardRequest {
+            op: crate::operations::path_card::OpKind::Move,
+            show_back: true,
+            initial_focus: crate::operations::path_card::InitialFocus::Confirm,
+            sources: crate::operations::path_card::source_items_from_items(
+                &[src.clone()],
+                Some(&analysis.dest_dir),
+            ),
+            dest_dir: Some(analysis.dest_dir.clone()),
+            relocate_tags: Vec::new(),
+            skipped_non_file: analysis.skipped_non_file_count,
+            env,
+            on_refresh: None,
+        };
         let form = build_dir_drop_modal_form(
             || {
                 (
@@ -429,6 +450,8 @@ fn dir_drop_modal_switches_cards_back_move_copy_and_inherit_toggle() {
             },
             &analysis,
             &entries,
+            path_req,
+            (None, None),
             &modal,
         );
         let stack = named(&form.root, "dir-drop-stack")
@@ -525,18 +548,17 @@ fn dir_drop_modal_switches_cards_back_move_copy_and_inherit_toggle() {
                 assert_eq!(st_c.visible_child_name().as_deref(), Some("file"));
                 assert!(!mc_c.has_css_class("modal-card-bare"));
 
-                let inherit = named(&fp_c, "dir-drop-inherit-tags")
-                    .downcast::<gtk::CheckButton>()
+                let inherit = named(&fp_c, "path-card-inherit-btn")
+                    .downcast::<gtk::Button>()
                     .unwrap();
-                assert!(inherit.is_active());
-                assert!(!inherit.is_sensitive());
+                assert!(!inherit.is_visible());
 
-                named(&fp_c, "dir-drop-op-copy")
+                named(&fp_c, "path-card-op-copy")
                     .downcast::<gtk::ToggleButton>()
                     .unwrap()
                     .set_active(true);
-                assert!(inherit.is_sensitive());
-                inherit.set_active(false);
+                assert!(inherit.is_visible());
+                inherit.emit_clicked();
 
                 if let Some(dir) = &cap_c {
                     let dir = std::path::Path::new(dir);
@@ -545,7 +567,7 @@ fn dir_drop_modal_switches_cards_back_move_copy_and_inherit_toggle() {
                         .unwrap();
                 }
 
-                named(&fp_c, "dir-drop-file-back-btn")
+                named(&fp_c, "path-card-back-btn")
                     .downcast::<gtk::Button>()
                     .unwrap()
                     .emit_clicked();
@@ -581,18 +603,28 @@ fn dir_drop_modal_switches_cards_back_move_copy_and_inherit_toggle() {
 
         // Verify resolve_choice transitions synchronously.
         right_file.emit_clicked();
-        assert_eq!(
-            form.resolve_choice().unwrap(),
-            Some(DirDropChoice::Copy {
-                inherit_tags: false
-            })
-        );
-        named(&file_page, "dir-drop-op-move")
+        match form.resolve_choice().unwrap() {
+            Some(DirDropChoice::Path(plan)) => {
+                assert_eq!(plan.op, crate::operations::path_card::OpKind::Copy);
+                assert!(!plan.inherit_tags);
+                assert_eq!(
+                    plan.items[0].to,
+                    PathBuf::from("/tmp/dest/photo.png")
+                );
+            }
+            other => panic!("expected Path copy plan, got {other:?}"),
+        }
+        named(&file_page, "path-card-op-move")
             .downcast::<gtk::ToggleButton>()
             .unwrap()
             .set_active(true);
-        assert_eq!(form.resolve_choice().unwrap(), Some(DirDropChoice::Move));
-        named(&file_page, "dir-drop-file-back-btn")
+        match form.resolve_choice().unwrap() {
+            Some(DirDropChoice::Path(plan)) => {
+                assert_eq!(plan.op, crate::operations::path_card::OpKind::Move);
+            }
+            other => panic!("expected Path move plan, got {other:?}"),
+        }
+        named(&file_page, "path-card-back-btn")
             .downcast::<gtk::Button>()
             .unwrap()
             .emit_clicked();
@@ -608,9 +640,7 @@ fn dir_drop_modal_switches_cards_back_move_copy_and_inherit_toggle() {
 #[test]
 fn dir_drop_disabled_move_and_empty_decal_show_click_hints_without_resize() {
     use crate::kit::overlay::Modal;
-    use crate::operations::decal_dialog::{
-        build_dir_drop_modal_form, DirDropChoice,
-    };
+    use crate::operations::decal_dialog::build_dir_drop_modal_form;
     use crate::operations::dir_drop::analyze_dir_drop;
 
     crate::on_gtk_thread(|| {
@@ -634,6 +664,27 @@ fn dir_drop_disabled_move_and_empty_decal_show_click_hints_without_resize() {
         assert!(analysis.can_copy());
         let entries = Vec::new();
 
+        let env = crate::operations::path_card::MockPathEnv::new(
+            &["/tmp/dest/design.md"],
+            &["/", "/tmp", "/tmp/dest"],
+            &[],
+            &[],
+            &["/", "/tmp/"],
+        );
+        let path_req = crate::operations::path_card::PathCardRequest {
+            op: crate::operations::path_card::OpKind::Copy,
+            show_back: true,
+            initial_focus: crate::operations::path_card::InitialFocus::Confirm,
+            sources: crate::operations::path_card::source_items_from_items(
+                &[src.clone()],
+                Some(&analysis.dest_dir),
+            ),
+            dest_dir: Some(analysis.dest_dir.clone()),
+            relocate_tags: Vec::new(),
+            skipped_non_file: analysis.skipped_non_file_count,
+            env,
+            on_refresh: None,
+        };
         let form = build_dir_drop_modal_form(
             || {
                 (
@@ -646,6 +697,8 @@ fn dir_drop_disabled_move_and_empty_decal_show_click_hints_without_resize() {
             },
             &analysis,
             &entries,
+            path_req,
+            (None, None),
             &modal,
         );
         let stack = named(&form.root, "dir-drop-stack")
@@ -667,7 +720,7 @@ fn dir_drop_disabled_move_and_empty_decal_show_click_hints_without_resize() {
         let empty_hint = named(&choose_page, "dir-drop-decal-empty-hint")
             .downcast::<gtk::Label>()
             .unwrap();
-        assert_eq!(empty_hint.text(), "コピー可能なタグがありません");
+        assert_eq!(empty_hint.text(), "複写可能なタグがありません");
 
         let file_card = named(&choose_page, "dir-drop-choose-file")
             .downcast::<gtk::Button>()
@@ -689,39 +742,19 @@ fn dir_drop_disabled_move_and_empty_decal_show_click_hints_without_resize() {
             .unwrap()
             .downcast::<gtk::Widget>()
             .unwrap();
-        let move_btn = named(&file_page, "dir-drop-op-move")
+        let copy_btn = named(&file_page, "path-card-op-copy")
             .downcast::<gtk::ToggleButton>()
             .unwrap();
-        let copy_btn = named(&file_page, "dir-drop-op-copy")
-            .downcast::<gtk::ToggleButton>()
-            .unwrap();
-        let hint = named(&file_page, "dir-drop-file-hint")
-            .downcast::<gtk::Label>()
-            .unwrap();
-        assert!(move_btn.has_css_class("dir-drop-op-disabled"));
         assert!(copy_btn.is_active());
-        assert_eq!(hint.text(), "");
+        assert!(form.path_form().resolve_plan().is_none());
 
-        let click = move_btn
-            .observe_controllers()
-            .into_iter()
-            .filter_map(|o| o.ok().and_downcast::<gtk::GestureClick>())
-            .find(|g| g.button() == gtk::gdk::BUTTON_PRIMARY)
-            .expect("hint gesture on disabled move button");
-        click.emit_by_name::<()>("pressed", &[&1i32, &4.0f64, &4.0f64]);
-        assert!(copy_btn.is_active());
-        assert!(!move_btn.is_active());
-        assert_eq!(hint.text(), "すでにこのフォルダ内にあります");
-        assert_eq!(
-            form.resolve_choice().unwrap(),
-            Some(DirDropChoice::Copy { inherit_tags: true })
-        );
-
-        let inherit = named(&file_page, "dir-drop-inherit-tags")
-            .downcast::<gtk::CheckButton>()
+        let inherit = named(&file_page, "path-card-inherit-btn")
+            .downcast::<gtk::Button>()
             .unwrap();
-        inherit.set_active(false);
-        assert_eq!(hint.text(), "");
+        assert!(inherit.is_visible());
+        inherit.emit_clicked();
+        // Same destination with existing file still blocks until resolved.
+        assert!(form.resolve_choice().unwrap().is_none());
     });
 }
 
@@ -902,5 +935,101 @@ fn stage_item_chip_exposes_item_drop_target_class_and_drop_controller() {
             .filter_map(|i| ctrls.item(i))
             .any(|o| o.is::<gtk::DropTarget>());
         assert!(has_drop);
+    });
+}
+
+#[test]
+fn path_card_form_and_exec_end_to_end_on_real_temp_db() {
+    use crate::operations::path_card::{
+        build_path_card_form, execute_path_card_plan, is_relocate_tag,
+        relocate_initial_focus, source_items_from_items, InitialFocus, OpKind,
+        PathCardRequest, RealPathEnv,
+    };
+
+    let dir = TempHome::new("path-card-e2e-integration");
+    let src_dir = dir.join("src");
+    let dst_dir = dir.join("dst");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&dst_dir).unwrap();
+    let f_cat = src_dir.join("cat.png");
+    let f_note = src_dir.join("note.md");
+    let f_existing_note = dst_dir.join("note.md");
+    fs::write(&f_cat, "cat-bytes").unwrap();
+    fs::write(&f_note, "note-new").unwrap();
+    fs::write(&f_existing_note, "note-old").unwrap();
+
+    let db = Db::with_samples().unwrap();
+    db.register(&[
+        src_dir.clone(),
+        dst_dir.clone(),
+        f_cat.clone(),
+        f_note.clone(),
+        f_existing_note.clone(),
+    ])
+    .unwrap();
+    let cat_item = db
+        .items(&format!("path:\"{}\"", f_cat.display()))
+        .unwrap()
+        .pop()
+        .unwrap();
+    let note_item = db
+        .items(&format!("path:\"{}\"", f_note.display()))
+        .unwrap()
+        .pop()
+        .unwrap();
+
+    assert!(is_relocate_tag(&TagType::Base(SType::Extension)));
+    assert_eq!(
+        relocate_initial_focus(&TagType::Base(SType::Extension)),
+        InitialFocus::Ext
+    );
+    assert_eq!(
+        relocate_initial_focus(&TagType::Base(SType::Parentdir)),
+        InitialFocus::Dir
+    );
+    assert_eq!(
+        relocate_initial_focus(&TagType::Base(SType::Filename)),
+        InitialFocus::Stem
+    );
+
+    crate::on_gtk_thread(move || {
+        let db = std::rc::Rc::new(db);
+        let overlay = gtk::Overlay::new();
+        let header = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        let modal = Modal::new(&overlay, &header);
+
+        let items = vec![cat_item, note_item];
+        let env = RealPathEnv::from_db(&db, &items, Some(&dst_dir));
+        let req = PathCardRequest {
+            op: OpKind::Move,
+            show_back: false,
+            initial_focus: InitialFocus::Dir,
+            sources: source_items_from_items(&items, Some(&dst_dir)),
+            dest_dir: Some(dst_dir.clone()),
+            relocate_tags: Vec::new(),
+            skipped_non_file: 0,
+            env,
+            on_refresh: None,
+        };
+        let form = build_path_card_form(req, None, None, &modal);
+        assert_eq!(
+            form.initial_focus_widget().widget_name(),
+            "path-card-dir-entry"
+        );
+
+        // Multi Exists defaults to Rename -> note_1.md without clobbering.
+        let plan = form
+            .resolve_plan()
+            .expect("rename plan should be executable");
+        assert_eq!(plan.items.len(), 2);
+        let executed = execute_path_card_plan(&db, &modal, &plan).unwrap();
+        assert!(executed > 0);
+        assert!(dst_dir.join("cat.png").exists());
+        assert!(dst_dir.join("note_1.md").exists());
+        assert_eq!(fs::read_to_string(&f_existing_note).unwrap(), "note-old");
+        assert_eq!(
+            fs::read_to_string(dst_dir.join("note_1.md")).unwrap(),
+            "note-new"
+        );
     });
 }

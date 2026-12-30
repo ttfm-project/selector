@@ -126,6 +126,47 @@ pub(crate) fn build_create_menu_widget(
     scroller
 }
 
+pub(crate) fn build_create_menu_notice(
+    header_text: &str,
+    reason: &str,
+) -> gtk::ScrolledWindow {
+    let list = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    list.set_margin_top(4);
+    list.set_margin_bottom(4);
+    list.set_margin_start(4);
+    list.set_margin_end(4);
+    let header = gtk::Label::new(Some(header_text));
+    header.set_widget_name("create-menu-header");
+    header.add_css_class("focus-open-apps-header");
+    header.set_halign(gtk::Align::Start);
+    header.set_xalign(0.0);
+    header.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+    header.set_max_width_chars(36);
+    header.set_margin_start(6);
+    header.set_margin_end(6);
+    list.append(&header);
+    list.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    let lbl = gtk::Label::new(Some(reason));
+    lbl.set_widget_name("create-menu-disabled");
+    lbl.add_css_class("dim-label");
+    lbl.set_halign(gtk::Align::Start);
+    lbl.set_xalign(0.0);
+    lbl.set_wrap(true);
+    lbl.set_max_width_chars(36);
+    lbl.set_margin_start(8);
+    lbl.set_margin_end(8);
+    lbl.set_margin_top(4);
+    lbl.set_margin_bottom(4);
+    lbl.set_tooltip_text(Some(reason));
+    list.append(&lbl);
+    let scroller = scrolled(&list, false);
+    scroller.set_propagate_natural_height(true);
+    scroller.set_max_content_height(320);
+    scroller.set_propagate_natural_width(true);
+    scroller.set_max_content_width(420);
+    scroller
+}
+
 pub(crate) fn tag_or_type_status_text(
     db: &crate::domain::db::Db,
     raw: &str,

@@ -137,6 +137,13 @@ pub fn is_droppable(tag: &TypedTag) -> bool {
         )
 }
 
+pub fn is_drop_addable(tag: &TypedTag) -> bool {
+    is_droppable(tag)
+        || (crate::operations::path_card::is_relocate_tag(&tag.tag_type())
+            && !tag.label.as_str().is_empty()
+            && !tag.label.as_str().contains(['*', '?']))
+}
+
 /// Return true when a Type in the Library pane can be fully deleted.
 pub fn can_delete_library_type(tag_type: &TagType) -> bool {
     matches!(tag_type, TagType::Custom(_))
@@ -204,16 +211,62 @@ pub fn tag_exact_search_query(tag: &TypedTag) -> String {
     format!("{}:{label}", tag.tag_type())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DefItemKind {
+    Tag,
+    Type,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum VolatileDefTarget {
+    Tag(TypedTag),
+    Type(TagType),
+}
+
+/// Treat both stored Tag/Type items and volatile `type:tag` / `type:type`
+/// definition rows returned by TTFM uniformly as definition items.
+pub fn effective_def_kind(item: &Item) -> Option<DefItemKind> {
+    match item.item_kind {
+        ItemKind::Tag => Some(DefItemKind::Tag),
+        ItemKind::Type => Some(DefItemKind::Type),
+        ItemKind::Volatile => match item.get_tag_value("type").as_deref() {
+            Some("tag") => Some(DefItemKind::Tag),
+            Some("type") => Some(DefItemKind::Type),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Return the DB registration target when `item` is an unstored custom tag or
+/// type definition that can be persisted via 「登録」.
+pub fn registerable_volatile_def(item: &Item) -> Option<VolatileDefTarget> {
+    if item.id.is_stored() {
+        return None;
+    }
+    match effective_def_kind(item)? {
+        DefItemKind::Tag => {
+            let tag = parse_tag_title(&definition_key(item))?;
+            (!is_meta_wildcard_tag(&tag) && can_delete_library_tag(&tag))
+                .then_some(VolatileDefTarget::Tag(tag))
+        }
+        DefItemKind::Type => {
+            let tag_type = definable_type(&definition_key(item)).ok()?;
+            Some(VolatileDefTarget::Type(tag_type))
+        }
+    }
+}
+
 /// Format a query that targets `item` for edits (handles Tag/Type defs).
 pub fn item_edit_query(item: &Item) -> Option<String> {
-    match item.item_kind {
-        ItemKind::Tag => parse_tag_title(&definition_key(item))
+    match effective_def_kind(item) {
+        Some(DefItemKind::Tag) => parse_tag_title(&definition_key(item))
             .map(|t| tag_definition_query(&t)),
-        ItemKind::Type => {
+        Some(DefItemKind::Type) => {
             Some(type_definition_query(&TagType::from(definition_key(item))))
         }
-        _ if item.id.is_stored() => Some(id_query(&[item.id])),
-        _ => None,
+        None if item.id.is_stored() => Some(id_query(&[item.id])),
+        None => None,
     }
 }
 

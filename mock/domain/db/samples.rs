@@ -430,7 +430,11 @@ pub(super) fn sample_template_root() -> &'static Path {
 
 pub(super) fn create_temp_root() -> Result<PathBuf> {
     let serial = NEXT_ROOT.fetch_add(1, Ordering::Relaxed);
-    let name = format!("selector-mock-{}-{serial}", std::process::id());
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let name = format!("selector-mock-{}-{stamp}-{serial}", std::process::id());
     let root = std::env::temp_dir().join(name);
     std::fs::create_dir_all(&root)?;
     Ok(root.canonicalize()?)

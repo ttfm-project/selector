@@ -32,7 +32,8 @@ pub(super) struct ChipEntry {
 pub(super) struct TypeChipEntry {
     pub(super) tag_type: TagType,
     pub(super) match_kind: TypeMatch,
-    pub(super) widget: gtk::Label,
+    pub(super) widget: gtk::Box,
+    pub(super) label: gtk::Label,
 }
 
 pub(super) fn apply_chip_visual(
@@ -602,7 +603,9 @@ pub(in crate::inspector) fn selectable_tag_chip(
     ctrl: &Rc<TagSelectionController>,
     attached_keys: &Rc<RefCell<Vec<TypedTag>>>,
 ) -> CompactTagChip {
-    let chip = CompactTagChip::new(
+    let tag_type = spec.tag.tag_type().to_string();
+    let chip = CompactTagChip::new_wrapping(
+        &tag_type,
         spec.prefix,
         spec.label_text,
         spec.suffix,

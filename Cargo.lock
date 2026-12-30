@@ -3661,8 +3661,8 @@ dependencies = [
 
 [[package]]
 name = "ttfm"
-version = "0.2.5"
-source = "git+https://github.com/coponhub/TTFM#eb13431ed68720d2510ab64cf8df1fee73164518"
+version = "0.2.6"
+source = "git+https://github.com/coponhub/TTFM#e5324f8bd74934c6addfe556067caabb3766a205"
 dependencies = [
  "anyhow",
  "base64 0.23.1",

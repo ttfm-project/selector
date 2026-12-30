@@ -288,9 +288,15 @@ fn run_right_pane_card_and_focus_tags() {
     let long_text = long_tag.to_string();
     let long_chip = find_tag_chip(&side.inspector, &long_text);
     assert!(visible_label_identicons(&short_chip).is_empty());
-    assert_eq!(visible_label_identicons(&long_chip).len(), 1);
-    let long_visible = visible_label_texts(&long_chip);
-    assert!(long_visible.iter().any(|t| t == "project:"));
+    assert!(
+        visible_label_identicons(&long_chip).is_empty(),
+        "narrow right pane must wrap long tags without auto-iconization"
+    );
+    let long_wrapping = descendants(&long_chip)
+        .into_iter()
+        .filter_map(|w| w.downcast::<gtk::Label>().ok())
+        .any(|l| l.is_visible() && l.wraps());
+    assert!(long_wrapping, "long tag label in right pane must wrap");
     drop(_win);
 
     // Wide right pane shows full text without identicon.
@@ -470,6 +476,14 @@ fn run_id_tags_and_tag_copy() {
         1,
     );
     pump_once();
+    if let Ok(btn) = named_widget(&side.inspector, "selected-tags-toggle")
+        .downcast::<gtk::Button>()
+    {
+        if btn.is_visible() {
+            btn.emit_clicked();
+            pump_once();
+        }
+    }
     let find_any = |text: &str| {
         descendants(side.inspector.upcast_ref())
             .into_iter()

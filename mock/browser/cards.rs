@@ -5,7 +5,7 @@ use relm4::gtk;
 use relm4::gtk::gdk;
 use relm4::gtk::glib;
 use relm4::gtk::prelude::*;
-use ttfm::{Item, ItemKind, TagType, TypedTag};
+use ttfm::{Item, TagType, TypedTag};
 
 use super::menus::append_icon_actions;
 use super::prefs::{
@@ -18,8 +18,8 @@ use super::state::{current, item_drop_target, Shared, TrackKind, HANDLE};
 use super::thumbnail::{thumb_source_for, ThumbSource};
 use crate::app::Msg;
 use crate::domain::tags::{
-    definition_key, format_tag_display, is_dir, item_title, parse_tag_title,
-    tag_text,
+    definition_key, effective_def_kind, format_tag_display, is_dir, item_title,
+    parse_tag_title, registerable_volatile_def, tag_text, DefItemKind,
 };
 use crate::focus::model::{format_item_id_copy_text, format_item_id_tooltip};
 use crate::kit::dnd::{self, Origin, Payload, Zone};
@@ -536,18 +536,30 @@ fn setup_cell(
         let (of, targets) = (of.upgrade()?, targets.upgrade()?);
         let item = current(&of)?;
         let ids = targets.drag_targets(item.id);
-        let menu = if ids.len() == 1 && item.item_kind == ItemKind::Tag {
-            if let Some(tag) = parse_tag_title(&definition_key(&item)) {
-                build_tag_menu(panel, tx, tag, Origin::Library, false)
-            } else {
-                gtk::Box::new(gtk::Orientation::Vertical, 4)
+        let def_kind = (ids.len() == 1)
+            .then(|| effective_def_kind(&item))
+            .flatten();
+        let menu = match def_kind {
+            Some(DefItemKind::Tag) => {
+                if let Some(tag) = parse_tag_title(&definition_key(&item)) {
+                    build_tag_menu(panel, tx, tag, Origin::Library, false)
+                } else {
+                    gtk::Box::new(gtk::Orientation::Vertical, 4)
+                }
             }
-        } else if ids.len() == 1 && item.item_kind == ItemKind::Type {
-            let tag_type = TagType::from(definition_key(&item));
-            build_type_menu(panel, tx, tag_type)
-        } else {
-            gtk::Box::new(gtk::Orientation::Vertical, 4)
+            Some(DefItemKind::Type) => {
+                let tag_type = TagType::from(definition_key(&item));
+                build_type_menu(panel, tx, tag_type)
+            }
+            None => gtk::Box::new(gtk::Orientation::Vertical, 4),
         };
+        if ids.len() == 1 {
+            if let Some(target) = registerable_volatile_def(&item) {
+                let btn =
+                    panel.button("登録", tx, Msg::RegisterVolatileDef(target));
+                menu.prepend(&btn);
+            }
+        }
         append_icon_actions(&menu, &item, &anchor_weak, panel, &targets);
         Some(menu)
     });

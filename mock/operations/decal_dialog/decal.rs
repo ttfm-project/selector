@@ -43,7 +43,7 @@ impl DecalDialogForm {
     pub fn effective_query(&self) -> Result<String, String> {
         let query = self.current_query.borrow().trim().to_string();
         if query.is_empty() {
-            return Err("コピーするタグを 1 つ以上選択してください".into());
+            return Err("複写するタグを 1 つ以上選択してください".into());
         }
         parse_type_query(&query)?;
         Ok(query)
@@ -412,7 +412,7 @@ impl SyncState {
             query_entry.set_text(&query);
         }
         let err = (checked_count == 0)
-            .then_some("コピーするタグを 1 つ以上選択してください");
+            .then_some("複写するタグを 1 つ以上選択してください");
         self.refresh_ui(&selected, checked_count > 0, err);
     }
 
@@ -456,7 +456,7 @@ impl SyncState {
             self.refresh_ui(
                 &cleared,
                 false,
-                Some("コピーするタグを 1 つ以上選択してください"),
+                Some("複写するタグを 1 つ以上選択してください"),
             );
             self.syncing.set(false);
             return;

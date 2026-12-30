@@ -155,8 +155,11 @@ fn run_selected_frames_and_system_collapse() {
         .downcast::<gtk::Expander>()
         .expect("selected tags expander must exist");
     assert!(tags_exp.is_expanded());
-    let tags_lbl = tags_exp.label().unwrap_or_default();
-    assert!(tags_lbl.contains("1 件") && tags_lbl.contains("3"));
+    let tags_lbl = named_widget(&tags_frame, "selected-tags-heading")
+        .downcast::<gtk::Label>()
+        .expect("selected tags heading must exist")
+        .text();
+    assert_eq!(tags_lbl, "対象 1 件");
 
     // 3. Collapsing unmaps attached chips, keeps #side-add-attach mapped.
     tags_exp.set_expanded(false);
@@ -228,8 +231,11 @@ fn run_selected_frames_and_system_collapse() {
     side.show_inspector(1, attached, 1);
     pump_layout();
     assert!(tags_exp.is_expanded());
-    let types_lbl = tags_exp.label().unwrap_or_default();
-    assert!(types_lbl.contains("1 件") && types_lbl.contains("3"));
+    let types_lbl = named_widget(&tags_frame, "selected-tags-heading")
+        .downcast::<gtk::Label>()
+        .expect("selected tags heading must exist")
+        .text();
+    assert_eq!(types_lbl, "対象 1 件");
     tags_exp.set_expanded(false);
     pump_layout();
     assert!(!tags_exp.is_expanded());
@@ -553,7 +559,10 @@ fn run_type_chips_and_tab_finder_dnd(db: Db, todo_extra: ttfm::TypedTag) {
     let type_labels: Vec<gtk::Label> = descendants(side.inspector.upcast_ref())
         .into_iter()
         .filter(|w| w.is_visible() && w.has_css_class("tag-chip"))
-        .filter_map(|w| w.downcast::<gtk::Label>().ok())
+        .filter_map(|w| {
+            w.first_child()
+                .and_then(|c| c.downcast::<gtk::Label>().ok())
+        })
         .collect();
     assert!(!type_labels.is_empty());
     for lbl in &type_labels {
@@ -699,17 +708,20 @@ fn run_type_chips_and_tab_finder_dnd(db: Db, todo_extra: ttfm::TypedTag) {
     finder_entry.set_text("name");
     side.show_inspector(0, Vec::new(), 1);
     pump_layout();
-    let filtered_types: Vec<gtk::Label> =
+    let filtered_types: Vec<(gtk::Widget, gtk::Label)> =
         descendants(side.inspector.upcast_ref())
             .into_iter()
             .filter(|w| w.is_visible() && w.has_css_class("tag-chip"))
-            .filter_map(|w| w.downcast::<gtk::Label>().ok())
+            .filter_map(|w| {
+                let lbl = w.first_child()?.downcast::<gtk::Label>().ok()?;
+                Some((w, lbl))
+            })
             .collect();
-    assert_eq!(filtered_types[0].label(), "name:");
-    assert!(filtered_types[0].has_css_class("tag-chip-exact"));
-    let filename_chip = filtered_types
+    assert_eq!(filtered_types[0].1.label(), "name:");
+    assert!(filtered_types[0].0.has_css_class("tag-chip-exact"));
+    let (filename_chip, _) = filtered_types
         .iter()
-        .find(|l| l.label() == "filename:")
+        .find(|(_, l)| l.label() == "filename:")
         .expect("filename: partial match must appear");
     assert!(!filename_chip.has_css_class("tag-chip-exact"));
     assert!(!filename_chip.has_css_class("tag-chip-indirect"));
@@ -717,11 +729,14 @@ fn run_type_chips_and_tab_finder_dnd(db: Db, todo_extra: ttfm::TypedTag) {
     finder_entry.set_text("todo");
     side.show_inspector(0, Vec::new(), 1);
     pump_layout();
-    let indirect_status = descendants(side.inspector.upcast_ref())
+    let (indirect_status, _) = descendants(side.inspector.upcast_ref())
         .into_iter()
         .filter(|w| w.is_visible() && w.has_css_class("tag-chip"))
-        .filter_map(|w| w.downcast::<gtk::Label>().ok())
-        .find(|l| l.label() == "status:")
+        .filter_map(|w| {
+            let lbl = w.first_child()?.downcast::<gtk::Label>().ok()?;
+            Some((w, lbl))
+        })
+        .find(|(_, l)| l.label() == "status:")
         .expect("status: must appear via status:todo label match");
     assert!(indirect_status.has_css_class("tag-chip-indirect"));
     finder_entry.set_text("");
@@ -791,7 +806,10 @@ fn run_type_chips_and_tab_finder_dnd(db: Db, todo_extra: ttfm::TypedTag) {
     side.show_inspector(1, vec![(todo, 1)], 2);
     pump_once();
     let frame = named_widget(&side.inspector, "selected-tags-frame");
-    let frame_todo = find_tag_chip(&side.inspector, "status:todo");
+    let frame_box = frame
+        .downcast_ref::<gtk::Box>()
+        .expect("selected-tags-frame must be Box");
+    let frame_todo = find_tag_chip(frame_box, "status:todo");
     assert!(frame_todo.is_ancestor(&frame));
     assert!(frame_todo.has_css_class("tag-chip-exact"));
 }
@@ -955,4 +973,566 @@ fn run_stage_pinned_auto_demote() {
     assert!(!shelf.is_explicit(pin_id));
     assert_eq!(shelf.temp()[0].id, pin_id);
     assert_eq!(shelf.temp()[0].rank, 15);
+}
+
+fn present_window(app: &crate::app::App) {
+    app.window.set_default_size(1200, 780);
+    app.window.present();
+    crate::pump_until(std::time::Duration::from_secs(2), || {
+        app.window.is_mapped() && app.window.width() > 0
+    });
+}
+
+#[test]
+fn focus_tag_area_drop_to_right_pane_untags_and_reorders_type_rank() {
+    use crate::test_support::TempHome;
+    crate::on_gtk_thread(|| {
+        let dir = TempHome::new("focus-drop-side-reorder");
+        let db = Rc::new(Db::with_samples().unwrap());
+        let mut app = crate::app::App::new_for_test(db.clone(), &dir);
+        present_window(&app);
+        let main_rs = db.items("name:main.rs").unwrap()[0].clone();
+        let status_todo = parse_tag("status:todo").unwrap();
+        let size_tag = parse_tag("size:100").unwrap();
+        let project_ty = TagType::from("project");
+        let status_ty = TagType::from("status");
+
+        app.handle(Msg::ClickItem {
+            id: main_rs.id,
+            ctrl: false,
+            shift: false,
+        })
+        .unwrap();
+        app.refresh();
+
+        let selected_frame =
+            named_widget(&app.side.inspector, "selected-tags-frame");
+        assert!(!selected_frame.is_visible());
+
+        let unrem = Payload::Tag(size_tag, Origin::Inspector);
+        set_active_drag(Some(unrem.clone()));
+        assert!(app.side.inspector.has_css_class("fc-drop-forbidden"));
+        assert!(!can_accept_drop(
+            &unrem,
+            &Zone::SideAt {
+                ordered_types: vec![project_ty.clone(), status_ty.clone()],
+                insert_before: 0,
+            },
+            true
+        ));
+        set_active_drag(None);
+        assert!(!app.side.inspector.has_css_class("fc-drop-forbidden"));
+
+        let proj_before = db.type_rank(&project_ty);
+        let rem = Payload::Tag(status_todo.clone(), Origin::Inspector);
+        let epoch_before_untag = app.tags_epoch;
+        app.handle(Msg::Dropped(
+            rem,
+            Zone::SideAt {
+                ordered_types: vec![project_ty.clone(), status_ty.clone()],
+                insert_before: 0,
+            },
+        ))
+        .unwrap();
+        assert!(!app.modal.is_open());
+        assert_eq!(
+            app.tags_epoch,
+            epoch_before_untag + 1,
+            "untag + type reorder must reload only once"
+        );
+        app.refresh();
+
+        let updated_main = db
+            .items(&crate::domain::tags::id_query(&[main_rs.id]))
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert!(
+            !crate::domain::tags::item_all_tags(&updated_main)
+                .contains(&status_todo),
+            "status:todo must be untagged from main.rs"
+        );
+        assert!(
+            db.type_rank(&status_ty) > proj_before,
+            "status rank ({}) must exceed project rank ({proj_before})",
+            db.type_rank(&status_ty)
+        );
+
+        // Attach via AttachTagWithRank must also reload only once.
+        let epoch_before_attach = app.tags_epoch;
+        app.handle(Msg::AttachTagWithRank {
+            tag: status_todo.clone(),
+            ordered_types: vec![status_ty.clone(), project_ty.clone()],
+            insert_before: Some(0),
+            stow: false,
+        })
+        .unwrap();
+        assert!(
+            app.tags_epoch <= epoch_before_attach + 1,
+            "attach + rank reorder must reload at most once"
+        );
+        app.refresh();
+
+        // Dropping onto a Type group frame (Zone::SideTagAt) untags and
+        // updates the Tag's own rank instead of changing Type rank.
+        let status_done = parse_tag("status:done").unwrap();
+        let _ = db.create_tag(&status_done);
+        let type_rank_before = db.type_rank(&status_ty);
+        let done_rank_before = db.tag_rank(&status_done).unwrap_or(0);
+        let epoch_before_tag_drop = app.tags_epoch;
+        app.handle(Msg::Dropped(
+            Payload::Tag(status_todo.clone(), Origin::Inspector),
+            Zone::SideTagAt {
+                ordered_tags: vec![status_done.clone(), status_todo.clone()],
+                insert_before: 0,
+            },
+        ))
+        .unwrap();
+        assert!(!app.modal.is_open());
+        assert_eq!(
+            app.tags_epoch,
+            epoch_before_tag_drop + 1,
+            "untag + tag rank reorder must reload only once"
+        );
+        app.refresh();
+        assert_eq!(db.type_rank(&status_ty), type_rank_before);
+        assert!(
+            db.tag_rank(&status_todo).unwrap_or(0) > done_rank_before,
+            "status:todo tag rank must exceed status:done rank"
+        );
+    });
+}
+
+#[test]
+fn focus_tag_area_stow_restore_reorder_and_keyboard_delete_isolation() {
+    use crate::test_support::TempHome;
+    crate::on_gtk_thread(|| {
+        let dir = TempHome::new("focus-stow-restore-delete");
+        let db = Rc::new(Db::with_samples().unwrap());
+        let mut app = crate::app::App::new_for_test(db.clone(), &dir);
+        present_window(&app);
+        let main_rs = db.items("name:main.rs").unwrap()[0].clone();
+        let project_ty = TagType::from("project");
+        let status_ty = TagType::from("status");
+
+        app.handle(Msg::ClickItem {
+            id: main_rs.id,
+            ctrl: false,
+            shift: false,
+        })
+        .unwrap();
+        app.refresh();
+
+        app.handle(Msg::StowFocusType(project_ty.clone())).unwrap();
+        app.refresh();
+        assert!(app
+            .list
+            .focus
+            .tag_area
+            .is_stowed_for_test(project_ty.as_str()));
+
+        app.handle(Msg::RestoreFocusType {
+            tag_type: project_ty.clone(),
+            ordered_types: vec![status_ty.clone()],
+            insert_before: Some(0),
+        })
+        .unwrap();
+        app.refresh();
+        assert!(!app
+            .list
+            .focus
+            .tag_area
+            .is_stowed_for_test(project_ty.as_str()));
+        assert!(db.type_rank(&project_ty) > db.type_rank(&status_ty));
+
+        // Lowering project between status and album stays in the expanded top
+        // set, so it reorders in place without full reload or tag queries.
+        let album_ty = TagType::from("album");
+        db.set_type_ranks(&[
+            (project_ty.clone(), 14_000),
+            (status_ty.clone(), 13_000),
+            (album_ty.clone(), 12_000),
+        ])
+        .unwrap();
+        app.tags_epoch += 1;
+        app.refresh();
+        db.reset_tag_query_count();
+        let epoch_before_reorder = app.tags_epoch;
+        app.handle(Msg::ReorderFocusTypeRanks {
+            ordered_types: vec![
+                project_ty.clone(),
+                status_ty.clone(),
+                album_ty,
+            ],
+            moving_type: project_ty.clone(),
+            insert_before: 2,
+        })
+        .unwrap();
+        app.refresh();
+        assert!(db.type_rank(&project_ty) < db.type_rank(&status_ty));
+        assert_eq!(app.tags_epoch, epoch_before_reorder);
+        assert_eq!(
+            db.tag_query_count(),
+            0,
+            "type rank reorder must not re-query right pane tags"
+        );
+        let gf = named_widget(&app.side.inspector, "side-grouped-frames");
+        let mut frame_names = Vec::new();
+        let mut cur = gf.first_child();
+        while let Some(w) = cur {
+            cur = w.next_sibling();
+            if let Some(ty) = w.widget_name().strip_prefix("side-type-group-") {
+                frame_names.push(ty.to_string());
+            }
+        }
+        let st_pos = frame_names.iter().position(|n| n == "status").unwrap();
+        let pr_pos = frame_names.iter().position(|n| n == "project").unwrap();
+        assert!(
+            st_pos < pr_pos,
+            "status frame must precede project frame: {frame_names:?}"
+        );
+
+        // Select project:selector in Focus Tag Area and Delete ONLY that tag.
+        app.list
+            .focus
+            .tag_area
+            .select_key_for_test("project:selector");
+        app.handle(Msg::DeleteSelectedFocusTag).unwrap();
+        assert!(!app.modal.is_open());
+        app.refresh();
+        assert!(app.has_focus(), "focused item must remain alive & focused");
+        let updated_main = db
+            .items(&crate::domain::tags::id_query(&[main_rs.id]))
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert!(
+            !crate::domain::tags::item_all_tags(&updated_main)
+                .contains(&parse_tag("project:selector").unwrap()),
+            "project:selector must be removed"
+        );
+        assert!(app.list.focus.tag_area.selected_tag().is_none());
+    });
+}
+
+#[test]
+fn focus_tag_attach_preserves_right_pane_frames_and_measures_latency() {
+    use std::time::Instant;
+
+    use crate::test_support::TempHome;
+    use crate::tests::helpers::{capture_widget_png, pump, ScopedCss};
+
+    crate::on_gtk_thread(|| {
+        let _css = ScopedCss::load();
+        let dir = TempHome::new("focus-attach-preserve-frames");
+        let db = Rc::new(Db::with_samples().unwrap());
+        let _ = db.ensure_rank_boost_replace_strategy();
+        let mut app =
+            crate::app::App::new_for_test_with_titlebar(db.clone(), &dir);
+        present_window(&app);
+
+        let capture_to = |w: &gtk::Widget, path: &std::path::Path| {
+            let mut last_err = String::new();
+            for _ in 0..8 {
+                pump(std::time::Duration::from_millis(80));
+                match capture_widget_png(w, path) {
+                    Ok((cw, ch)) if cw > 0 && ch > 0 => return,
+                    Ok((cw, ch)) => last_err = format!("zero size {cw}x{ch}"),
+                    Err(e) => last_err = e,
+                }
+            }
+            panic!("capture {} failed: {last_err}", path.display());
+        };
+
+        let readme = db.items("name:README.md").unwrap()[0].clone();
+        let status_ty = TagType::from("status");
+        let status_review = parse_tag("status:review").unwrap();
+        let _ = db.create_tag(&status_review);
+        app.reload().unwrap();
+        app.refresh();
+
+        app.handle(Msg::ClickItem {
+            id: readme.id,
+            ctrl: false,
+            shift: false,
+        })
+        .unwrap();
+        app.refresh();
+        pump(std::time::Duration::from_millis(80));
+
+        let read_frames = |app: &crate::app::App| -> Vec<String> {
+            let gf = named_widget(&app.side.inspector, "side-grouped-frames");
+            let mut out = Vec::new();
+            let mut cur = gf.first_child();
+            while let Some(w) = cur {
+                cur = w.next_sibling();
+                if let Some(ty) =
+                    w.widget_name().strip_prefix("side-type-group-")
+                {
+                    out.push(ty.to_string());
+                }
+            }
+            out
+        };
+
+        let frames_before = read_frames(&app);
+        assert!(
+            frames_before.iter().any(|n| n == "status"),
+            "status frame must start expanded: {frames_before:?}"
+        );
+
+        let root = app.window.child().unwrap();
+        let png_dir = std::env::var("SELECTOR_VERIFY_PNG_DIR")
+            .ok()
+            .map(std::path::PathBuf::from);
+        if let Some(ref d) = png_dir {
+            std::fs::create_dir_all(d).unwrap();
+            capture_to(&root, &d.join("01_before_attach.png"));
+        }
+
+        // External drop from right pane attaches without changing type_rank.
+        let status_rank_before = db.type_rank(&status_ty);
+        let epoch_before = app.tags_epoch;
+        db.reset_write_query_count();
+        db.reset_search_query_count();
+        db.reset_tag_query_count();
+        let t_attach = Instant::now();
+        app.handle(Msg::AttachTagWithRank {
+            tag: status_review.clone(),
+            ordered_types: Vec::new(),
+            insert_before: None,
+            stow: false,
+        })
+        .unwrap();
+        let attach_handle_ms = t_attach.elapsed().as_secs_f64() * 1000.0;
+        let t_refresh = Instant::now();
+        app.refresh();
+        let attach_refresh_ms = t_refresh.elapsed().as_secs_f64() * 1000.0;
+        let attach_ms = t_attach.elapsed().as_secs_f64() * 1000.0;
+        pump(std::time::Duration::from_millis(80));
+
+        assert_eq!(db.type_rank(&status_ty), status_rank_before);
+        assert_eq!(db.write_query_count(), 1);
+        assert_eq!(db.search_query_count(), 1);
+        assert_eq!(db.tag_query_count(), 0);
+        assert_eq!(app.tags_epoch, epoch_before);
+        assert_eq!(read_frames(&app), frames_before);
+        assert!(app
+            .list
+            .focus
+            .tag_area
+            .visible_tag_keys_for_test()
+            .iter()
+            .any(|k| k == "status:review"));
+
+        if let Some(ref d) = png_dir {
+            capture_to(&root, &d.join("02_after_attach.png"));
+        }
+
+        // Second attach (warm partitions, strategy:replace already active).
+        let album_holiday = parse_tag("album:holiday").unwrap();
+        db.reset_write_query_count();
+        db.reset_search_query_count();
+        db.reset_tag_query_count();
+        let t_attach2 = Instant::now();
+        app.handle(Msg::AttachTagWithRank {
+            tag: album_holiday,
+            ordered_types: Vec::new(),
+            insert_before: None,
+            stow: false,
+        })
+        .unwrap();
+        let attach2_handle_ms = t_attach2.elapsed().as_secs_f64() * 1000.0;
+        let t_refresh2 = Instant::now();
+        app.refresh();
+        let attach2_refresh_ms = t_refresh2.elapsed().as_secs_f64() * 1000.0;
+        let attach2_ms = t_attach2.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(db.write_query_count(), 1);
+        assert_eq!(db.search_query_count(), 1);
+        assert_eq!(db.tag_query_count(), 0);
+        assert_eq!(app.tags_epoch, epoch_before);
+
+        // Lowering status below system types must NOT auto-close its frame.
+        let ordered = app.list.focus.tag_area.ordered_types_in(false);
+        let tail = ordered.len();
+        db.reset_tag_query_count();
+        let t_lower = Instant::now();
+        app.handle(Msg::ReorderFocusTypeRanks {
+            ordered_types: ordered,
+            moving_type: status_ty.clone(),
+            insert_before: tail,
+        })
+        .unwrap();
+        app.refresh();
+        let lower_ms = t_lower.elapsed().as_secs_f64() * 1000.0;
+        pump(std::time::Duration::from_millis(80));
+
+        assert!(db.type_rank(&status_ty) < status_rank_before);
+        assert_eq!(app.tags_epoch, epoch_before);
+        assert_eq!(db.tag_query_count(), 0);
+        let frames_after_lower = read_frames(&app);
+        assert!(
+            frames_after_lower.iter().any(|n| n == "status"),
+            "status frame must stay expanded after rank drop: {frames_after_lower:?}"
+        );
+        assert_eq!(frames_after_lower.len(), frames_before.len());
+
+        if let Some(ref d) = png_dir {
+            capture_to(&root, &d.join("03_after_lower_rank.png"));
+        }
+
+        eprintln!(
+            "[TIMING] attach1={attach_ms:.1}ms (handle={attach_handle_ms:.1}ms, refresh={attach_refresh_ms:.1}ms) | \
+             attach2={attach2_ms:.1}ms (handle={attach2_handle_ms:.1}ms, refresh={attach2_refresh_ms:.1}ms) | \
+             lower_type_rank={lower_ms:.1}ms"
+        );
+    });
+}
+
+#[test]
+fn external_insert_keeps_side_frames_and_side_drop_expands_collapsed_type() {
+    use crate::test_support::TempHome;
+    crate::on_gtk_thread(|| {
+        let dir = TempHome::new("ext-insert-and-side-expand");
+        let db = Rc::new(Db::with_samples().unwrap());
+        let mut app = crate::app::App::new_for_test(db.clone(), &dir);
+        present_window(&app);
+
+        let main_rs = db.items("name:main.rs").unwrap()[0].clone();
+        let project_ty = TagType::from("project");
+        let status_ty = TagType::from("status");
+        let album_ty = TagType::from("album");
+        let genre_ty = TagType::from("genre");
+        let genre_rock = parse_tag("genre:rock").unwrap();
+        let status_todo = parse_tag("status:todo").unwrap();
+        let _ = db.create_tag(&genre_rock);
+        app.reload().unwrap();
+        app.refresh();
+
+        let read_frames = |app: &crate::app::App| -> Vec<String> {
+            let gf = named_widget(&app.side.inspector, "side-grouped-frames");
+            let mut out = Vec::new();
+            let mut cur = gf.first_child();
+            while let Some(w) = cur {
+                cur = w.next_sibling();
+                if let Some(ty) =
+                    w.widget_name().strip_prefix("side-type-group-")
+                {
+                    out.push(ty.to_string());
+                }
+            }
+            out
+        };
+
+        app.handle(Msg::ClickItem {
+            id: main_rs.id,
+            ctrl: false,
+            shift: false,
+        })
+        .unwrap();
+        app.refresh();
+
+        // 1. External drop with explicit insert_before changes type_rank and
+        // places genre at the top of the focus card, WITHOUT changing right
+        // pane Type frame open/closed state.
+        let frames_before = read_frames(&app);
+        assert!(
+            !frames_before.iter().any(|n| n == "genre"),
+            "genre starts collapsed: {frames_before:?}"
+        );
+        let ordered = app.list.focus.tag_area.ordered_types_in(false);
+        let top_before = db.type_rank(&ordered[0]);
+        app.handle(Msg::AttachTagWithRank {
+            tag: genre_rock.clone(),
+            ordered_types: ordered,
+            insert_before: Some(0),
+            stow: false,
+        })
+        .unwrap();
+        app.refresh();
+        assert!(
+            db.type_rank(&genre_ty) > top_before,
+            "external drop at index 0 must raise genre rank above top"
+        );
+        assert_eq!(
+            app.list.focus.tag_area.ordered_types_in(false).first(),
+            Some(&genre_ty),
+            "genre must appear first in focus tag area"
+        );
+        assert_eq!(
+            read_frames(&app),
+            frames_before,
+            "external drop must not open or close right-pane Type frames"
+        );
+
+        // 2. Focus card -> right pane SideAt drop of a collapsed non-top Type
+        // (genre) expands it at the dropped position without closing others.
+        let proj_rank_before = db.type_rank(&project_ty);
+        app.handle(Msg::Dropped(
+            Payload::Tag(genre_rock.clone(), Origin::Inspector),
+            Zone::SideAt {
+                ordered_types: vec![project_ty.clone(), album_ty.clone()],
+                insert_before: 0,
+            },
+        ))
+        .unwrap();
+        assert!(!app.modal.is_open());
+        app.refresh();
+        assert!(db.type_rank(&genre_ty) > proj_rank_before);
+        let frames_after_genre = read_frames(&app);
+        assert_eq!(
+            frames_after_genre.first().map(String::as_str),
+            Some("genre"),
+            "dropped collapsed non-top Type must expand at dropped position: {frames_after_genre:?}"
+        );
+        for prev in &frames_before {
+            assert!(
+                frames_after_genre.contains(prev),
+                "existing expanded frame {prev} must stay open: {frames_after_genre:?}"
+            );
+        }
+        assert!(app
+            .ui_prefs
+            .data
+            .side_expanded_types
+            .iter()
+            .any(|n| n == "genre"));
+
+        // 3. Manually collapsing a default-top Type (status) then dropping
+        // status:todo onto SideAt re-expands status without closing others.
+        app.handle(Msg::SetSideTypeOverrides(
+            vec!["genre".to_string()],
+            vec!["status".to_string()],
+        ))
+        .unwrap();
+        app.refresh();
+        let frames_col = read_frames(&app);
+        assert!(!frames_col.iter().any(|n| n == "status"));
+        let genre_rank_now = db.type_rank(&genre_ty);
+        app.handle(Msg::Dropped(
+            Payload::Tag(status_todo, Origin::Inspector),
+            Zone::SideAt {
+                ordered_types: vec![genre_ty.clone(), project_ty.clone()],
+                insert_before: 0,
+            },
+        ))
+        .unwrap();
+        assert!(!app.modal.is_open());
+        app.refresh();
+        assert!(db.type_rank(&status_ty) > genre_rank_now);
+        let frames_after_status = read_frames(&app);
+        assert_eq!(
+            frames_after_status.first().map(String::as_str),
+            Some("status"),
+            "dropped manually-collapsed Type must re-expand: {frames_after_status:?}"
+        );
+        assert!(frames_after_status.iter().any(|n| n == "genre"));
+        assert!(frames_after_status.iter().any(|n| n == "project"));
+        assert!(!app
+            .ui_prefs
+            .data
+            .side_collapsed_types
+            .iter()
+            .any(|n| n == "status"));
+    });
 }

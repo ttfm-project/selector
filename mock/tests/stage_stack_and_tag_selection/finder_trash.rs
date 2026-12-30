@@ -68,12 +68,11 @@ fn run_right_pane_finder_ux() {
     assert!(filter_frame.has_css_class("filter-results-frame"));
     assert!(filter_heading.is_visible());
     assert_eq!(filter_heading.label(), "絞り込み中: status:todo");
-    let exp = named_widget(&side.inspector, "selected-tags-expander")
-        .downcast::<gtk::Expander>()
-        .unwrap();
-    let exp_lbl = exp.label().unwrap_or_default();
-    assert!(exp_lbl.contains("1/3"), "{exp_lbl}");
-    assert!(exp_lbl.contains("絞込中"), "{exp_lbl}");
+    let exp_lbl = named_widget(&side.inspector, "selected-tags-heading")
+        .downcast::<gtk::Label>()
+        .unwrap()
+        .text();
+    assert_eq!(exp_lbl, "対象 1 件");
 
     side.show_types_tab();
     side.apply_finder_filter("status:");

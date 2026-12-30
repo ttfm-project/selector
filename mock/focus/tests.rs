@@ -39,6 +39,27 @@ mod preview_model_tests {
     }
 
     #[test]
+    fn focus_item_render_key_ignores_custom_tags_and_rank() {
+        let mut a = file_item(1, "/tmp", "README.md", false);
+        a.rank = 1_000;
+        let k1 = super::super::FocusItemRenderKey::from_item(&a);
+
+        let mut b = a.clone();
+        b.rank = 5_000;
+        b.tags.push(TypedTag::new("project", "alpha"), Origin::User);
+        b.tags
+            .push(TypedTag::new("selector_rank_boost", "4000"), Origin::User);
+        let k2 = super::super::FocusItemRenderKey::from_item(&b);
+        assert_eq!(k1, k2);
+
+        let mut c = b.clone();
+        c.tags
+            .push(TypedTag::new(SType::Name, "Renamed.md"), Origin::User);
+        let k3 = super::super::FocusItemRenderKey::from_item(&c);
+        assert_ne!(k1, k3);
+    }
+
+    #[test]
     fn preview_kind_keys_and_mode_metadata() {
         assert_eq!(PreviewKind::Image.key(), "image");
         assert_eq!(PreviewKind::Text.key(), "text");
@@ -1284,6 +1305,11 @@ mod focus_model_tests {
         assert_eq!(
             focus_actions_for(&[spaced_tag]),
             vec![
+                FocusAction::RegisterDef(
+                    crate::domain::tags::VolatileDefTarget::Tag(
+                        parse_tag("note:\"a b\"").unwrap()
+                    )
+                ),
                 FocusAction::QueryReplace("note:\"a b\"".into()),
                 FocusAction::QueryAppend("note:\"a b\"".into()),
                 FocusAction::ShowAsItem("tag:\"note:a b\"".into()),
@@ -1295,6 +1321,11 @@ mod focus_model_tests {
         assert_eq!(
             focus_actions_for(std::slice::from_ref(&type_item)),
             vec![
+                FocusAction::RegisterDef(
+                    crate::domain::tags::VolatileDefTarget::Type(
+                        TagType::from("project")
+                    )
+                ),
                 FocusAction::QueryReplace("project:*".into()),
                 FocusAction::QueryAppend("project:*".into()),
                 FocusAction::ShowAsItem("type:project".into()),
@@ -2069,16 +2100,36 @@ mod focus_model_tests {
             focus_compact_card_width, focus_medium_card_size,
         };
 
-        assert_eq!(focus_medium_card_size(1400, 900), (1008, 648));
-        assert_eq!(focus_medium_card_size(700, 550), (560, 440));
+        assert_eq!(focus_medium_card_size(1400, 900), (756, 648));
+        assert_eq!(focus_medium_card_size(1100, 740), (594, 533));
+        assert_eq!(focus_medium_card_size(820, 600), (500, 440));
+        assert_eq!(focus_medium_card_size(700, 550), (500, 440));
         assert_eq!(focus_medium_card_size(500, 400), (468, 368));
-        assert_eq!(focus_medium_card_size(0, 0), (560, 440));
-        assert_eq!(focus_medium_card_size(1200, 400), (864, 368));
+        assert_eq!(focus_medium_card_size(0, 0), (500, 440));
+        assert_eq!(focus_medium_card_size(1200, 400), (648, 368));
 
         assert_eq!(focus_compact_card_width(1400, 200), 400);
         assert_eq!(focus_compact_card_width(1400, 620), 620);
         assert_eq!(focus_compact_card_width(360, 200), 328);
         assert_eq!(focus_compact_card_width(360, 620), 328);
+    }
+
+    #[test]
+    fn focus_top_bar_visibility_and_actions_avail_width() {
+        use super::super::model::{
+            focus_actions_avail_width, focus_top_bar_visibility,
+        };
+
+        assert_eq!(focus_top_bar_visibility(560), (true, true));
+        assert_eq!(focus_top_bar_visibility(440), (true, true));
+        assert_eq!(focus_top_bar_visibility(439), (false, true));
+        assert_eq!(focus_top_bar_visibility(320), (false, true));
+        assert_eq!(focus_top_bar_visibility(319), (false, false));
+
+        assert_eq!(focus_actions_avail_width(560, 36), 524);
+        assert_eq!(focus_actions_avail_width(200, 36), 164);
+        assert_eq!(focus_actions_avail_width(120, 48), 120);
+        assert_eq!(focus_actions_avail_width(0, 48), 120);
     }
 
     #[test]
@@ -2169,7 +2220,11 @@ fn focus_action_arrows_use_unified_arrow_svg_in_bar_and_overflow() {
             tx,
             panel: Panel::new(&overlay),
         };
-        let focus = FocusOverlay::new(&overlay, &shell);
+        let focus = FocusOverlay::new(
+            &overlay,
+            &shell,
+            crate::domain::db::Db::shared_samples(),
+        );
         let mut tag_item =
             virtual_tag_item(&parse_tag("project:selector").unwrap());
         tag_item.id = ItemId::Stored(101);
@@ -2244,5 +2299,229 @@ fn focus_action_arrows_use_unified_arrow_svg_in_bar_and_overflow() {
         let ov_pin =
             find_button_image(&menu, "仮留").expect("overflow pin icon");
         assert_arrow(&ov_pin, "arrow-down-icon", Some("icon-rotate-down"));
+    });
+}
+
+#[test]
+fn actions_bar_reflow_folds_and_restores_buttons_dynamically() {
+    crate::on_gtk_thread(|| {
+        use relm4::gtk::{self, prelude::*};
+        use ttfm::types::ItemId;
+
+        use crate::app::Msg;
+        use crate::domain::tags::parse_tag;
+        use crate::focus::model::virtual_tag_item;
+        use crate::focus::preview::Editability;
+        use crate::focus::FocusOverlay;
+        use crate::kit::overlay::Panel;
+        use crate::kit::UiShell;
+
+        let (tx, _rx) = relm4::channel::<Msg>();
+        let overlay = gtk::Overlay::new();
+        let panel = Panel::new(&overlay);
+        let shell = UiShell {
+            tx,
+            panel: panel.clone(),
+        };
+        let focus = FocusOverlay::new(
+            &overlay,
+            &shell,
+            crate::domain::db::Db::shared_samples(),
+        );
+        let mut tag_item =
+            virtual_tag_item(&parse_tag("project:selector").unwrap());
+        tag_item.id = ItemId::Stored(102);
+
+        let bar = focus.build_dynamic_actions_row(
+            std::slice::from_ref(&tag_item),
+            Some(false),
+            false,
+            false,
+            &Editability::NotApplicable,
+            800,
+        );
+        let inline_labels = |root: &gtk::Widget| -> Vec<String> {
+            crate::widget_descendants(root)
+                .into_iter()
+                .filter_map(|w| w.downcast::<gtk::Button>().ok())
+                .filter_map(|btn| {
+                    if btn.widget_name() == "focus-more-actions-btn" {
+                        return Some("▾".to_string());
+                    }
+                    crate::widget_descendants(btn.upcast_ref())
+                        .into_iter()
+                        .find_map(|w| {
+                            w.downcast::<gtk::Label>()
+                                .ok()
+                                .map(|l| l.text().to_string())
+                        })
+                })
+                .collect()
+        };
+
+        let wide = inline_labels(bar.root.upcast_ref());
+        assert!(wide.iter().any(|l| l == "仮留"), "{wide:?}");
+        assert!(wide.iter().any(|l| l == "選択"), "{wide:?}");
+
+        assert!(bar.reflow(120));
+        assert!(!bar.reflow(120));
+        let narrow = inline_labels(bar.root.upcast_ref());
+        assert!(!narrow.iter().any(|l| l == "仮留"), "{narrow:?}");
+        assert!(narrow.iter().any(|l| l == "▾"), "{narrow:?}");
+
+        let more_btn = crate::widget_descendants(bar.root.upcast_ref())
+            .into_iter()
+            .find(|w| w.widget_name() == "focus-more-actions-btn")
+            .and_downcast::<gtk::Button>()
+            .expect("more button");
+        more_btn.emit_clicked();
+        let menu = crate::widget_descendants(overlay.upcast_ref())
+            .into_iter()
+            .find(|w| w.widget_name() == "focus-more-actions-menu")
+            .expect("overflow menu");
+        assert!(
+            inline_labels(&menu).iter().any(|l| l == "仮留"),
+            "{:?}",
+            inline_labels(&menu)
+        );
+        panel.close();
+
+        assert!(bar.reflow(800));
+        let restored = inline_labels(bar.root.upcast_ref());
+        assert!(restored.iter().any(|l| l == "仮留"), "{restored:?}");
+        assert!(restored.iter().any(|l| l == "選択"), "{restored:?}");
+    });
+}
+
+#[test]
+fn volatile_def_items_report_kind_actions_and_register_target() {
+    use super::model::{focus_actions_for, FocusAction};
+    use crate::domain::tags::{
+        effective_def_kind, parse_tag, registerable_volatile_def, DefItemKind,
+        VolatileDefTarget,
+    };
+    use ttfm::types::{ItemId, Origin, SType};
+    use ttfm::{Item, ItemKind, TagType, TypedTag};
+
+    let mut vol_tag = Item::new_empty(ItemId::Volatile(1), ItemKind::Volatile);
+    vol_tag
+        .tags
+        .push(TypedTag::new("type", "tag"), Origin::Builtin);
+    vol_tag.tags.push(
+        TypedTag::new(SType::Name, "project:volatile_demo"),
+        Origin::Builtin,
+    );
+    assert_eq!(effective_def_kind(&vol_tag), Some(DefItemKind::Tag));
+    let expected_tag = parse_tag("project:volatile_demo").unwrap();
+    assert_eq!(
+        registerable_volatile_def(&vol_tag),
+        Some(VolatileDefTarget::Tag(expected_tag.clone()))
+    );
+    assert_eq!(
+        focus_actions_for(&[vol_tag]),
+        vec![
+            FocusAction::RegisterDef(VolatileDefTarget::Tag(expected_tag)),
+            FocusAction::QueryReplace("project:volatile_demo".into()),
+            FocusAction::QueryAppend("project:volatile_demo".into()),
+            FocusAction::ShowAsItem("tag:\"project:volatile_demo\"".into()),
+        ]
+    );
+
+    let mut vol_type = Item::new_empty(ItemId::Volatile(2), ItemKind::Volatile);
+    vol_type
+        .tags
+        .push(TypedTag::new("type", "type"), Origin::Builtin);
+    vol_type
+        .tags
+        .push(TypedTag::new(SType::Name, "mood"), Origin::Builtin);
+    assert_eq!(effective_def_kind(&vol_type), Some(DefItemKind::Type));
+    assert_eq!(
+        registerable_volatile_def(&vol_type),
+        Some(VolatileDefTarget::Type(TagType::from("mood")))
+    );
+
+    let mut vol_builtin =
+        Item::new_empty(ItemId::Volatile(3), ItemKind::Volatile);
+    vol_builtin
+        .tags
+        .push(TypedTag::new("type", "type"), Origin::Builtin);
+    vol_builtin
+        .tags
+        .push(TypedTag::new(SType::Name, "size"), Origin::Builtin);
+    assert_eq!(effective_def_kind(&vol_builtin), Some(DefItemKind::Type));
+    assert_eq!(registerable_volatile_def(&vol_builtin), None);
+
+    let plain_vol = Item::new_empty(ItemId::Volatile(4), ItemKind::Volatile);
+    assert_eq!(effective_def_kind(&plain_vol), None);
+    assert_eq!(registerable_volatile_def(&plain_vol), None);
+}
+
+#[test]
+fn focus_tag_area_handle_hover_links_strip_chevron_and_clears_on_resize() {
+    crate::on_gtk_thread(|| {
+        use relm4::gtk::{self, prelude::*};
+
+        use crate::app::Msg;
+        use crate::focus::tag_area::FocusTagArea;
+        use crate::kit::overlay::Panel;
+        use crate::kit::UiShell;
+
+        let (tx, _rx) = relm4::channel::<Msg>();
+        let overlay = gtk::Overlay::new();
+        let shell = UiShell {
+            tx,
+            panel: Panel::new(&overlay),
+        };
+        let area =
+            FocusTagArea::new(&shell, crate::domain::db::Db::shared_samples());
+        area.set_panel_geometry(false, 260, 440);
+        area.rebuild();
+        overlay.set_child(Some(&area.root));
+        let _win = crate::test_window(420, 480, &overlay);
+        let main = gtk::glib::MainContext::default();
+        while main.iteration(false) {}
+
+        let find = |name: &str| {
+            crate::widget_descendants(area.root.upcast_ref())
+                .into_iter()
+                .find(|w| w.widget_name() == name)
+                .unwrap_or_else(|| panic!("missing widget {name}"))
+        };
+        let motion_of = |w: &gtk::Widget| {
+            let ctrls = w.observe_controllers();
+            (0..ctrls.n_items())
+                .filter_map(|i| ctrls.item(i))
+                .find_map(|c| c.downcast::<gtk::EventControllerMotion>().ok())
+                .expect("EventControllerMotion must exist")
+        };
+
+        let strip = find("fc-collapse-btn");
+        let handle = find("fc-resize-handle");
+        let chevron = find("fc-strip-chevron");
+        assert!(chevron.width() > 0 && chevron.height() > 0);
+
+        let handle_motion = motion_of(&handle);
+        assert!(!strip.has_css_class("fc-strip-linked-hover"));
+        handle_motion.emit_by_name::<()>("enter", &[&4.0_f64, &4.0_f64]);
+        assert!(strip.has_css_class("fc-strip-linked-hover"));
+        handle_motion.emit_by_name::<()>("leave", &[]);
+        assert!(!strip.has_css_class("fc-strip-linked-hover"));
+
+        handle.add_css_class("fc-resizing");
+        handle_motion.emit_by_name::<()>("enter", &[&4.0_f64, &4.0_f64]);
+        assert!(!strip.has_css_class("fc-strip-linked-hover"));
+        handle.remove_css_class("fc-resizing");
+
+        let ctrls = handle.observe_controllers();
+        let drag = (0..ctrls.n_items())
+            .filter_map(|i| ctrls.item(i))
+            .find_map(|c| c.downcast::<gtk::GestureDrag>().ok())
+            .expect("GestureDrag must exist");
+        handle_motion.emit_by_name::<()>("enter", &[&4.0_f64, &4.0_f64]);
+        assert!(strip.has_css_class("fc-strip-linked-hover"));
+        drag.emit_by_name::<()>("drag-begin", &[&4.0_f64, &4.0_f64]);
+        drag.emit_by_name::<()>("drag-update", &[&12.0_f64, &0.0_f64]);
+        assert!(!strip.has_css_class("fc-strip-linked-hover"));
+        drag.emit_by_name::<()>("drag-end", &[&12.0_f64, &0.0_f64]);
     });
 }

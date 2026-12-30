@@ -325,6 +325,7 @@ impl CompactTagChip {
     }
 
     /// Build a chip showing full text unless constrained to compact identicon.
+    #[cfg(test)]
     pub fn new(
         prefix: Option<&str>,
         label_text: &str,
@@ -333,12 +334,60 @@ impl CompactTagChip {
         tooltip: &str,
         base_class: &str,
     ) -> Self {
+        Self::build(
+            prefix.unwrap_or(""),
+            prefix,
+            label_text,
+            suffix,
+            full_display,
+            tooltip,
+            base_class,
+            false,
+        )
+    }
+
+    /// Build a chip that wraps long text instead of auto-iconizing on overflow,
+    /// while still iconizing `always_compact` identifier types such as `file_id`.
+    pub fn new_wrapping(
+        tag_type: &str,
+        prefix: Option<&str>,
+        label_text: &str,
+        suffix: Option<&str>,
+        full_display: &str,
+        tooltip: &str,
+        base_class: &str,
+    ) -> Self {
+        Self::build(
+            tag_type,
+            prefix,
+            label_text,
+            suffix,
+            full_display,
+            tooltip,
+            base_class,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        tag_type: &str,
+        prefix: Option<&str>,
+        label_text: &str,
+        suffix: Option<&str>,
+        full_display: &str,
+        tooltip: &str,
+        base_class: &str,
+        wrapping: bool,
+    ) -> Self {
         let root = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         root.add_css_class(base_class);
+        if wrapping {
+            root.add_css_class("tag-chip-wrap");
+        }
         root.set_tooltip_text(Some(tooltip));
 
-        let origin_id =
-            prefix.and_then(|p| parse_origin_id_label(p, label_text));
+        let origin_id = parse_origin_id_label(tag_type, label_text);
         let full_view = if let Some((origin, offset)) = origin_id {
             let base_prefix = prefix.unwrap_or_default().to_string();
             let base_suffix = suffix.unwrap_or_default().to_string();
@@ -364,6 +413,11 @@ impl CompactTagChip {
         } else {
             let full_label = gtk::Label::new(Some(full_display));
             full_label.set_ellipsize(gtk::pango::EllipsizeMode::None);
+            if wrapping {
+                full_label.set_wrap(true);
+                full_label.set_wrap_mode(gtk::pango::WrapMode::Char);
+                full_label.set_xalign(0.0);
+            }
             FullChipView::Text(full_label)
         };
 
@@ -388,8 +442,7 @@ impl CompactTagChip {
         compact_box.set_visible(true);
         let (_, compact_width, _, _) =
             root.measure(gtk::Orientation::Horizontal, -1);
-        let always_compact =
-            prefix.is_some_and(|p| is_always_icon_label(p, label_text));
+        let always_compact = is_always_icon_label(tag_type, label_text);
         full_w.set_visible(!always_compact);
         compact_box.set_visible(always_compact);
 
@@ -397,7 +450,7 @@ impl CompactTagChip {
             full_width,
             compact_width,
             label_chars: label_text.chars().count(),
-            compactable: true,
+            compactable: !wrapping,
             always_compact,
         };
         Self {

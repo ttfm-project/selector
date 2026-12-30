@@ -8,14 +8,15 @@ use ttfm::{TagType, TypedTag};
 
 use super::listing::{chip_wrap, sync_wrap_compaction, Listing, ListingKey};
 use super::mode_model::{
-    can_attach_wanted, filter_heading_text, resolve_expanded_types,
-    toggle_type_group_override, type_chip_text, ClickMods, SideViewMode,
-    DEFAULT_EXPANDED_TYPE_COUNT, GROUP_TAG_INITIAL_LIMIT,
+    can_attach_wanted, filter_heading_text,
+    resolve_expanded_types_with_defaults, toggle_type_group_override,
+    type_chip_text, ClickMods, SideViewMode, DEFAULT_EXPANDED_TYPE_COUNT,
+    GROUP_TAG_INITIAL_LIMIT,
 };
 use super::modes::SideModeController;
 use super::selection::{
-    selectable_tag_chip, tag_chip_label, ChipEntry, TagChipSpec,
-    TagSelectionController, TypeChipEntry,
+    selectable_tag_chip, ChipEntry, TagChipSpec, TagSelectionController,
+    TypeChipEntry,
 };
 use super::{
     replaced, tag_chip_classes, type_chip_classes, Side, SideAddKind, TagList,
@@ -29,7 +30,7 @@ use crate::domain::tags::{
 use crate::kit::dnd::{self, Origin, Payload, Zone};
 use crate::kit::wrap_box::WrapBox;
 use crate::kit::{
-    clear, on_click, set_class, tag_menu, type_menu, Tx, UiShell,
+    clear, on_click, set_class, tag_menu_with_mode, type_menu, Tx, UiShell,
 };
 use crate::query_bar::QueryFunc;
 
@@ -234,18 +235,31 @@ impl Side {
         let tag_type = &entry.tag_type;
         let base_text = type_chip_text(tag_type);
         let text = self.modes.effective_func().display_chip(&base_text);
-        let label = tag_chip_label(&text, "tag-chip");
+        let chip_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        chip_box.add_css_class("tag-chip");
+        chip_box.set_tooltip_text(Some(&text));
+        let label = gtk::Label::new(Some(&text));
+        label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+        label.set_max_width_chars(26);
+        chip_box.append(&label);
         let click = gtk::GestureClick::new();
         click.set_button(gdk::BUTTON_PRIMARY);
         let mods = Rc::new(Cell::new(gdk::ModifierType::empty()));
-        let (captured, sel_press, tx_press, kind_press, modes_press) = (
+        let (captured, sel_press, tx_press, kind_press, modes_press, box_press) = (
             mods.clone(),
             Rc::downgrade(&self.type_ctrl.selection),
             self.shell.tx.clone(),
             tag_type.clone(),
             self.modes.downgrade(),
+            chip_box.downgrade(),
         );
         click.connect_pressed(move |gesture, _, _, _| {
+            if box_press
+                .upgrade()
+                .is_some_and(|w| w.has_css_class("tag-chip-editing"))
+            {
+                return;
+            }
             captured.set(gesture.current_event_state());
             let (Some(modes_p), Some(sel_p)) =
                 (modes_press.upgrade(), sel_press.upgrade())
@@ -258,9 +272,18 @@ impl Side {
             let targets = sel_p.borrow().drag_targets(&kind_press);
             tx_press.emit(Msg::StageTempTypes(targets));
         });
-        let (ctrl_rel, kind_rel) =
-            (Rc::downgrade(&self.type_ctrl), tag_type.clone());
+        let (ctrl_rel, kind_rel, box_rel) = (
+            Rc::downgrade(&self.type_ctrl),
+            tag_type.clone(),
+            chip_box.downgrade(),
+        );
         click.connect_released(move |_, _, _, _| {
+            if box_rel
+                .upgrade()
+                .is_some_and(|w| w.has_css_class("tag-chip-editing"))
+            {
+                return;
+            }
             if let Some(ctrl_rel) = ctrl_rel.upgrade() {
                 ctrl_rel.handle_chip_click(
                     kind_rel.clone(),
@@ -268,14 +291,21 @@ impl Side {
                 );
             }
         });
-        label.add_controller(click);
-        type_menu(&label, &self.shell, tag_type.clone());
-        let (sel_drag, kind_drag, modes_drag) = (
+        chip_box.add_controller(click);
+        type_menu(&chip_box, &self.shell, tag_type.clone());
+        let (sel_drag, kind_drag, modes_drag, box_drag) = (
             Rc::downgrade(&self.type_ctrl.selection),
             tag_type.clone(),
             self.modes.downgrade(),
+            chip_box.downgrade(),
         );
-        dnd::drag_source(&label, move |_| {
+        dnd::drag_source(&chip_box, move |_| {
+            if box_drag
+                .upgrade()
+                .is_some_and(|w| w.has_css_class("tag-chip-editing"))
+            {
+                return None;
+            }
             let (Some(sel_d), Some(modes_d)) =
                 (sel_drag.upgrade(), modes_drag.upgrade())
             else {
@@ -308,11 +338,12 @@ impl Side {
             };
             Some((badge, dnd::provider(payload, &[])))
         });
-        flow.append(&label);
+        flow.append(&chip_box);
         TypeChipEntry {
             tag_type: tag_type.clone(),
             match_kind: entry.match_kind,
-            widget: label,
+            widget: chip_box,
+            label,
         }
     }
 
@@ -323,7 +354,6 @@ impl Side {
     fn load_tags_count(&self, list: &Listing, target_added: usize) {
         let filter = self.finder.filter();
         let seed = self.modes.random_seed();
-        let excluded = self.attached_keys.borrow();
         let mut added = 0usize;
         while added < target_added {
             let Some(from) = list.cursor() else {
@@ -331,11 +361,8 @@ impl Side {
             };
             let page = self.catalog.all_tag_page_with_seed(&filter, from, seed);
             for tag in &page.entries {
-                let visible = !excluded.contains(tag);
-                self.library_chip(list, tag, visible);
-                if visible {
-                    added += 1;
-                }
+                self.library_chip(list, tag, true);
+                added += 1;
             }
             list.loaded(page.next);
             if page.next.is_none() {
@@ -348,7 +375,7 @@ impl Side {
         if !list.started.get() || list.cursor().is_none() {
             return false;
         }
-        let visible = list.visible_tag_count();
+        let visible = list.chips.borrow().len();
         if visible >= TAG_PAGE {
             return false;
         }
@@ -364,7 +391,6 @@ impl Side {
     fn load_types_count(&self, list: &Listing, target_added: usize) {
         let filter = self.finder.filter();
         let seed = self.modes.random_seed();
-        let excluded = self.attached_type_keys.borrow();
         let mut added = 0usize;
         while added < target_added {
             let Some(from) = list.cursor() else {
@@ -375,13 +401,10 @@ impl Side {
                 .all_type_entry_page_with_seed(&filter, from, seed);
             let page_len = page.entries.len();
             for entry in &page.entries {
-                let visible = !excluded.contains(&entry.tag_type);
                 let chip = self.type_chip(&list.flow, entry);
-                chip.widget.set_visible(visible);
+                chip.widget.set_visible(true);
                 list.type_chips.borrow_mut().push(chip);
-                if visible {
-                    added += 1;
-                }
+                added += 1;
             }
             list.loaded(page.next);
             if page.next.is_none() || page_len < TAG_PAGE {
@@ -394,7 +417,7 @@ impl Side {
         if !list.started.get() || list.cursor().is_none() {
             return false;
         }
-        let visible = list.visible_type_count();
+        let visible = list.type_chips.borrow().len();
         if visible >= TAG_PAGE {
             return false;
         }
@@ -469,7 +492,7 @@ impl Side {
         }
     }
 
-    fn load_grouped_types_page(&self, reset: bool) {
+    fn load_grouped_types_page(&self, reset: bool) -> Vec<TypeEntry> {
         let filter = self.finder.filter();
         let seed = self.modes.random_seed();
         if reset {
@@ -482,29 +505,46 @@ impl Side {
             false => Some(TagCursor::default()),
         };
         let Some(from) = cursor else {
-            return;
+            return Vec::new();
         };
         let page = self
             .catalog
             .all_type_entry_page_with_seed(&filter, from, seed);
+        let mut added = Vec::new();
         {
             let mut list = self.grouped_types.borrow_mut();
             for entry in page.entries {
                 if !list.iter().any(|e| e.tag_type == entry.tag_type) {
+                    added.push(entry.clone());
                     list.push(entry);
                 }
             }
             if reset && filter.is_empty() && seed.is_none() {
-                for name in self.manual_expanded_types.borrow().iter() {
+                let manual_col = self.manual_collapsed_types.borrow();
+                let pinned_defaults: Vec<String> = self
+                    .grouped_default_top
+                    .borrow()
+                    .iter()
+                    .filter(|n| !manual_col.iter().any(|c| c == *n))
+                    .cloned()
+                    .collect();
+                for name in self
+                    .manual_expanded_types
+                    .borrow()
+                    .iter()
+                    .chain(pinned_defaults.iter())
+                {
                     let ty = TagType::from(name.as_str());
                     if self.catalog.knows_type(&ty)
                         && !list.iter().any(|e| e.tag_type == ty)
                     {
-                        list.push(TypeEntry {
+                        let entry = TypeEntry {
                             tag_type: ty,
                             match_kind: filter
                                 .classify_type(&TagType::from(name.as_str())),
-                        });
+                        };
+                        added.push(entry.clone());
+                        list.push(entry);
                     }
                 }
                 list.sort_by(|a, b| {
@@ -515,17 +555,20 @@ impl Side {
                             a.tag_type.to_string().cmp(&b.tag_type.to_string())
                         })
                 });
+                if self.grouped_default_top.borrow().is_empty() {
+                    let top: Vec<String> = list
+                        .iter()
+                        .take(DEFAULT_EXPANDED_TYPE_COUNT)
+                        .map(|e| e.tag_type.to_string())
+                        .collect();
+                    self.grouped_default_top.replace(top);
+                }
             }
-            let top: Vec<String> = list
-                .iter()
-                .take(DEFAULT_EXPANDED_TYPE_COUNT)
-                .map(|e| e.tag_type.to_string())
-                .collect();
-            self.grouped_default_top.replace(top);
         }
         self.grouped_started.set(true);
         self.grouped_type_cursor.set(page.next);
         self.grouped_more.set_visible(page.next.is_some());
+        added
     }
 
     fn group_type_chip(
@@ -533,42 +576,54 @@ impl Side {
         entry: &TypeEntry,
         expanded: bool,
         in_default_top: bool,
-    ) -> gtk::Label {
+    ) -> gtk::Box {
         let tag_type = &entry.tag_type;
         let name = tag_type.to_string();
         let base_text = type_chip_text(tag_type);
         let text = self.modes.effective_func().display_chip(&base_text);
         let (base_class, unremovable) = type_chip_classes(tag_type);
-        let label = tag_chip_label(&text, base_class);
-        set_class(&label, "tag-chip-unremovable", unremovable);
+        let chip_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        chip_box.add_css_class(base_class);
+        set_class(&chip_box, "tag-chip-unremovable", unremovable);
         set_class(
-            &label,
+            &chip_box,
             "tag-chip-exact",
             entry.match_kind == TypeMatch::Exact,
         );
         set_class(
-            &label,
+            &chip_box,
             "tag-chip-indirect",
             entry.match_kind == TypeMatch::Indirect,
         );
-        label.set_widget_name(&format!("side-group-type-{name}"));
-        label.add_css_class("side-group-type-chip");
-        label.set_tooltip_text(Some(&if expanded {
+        chip_box.set_widget_name(&format!("side-group-type-{name}"));
+        chip_box.add_css_class("side-group-type-chip");
+        chip_box.set_tooltip_text(Some(&if expanded {
             format!("{name}:* (クリックで折りたたむ / ドラッグで {name}:*)")
         } else {
             format!("{name}:* (クリックで展開 / ドラッグで {name}:*)")
         }));
+        let label = gtk::Label::new(Some(&text));
+        label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+        label.set_max_width_chars(26);
+        chip_box.append(&label);
 
         let click = gtk::GestureClick::new();
         click.set_button(gdk::BUTTON_PRIMARY);
-        let (modes_c, tx_c, exp_c, col_c, name_c) = (
+        let (modes_c, tx_c, exp_c, col_c, name_c, box_c) = (
             self.modes.downgrade(),
             self.shell.tx.clone(),
             self.manual_expanded_types.clone(),
             self.manual_collapsed_types.clone(),
             name.clone(),
+            chip_box.downgrade(),
         );
         click.connect_released(move |_, _, _, _| {
+            if box_c
+                .upgrade()
+                .is_some_and(|w| w.has_css_class("tag-chip-editing"))
+            {
+                return;
+            }
             if modes_c.upgrade().is_some_and(|m| m.is_preview_readonly()) {
                 return;
             }
@@ -581,18 +636,33 @@ impl Side {
             );
             tx_c.emit(Msg::SetSideTypeOverrides(next_exp, next_col));
         });
-        label.add_controller(click);
-        type_menu(&label, &self.shell, tag_type.clone());
+        chip_box.add_controller(click);
+        type_menu(&chip_box, &self.shell, tag_type.clone());
 
-        let (modes_d, kind_d) = (self.modes.downgrade(), tag_type.clone());
-        dnd::drag_source(&label, move |_| {
+        let (modes_d, kind_d, box_d) = (
+            self.modes.downgrade(),
+            tag_type.clone(),
+            chip_box.downgrade(),
+        );
+        dnd::drag_source(&chip_box, move |_| {
+            if box_d
+                .upgrade()
+                .is_some_and(|w| w.has_css_class("tag-chip-editing"))
+            {
+                return None;
+            }
             let func = modes_d
                 .upgrade()
                 .map_or(QueryFunc::Id, |m| m.effective_func());
             let (badge, expr) = group_type_drag_operand(&kind_d, func);
             Some((badge, dnd::provider(Payload::Operand(expr), &[])))
         });
-        label
+        self.grouped_type_chips.borrow_mut().push((
+            tag_type.clone(),
+            chip_box.clone(),
+            label,
+        ));
+        chip_box
     }
 
     fn build_group_frame(
@@ -618,9 +688,7 @@ impl Side {
             GROUP_TAG_INITIAL_LIMIT,
             seed,
         );
-        let excluded = self.attached_keys.borrow();
         for tag in &page.entries {
-            let visible = !excluded.contains(tag);
             let chip = build_library_tag_chip(
                 &self.shell,
                 &self.modes,
@@ -628,12 +696,11 @@ impl Side {
                 &self.attached_keys,
                 &flow,
                 tag,
-                visible,
+                true,
                 true,
             );
             self.grouped_tag_chips.borrow_mut().push(chip);
         }
-        drop(excluded);
         frame.append(&flow);
 
         if let Some(next) = page.next {
@@ -679,10 +746,8 @@ impl Side {
                     GROUP_TAG_INITIAL_LIMIT,
                     seed,
                 );
-                let excluded = attached_keys.borrow();
                 let mut added = Vec::new();
                 for tag in &page.entries {
-                    let visible = !excluded.contains(tag);
                     let entry = build_library_tag_chip(
                         &shell,
                         &modes,
@@ -690,18 +755,15 @@ impl Side {
                         &attached_keys,
                         &flow_c,
                         tag,
-                        visible,
+                        true,
                         true,
                     );
                     added.push(entry);
                 }
-                drop(excluded);
                 {
                     let mut all_ctrl = tag_ctrl.chips.borrow_mut();
                     for entry in &added {
-                        if entry.compact.root.get_visible() {
-                            all_ctrl.push(entry.clone());
-                        }
+                        all_ctrl.push(entry.clone());
                     }
                 }
                 grouped_chips.borrow_mut().extend(added);
@@ -733,23 +795,39 @@ impl Side {
         clear(&self.grouped_frames);
         self.grouped_types_flow.remove_all();
         self.grouped_tag_chips.borrow_mut().clear();
+        self.grouped_type_chips.borrow_mut().clear();
 
         let types = self.grouped_types.borrow().clone();
         let top = self.grouped_default_top.borrow().clone();
-        let (expanded, collapsed) = resolve_expanded_types(
+        let (expanded, collapsed) = resolve_expanded_types_with_defaults(
             &types,
+            &top,
             &self.manual_expanded_types.borrow(),
             &self.manual_collapsed_types.borrow(),
         );
         for entry in &expanded {
             let name = entry.tag_type.to_string();
-            let in_top = top.iter().any(|t| t == &name);
+            let in_top = if top.is_empty() {
+                types
+                    .iter()
+                    .take(DEFAULT_EXPANDED_TYPE_COUNT)
+                    .any(|e| e.tag_type == entry.tag_type)
+            } else {
+                top.iter().any(|t| t == &name)
+            };
             let frame = self.build_group_frame(entry, in_top);
             self.grouped_frames.append(&frame);
         }
         for entry in &collapsed {
             let name = entry.tag_type.to_string();
-            let in_top = top.iter().any(|t| t == &name);
+            let in_top = if top.is_empty() {
+                types
+                    .iter()
+                    .take(DEFAULT_EXPANDED_TYPE_COUNT)
+                    .any(|e| e.tag_type == entry.tag_type)
+            } else {
+                top.iter().any(|t| t == &name)
+            };
             let chip = self.group_type_chip(entry, false, in_top);
             self.grouped_types_flow.append(&chip);
         }
@@ -760,6 +838,86 @@ impl Side {
         self.sync_tag_compaction();
     }
 
+    /// Reorder existing Grouped-mode Type frames and collapsed chips in place
+    /// after a pure `type_rank` change without re-querying DuckDB.
+    /// Returns `false` if a full reload via `tags_epoch` is needed.
+    pub fn refresh_type_order(&self, updated_types: &[TagType]) -> bool {
+        if self.modes.view_mode() != SideViewMode::Grouped
+            || self.modes.random_seed().is_some()
+            || !self.grouped_started.get()
+        {
+            return false;
+        }
+        let all_known = {
+            let list = self.grouped_types.borrow();
+            self.grouped_type_cursor.get().is_none()
+                || updated_types
+                    .iter()
+                    .all(|ty| list.iter().any(|e| &e.tag_type == ty))
+        };
+        if !all_known {
+            return false;
+        }
+        let mut by_frame: std::collections::HashMap<TagType, gtk::Widget> =
+            std::collections::HashMap::new();
+        let mut cur = self.grouped_frames.first_child();
+        while let Some(w) = cur {
+            cur = w.next_sibling();
+            if let Some(ty) = w.widget_name().strip_prefix("side-type-group-") {
+                by_frame.insert(TagType::from(ty), w);
+            }
+        }
+        let (next_expanded, next_collapsed) = {
+            let mut list = self.grouped_types.borrow_mut();
+            list.sort_by(|a, b| {
+                self.catalog
+                    .type_rank(&b.tag_type)
+                    .cmp(&self.catalog.type_rank(&a.tag_type))
+                    .then_with(|| {
+                        a.tag_type.to_string().cmp(&b.tag_type.to_string())
+                    })
+            });
+            resolve_expanded_types_with_defaults(
+                &list,
+                &self.grouped_default_top.borrow(),
+                &self.manual_expanded_types.borrow(),
+                &self.manual_collapsed_types.borrow(),
+            )
+        };
+        let same_set = by_frame.len() == next_expanded.len()
+            && next_expanded
+                .iter()
+                .all(|e| by_frame.contains_key(&e.tag_type));
+        if !same_set {
+            return false;
+        }
+        let mut prev_w: Option<gtk::Widget> = None;
+        for entry in &next_expanded {
+            if let Some(w) = by_frame.get(&entry.tag_type) {
+                self.grouped_frames.reorder_child_after(w, prev_w.as_ref());
+                prev_w = Some(w.clone());
+            }
+        }
+        let mut by_chip: std::collections::HashMap<TagType, gtk::Widget> =
+            std::collections::HashMap::new();
+        let mut cur_c = self.grouped_types_flow.first_child();
+        while let Some(w) = cur_c {
+            cur_c = w.next_sibling();
+            if let Some(ty) = w.widget_name().strip_prefix("side-group-type-") {
+                by_chip.insert(TagType::from(ty), w);
+            }
+        }
+        let mut prev_c: Option<gtk::Widget> = None;
+        for entry in &next_collapsed {
+            if let Some(w) = by_chip.get(&entry.tag_type) {
+                w.insert_after(&self.grouped_types_flow, prev_c.as_ref());
+                prev_c = Some(w.clone());
+            }
+        }
+        self.grouped_types_flow.queue_resize();
+        true
+    }
+
     pub(super) fn show_lists(&self) {
         let mode = self.modes.view_mode();
         let grouped = mode == SideViewMode::Grouped;
@@ -768,9 +926,28 @@ impl Side {
         if grouped {
             self.tags.more.set_visible(false);
             let key = self.key();
-            if self.grouped_loaded_for.borrow().as_ref() != Some(&key) {
+            let prev = self.grouped_loaded_for.borrow().clone();
+            if prev.as_ref() != Some(&key) {
+                let data_same = prev.as_ref().is_some_and(|p| {
+                    p.0 == key.0 && p.1 == key.1 && p.2 == key.2 && p.3 == key.3
+                });
+                let all_expanded_loaded =
+                    if !key.2.is_empty() || key.3.is_some() {
+                        true
+                    } else {
+                        let list = self.grouped_types.borrow();
+                        let exp = self.manual_expanded_types.borrow();
+                        exp.iter().all(|name| {
+                            list.iter().any(|e| e.tag_type.as_str() == name)
+                        })
+                    };
+                let skip_db_reload = data_same
+                    && self.grouped_started.get()
+                    && all_expanded_loaded;
                 self.grouped_loaded_for.replace(Some(key));
-                self.load_grouped_types_page(true);
+                if !skip_db_reload {
+                    let _ = self.load_grouped_types_page(true);
+                }
                 self.render_grouped_view();
             } else {
                 self.tag_ctrl.sync_styles();
@@ -813,8 +990,31 @@ impl Side {
             if self.grouped_type_cursor.get().is_none() {
                 return;
             }
-            self.load_grouped_types_page(false);
-            self.render_grouped_view();
+            let added = self.load_grouped_types_page(false);
+            if added.is_empty() {
+                return;
+            }
+            let top = self.grouped_default_top.borrow().clone();
+            let manual_exp = self.manual_expanded_types.borrow();
+            let manual_col = self.manual_collapsed_types.borrow();
+            for entry in &added {
+                let name = entry.tag_type.to_string();
+                let in_top = top.iter().any(|t| t == &name);
+                let is_exp = (in_top && !manual_col.iter().any(|n| n == &name))
+                    || manual_exp.iter().any(|n| n == &name);
+                if is_exp {
+                    let frame = self.build_group_frame(entry, in_top);
+                    self.grouped_frames.append(&frame);
+                } else {
+                    let chip = self.group_type_chip(entry, false, in_top);
+                    self.grouped_types_flow.append(&chip);
+                }
+            }
+            self.grouped_more
+                .set_visible(self.grouped_type_cursor.get().is_some());
+            self.rebuild_tag_chips();
+            self.tag_ctrl.retain_visible();
+            self.sync_tag_compaction();
             return;
         }
         let type_mode = mode == SideViewMode::Types;
@@ -882,7 +1082,14 @@ fn build_library_tag_chip(
     root.set_visible(visible);
     let zone = Zone::Chip(tag.clone(), Origin::Library);
     dnd::drop_target(root, &shell.tx, move || zone.clone());
-    tag_menu(root, shell, tag.clone(), Origin::Library, false);
+    tag_menu_with_mode(
+        root,
+        shell,
+        tag.clone(),
+        Origin::Library,
+        false,
+        label_only,
+    );
     flow.append(root);
     ChipEntry {
         tag: tag.clone(),

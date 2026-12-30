@@ -5,6 +5,9 @@
     border: 1px solid alpha(@theme_selected_bg_color, 0.45);
     font-size: 13px;
 }
+.tag-chip-wrap {
+    border-radius: 12px;
+}
 .tag-chip:hover {
     background-color: alpha(@theme_selected_bg_color, 0.18);
 }

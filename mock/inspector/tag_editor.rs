@@ -11,6 +11,7 @@ use crate::app::Msg;
 use crate::domain::identicon::unquote_label;
 use crate::domain::tags::{
     build_replace_new_tag, can_change_tag_type, can_replace_tag,
+    validate_custom_type_name,
 };
 use crate::domain::QueryCompleter;
 use crate::kit::dnd::Origin;
@@ -259,6 +260,7 @@ impl TagInlineEditor {
         completer: Rc<dyn QueryCompleter>,
         old_tag: TypedTag,
         origin: Origin,
+        label_only: bool,
         on_finish: Rc<dyn Fn()>,
     ) -> Self {
         let root = gtk::Box::new(gtk::Orientation::Horizontal, 2);
@@ -267,28 +269,32 @@ impl TagInlineEditor {
         root.set_valign(gtk::Align::Center);
 
         let fixed_type = old_tag.tag_type().to_string();
-        let changeable = can_change_tag_type(&old_tag.tag_type());
-        let type_entry = if changeable {
-            let entry = gtk::Entry::new();
-            entry.set_widget_name("tag-edit-type-entry");
-            entry.add_css_class("tag-inline-type");
-            entry.set_width_chars(1);
-            entry.set_max_width_chars(1);
-            entry.set_text(&fixed_type);
-            sync_entry_width(&entry);
-            root.append(&entry);
-            Some(entry)
-        } else {
-            let lbl = gtk::Label::new(Some(&fixed_type));
-            lbl.set_widget_name("tag-edit-type-fixed");
-            lbl.add_css_class("tag-inline-type-fixed");
-            root.append(&lbl);
+        let type_entry = if label_only {
             None
+        } else {
+            let changeable = can_change_tag_type(&old_tag.tag_type());
+            let type_entry = if changeable {
+                let entry = gtk::Entry::new();
+                entry.set_widget_name("tag-edit-type-entry");
+                entry.add_css_class("tag-inline-type");
+                entry.set_width_chars(1);
+                entry.set_max_width_chars(1);
+                entry.set_text(&fixed_type);
+                sync_entry_width(&entry);
+                root.append(&entry);
+                Some(entry)
+            } else {
+                let lbl = gtk::Label::new(Some(&fixed_type));
+                lbl.set_widget_name("tag-edit-type-fixed");
+                lbl.add_css_class("tag-inline-type-fixed");
+                root.append(&lbl);
+                None
+            };
+            let sep = gtk::Label::new(Some(":"));
+            sep.add_css_class("tag-inline-sep");
+            root.append(&sep);
+            type_entry
         };
-
-        let sep = gtk::Label::new(Some(":"));
-        sep.add_css_class("tag-inline-sep");
-        root.append(&sep);
 
         let label_text = old_tag.label.as_str();
         let label_entry = gtk::Entry::new();
@@ -452,5 +458,187 @@ impl TagInlineEditor {
             glib::Propagation::Proceed
         });
         entry.add_controller(keys);
+    }
+}
+
+struct TypeEditorInner {
+    root: glib::WeakRef<gtk::Box>,
+    old_type: TagType,
+    entry: glib::WeakRef<gtk::Entry>,
+    closed: Cell<bool>,
+    on_finish: RefCell<Option<Rc<dyn Fn()>>>,
+    shell: UiShell,
+    completer: Rc<dyn QueryCompleter>,
+}
+
+#[derive(Clone)]
+pub struct TypeInlineEditor {
+    pub root: gtk::Box,
+    inner: Rc<TypeEditorInner>,
+}
+
+impl TypeEditorInner {
+    fn cancel(&self) {
+        if self.closed.replace(true) {
+            return;
+        }
+        self.shell.panel.set_inline_cancel(None);
+        self.shell.panel.close();
+        if let Some(cb) = self.on_finish.borrow_mut().take() {
+            cb();
+        }
+    }
+
+    fn commit(&self) {
+        if self.closed.get() {
+            return;
+        }
+        let raw = self
+            .entry
+            .upgrade()
+            .map(|e| e.text().to_string())
+            .unwrap_or_default();
+        let name = raw.trim().to_ascii_lowercase();
+        if name.is_empty() {
+            self.shell
+                .tx
+                .emit(Msg::TagEditError("Type 名を入力してください".into()));
+            return;
+        }
+        let next = TagType::from(name.as_str());
+        if matches!(next, TagType::Custom(_)) {
+            if let Err(err) = validate_custom_type_name(&name) {
+                self.shell.tx.emit(Msg::TagEditError(err.to_string()));
+                return;
+            }
+        }
+        if !can_replace_tag(&next) {
+            self.shell.tx.emit(Msg::TagEditError(
+                "この Type 名には変更できません".into(),
+            ));
+            return;
+        }
+        let old = self.old_type.clone();
+        self.cancel();
+        if next != old {
+            self.shell.tx.emit(Msg::CommitEditType { old, new: next });
+        }
+    }
+
+    fn show_candidates(self: &Rc<Self>, typed: &str) {
+        if self.closed.get() {
+            return;
+        }
+        let Some(root) = self.root.upgrade() else {
+            return;
+        };
+        let list = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        let values = type_candidates_for(self.completer.as_ref(), typed);
+        if values.is_empty() {
+            list.append(&gtk::Label::new(Some("候補なし")));
+        } else {
+            for name in values {
+                let btn = gtk::Button::with_label(&format!("{name}:"));
+                let ed = self.clone();
+                btn.connect_clicked(move |_| {
+                    if let Some(entry) = ed.entry.upgrade() {
+                        entry.set_text(&name);
+                    }
+                    ed.commit();
+                });
+                list.append(&btn);
+            }
+        }
+        let scroller = scrolled(&list, false);
+        scroller.set_size_request(220, 150);
+        self.shell.panel.open_inline_candidates(&root, &scroller);
+    }
+}
+
+impl TypeInlineEditor {
+    pub fn new(
+        shell: &UiShell,
+        completer: Rc<dyn QueryCompleter>,
+        old_type: TagType,
+        on_finish: Rc<dyn Fn()>,
+    ) -> Self {
+        let root = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        root.set_widget_name("type-inline-editor");
+        root.add_css_class("tag-inline-editor");
+        root.set_valign(gtk::Align::Center);
+
+        let entry = gtk::Entry::new();
+        entry.set_widget_name("type-edit-entry");
+        entry.add_css_class("tag-inline-type");
+        entry.set_width_chars(1);
+        entry.set_max_width_chars(1);
+        entry.set_text(&old_type.to_string());
+        sync_entry_width(&entry);
+        root.append(&entry);
+
+        let sep = gtk::Label::new(Some(":"));
+        sep.add_css_class("tag-inline-sep");
+        root.append(&sep);
+
+        let inner = Rc::new(TypeEditorInner {
+            root: root.downgrade(),
+            old_type,
+            entry: entry.downgrade(),
+            closed: Cell::new(false),
+            on_finish: RefCell::new(Some(on_finish)),
+            shell: shell.clone(),
+            completer,
+        });
+
+        let cancel_ed = Rc::downgrade(&inner);
+        inner.shell.panel.set_inline_cancel(Some(Rc::new(move || {
+            if let Some(ed) = cancel_ed.upgrade() {
+                ed.cancel();
+            }
+        })));
+
+        let ed_change = inner.clone();
+        entry.connect_changed(move |e| {
+            sync_entry_width(e);
+            ed_change.show_candidates(&e.text());
+        });
+        let ed_act = inner.clone();
+        entry.connect_activate(move |_| {
+            ed_act.commit();
+        });
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let ed_keys = inner.clone();
+        keys.connect_key_pressed(move |_, key, _, _| {
+            if key == gdk::Key::Escape {
+                ed_keys.cancel();
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        entry.add_controller(keys);
+
+        Self { root, inner }
+    }
+
+    pub fn focus_initial(&self) {
+        if let Some(entry) = self.inner.entry.upgrade() {
+            entry.grab_focus();
+            entry.select_region(0, -1);
+        }
+        let ed = self.inner.clone();
+        glib::idle_add_local_once(move || {
+            let Some(entry) = ed.entry.upgrade() else {
+                return;
+            };
+            if !ed.closed.get() && !focused_within(&entry) {
+                entry.grab_focus();
+                entry.select_region(0, -1);
+            }
+        });
+    }
+
+    pub fn cancel(&self) {
+        self.inner.cancel();
     }
 }

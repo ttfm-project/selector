@@ -28,11 +28,14 @@ use self::listing::{AttachedCollapseState, Listing, ListingKey};
 pub use self::mode_model::ClickMods;
 #[cfg(test)]
 use self::mode_model::SideViewMode;
+use self::mode_model::{
+    ensure_type_group_expanded, DEFAULT_EXPANDED_TYPE_COUNT,
+};
 use self::modes::SideModeController;
 use self::selection::{
     ChipEntry, TagSelectionController, TypeChipEntry, TypeSelectionController,
 };
-use self::tag_editor::TagInlineEditor;
+use self::tag_editor::{TagInlineEditor, TypeInlineEditor};
 use crate::app::Msg;
 use crate::domain::db::{TagCursor, TypeEntry};
 #[cfg(test)]
@@ -142,6 +145,9 @@ pub struct Side {
     selected_tag_overlay: gtk::Overlay,
     selected_tag_box: gtk::Box,
     selected_tag_section: gtk::Expander,
+    selected_tag_heading: gtk::Label,
+    inspector_title: RefCell<Option<String>>,
+    can_edit_heading: Rc<Cell<bool>>,
     attached_collapse: Rc<AttachedCollapseState>,
     attached_tick_pending: Rc<Cell<bool>>,
     attached: WrapBox,
@@ -149,10 +155,10 @@ pub struct Side {
     attached_keys: Rc<RefCell<Vec<TypedTag>>>,
     create_attach: AddButton,
     attached_type_chips: RefCell<Vec<TypeChipEntry>>,
-    attached_type_keys: RefCell<Vec<TagType>>,
     finder: Finder,
     floating_editor_slot: gtk::Box,
     editing: Rc<RefCell<Option<TagInlineEditor>>>,
+    editing_type: Rc<RefCell<Option<TypeInlineEditor>>>,
     create_tag: AddButton,
     create_type: AddButton,
     grouped_box: gtk::Box,
@@ -165,11 +171,13 @@ pub struct Side {
     grouped_loaded_for: RefCell<Option<ListingKey>>,
     grouped_default_top: RefCell<Vec<String>>,
     grouped_tag_chips: Rc<RefCell<Vec<ChipEntry>>>,
+    grouped_type_chips: RefCell<Vec<(TagType, gtk::Box, gtk::Label)>>,
     manual_expanded_types: Rc<RefCell<Vec<String>>>,
     manual_collapsed_types: Rc<RefCell<Vec<String>>>,
     tags: Listing,
     shown_attached: RefCell<ShownAttached>,
     last_inspector: RefCell<(usize, Vec<(TypedTag, usize)>)>,
+    card_tag_area_active: Cell<bool>,
     epoch: Cell<u64>,
     tags_scroll: gtk::ScrolledWindow,
     tags_width: Rc<Cell<i32>>,
@@ -200,6 +208,14 @@ impl Side {
         self.modes.sync_func_sensitivity();
         self.refresh_inspector_view();
         self.modes.sync_clear();
+    }
+
+    pub fn set_card_tag_area_active(&self, active: bool) {
+        if self.card_tag_area_active.replace(active) == active {
+            return;
+        }
+        let (targets, tags) = self.last_inspector.borrow().clone();
+        self.sync_attached(targets, &tags);
     }
 
     pub fn set_focused(&self, focused: bool) {
@@ -244,6 +260,42 @@ impl Side {
         if self.modes.is_grouped_mode() {
             self.show_lists();
         }
+    }
+
+    pub fn plan_expand_type_group(
+        &self,
+        tag_type: &TagType,
+    ) -> Option<(Vec<String>, Vec<String>)> {
+        if !self.modes.is_grouped_mode() {
+            return None;
+        }
+        let name = tag_type.as_str();
+        let top = self.grouped_default_top.borrow();
+        let in_default_top = if top.is_empty() {
+            self.grouped_types
+                .borrow()
+                .iter()
+                .take(DEFAULT_EXPANDED_TYPE_COUNT)
+                .any(|e| e.tag_type == *tag_type)
+        } else {
+            top.iter().any(|t| t == name)
+        };
+        ensure_type_group_expanded(
+            name,
+            in_default_top,
+            &self.manual_expanded_types.borrow(),
+            &self.manual_collapsed_types.borrow(),
+        )
+    }
+
+    pub fn set_type_overrides_deferred(
+        &self,
+        expanded: &[String],
+        collapsed: &[String],
+    ) {
+        let (exp, col) = normalize_side_type_overrides(expanded, collapsed);
+        *self.manual_expanded_types.borrow_mut() = exp;
+        *self.manual_collapsed_types.borrow_mut() = col;
     }
 
     pub fn current_func(&self) -> QueryFunc {
@@ -326,6 +378,11 @@ impl Side {
         self.show_lists();
         self.tag_ctrl.sync_styles();
         self.type_ctrl.sync_styles();
+    }
+
+    pub fn set_inspector_title(&self, title: Option<String>, can_edit: bool) {
+        self.inspector_title.replace(title);
+        self.can_edit_heading.set(can_edit);
     }
 
     pub fn show_inspector(

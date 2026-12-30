@@ -90,6 +90,23 @@ fn partition_type_name_decodes_plain_and_hive_escaped_names() {
     assert_eq!(partition_type_name(&other), None);
 }
 
+#[test]
+fn indexed_dirs_and_is_dir_indexed_reflect_sample_db_and_external_dir() {
+    use crate::test_support::TempHome;
+
+    let db = Db::with_samples().unwrap();
+    let dirs = db.indexed_dirs();
+    let photos = dirs
+        .iter()
+        .find(|p| p.file_name().and_then(|n| n.to_str()) == Some("photos"))
+        .expect("sample photos dir should be indexed");
+    assert!(db.is_dir_indexed(photos));
+    assert!(db.is_dir_indexed(&photos.join("not_created_yet")));
+
+    let outside = TempHome::new("db-outside-index");
+    assert!(!db.is_dir_indexed(&outside));
+}
+
 mod streams {
     use std::collections::VecDeque;
 
@@ -1953,5 +1970,225 @@ mod queries {
                 .collect::<Vec<_>>(),
             vec!["project:selector"]
         );
+
+        let low = ttfm::TypedTag::new("project", "p00");
+        let high = ttfm::TypedTag::new("project", "p09");
+        db.set_tag_ranks(&[(high.clone(), 50_000), (low.clone(), 40_000)])
+            .unwrap();
+        assert_eq!(db.tag_rank(&high), Some(50_000));
+        assert_eq!(db.tag_rank(&low), Some(40_000));
+        let reordered =
+            db.tags_for_type_page_with_seed(&proj_ty, &filter, 0, 2, None);
+        assert_eq!(reordered.entries, vec![high, low]);
+    }
+
+    #[test]
+    fn all_items_with_order_reuses_page_cache_without_extra_query() {
+        let db = Db::shared_samples();
+        let order = vec![Order::desc(SType::Rank)];
+        let page = db
+            .search(
+                "*:*",
+                SearchOptions {
+                    n: Some(PAGE_SIZE),
+                    offset: Some(0),
+                    order: order.clone(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(!page.results.is_empty());
+
+        db.reset_search_query_count();
+        let all = db.all_items_with_order("*:*", order).unwrap();
+        assert_eq!(db.search_query_count(), 0);
+        assert!(all.len() >= page.results.len());
+        assert_eq!(&all[..page.results.len()], page.results.as_slice());
+    }
+
+    #[test]
+    fn find_type_item_and_indexed_dirs_cache_results_until_invalidation() {
+        let db = Db::with_samples().unwrap();
+        let project = TagType::from("project");
+        let status = TagType::from("status");
+
+        db.reset_search_query_count();
+        let p1 = db.find_type_item(&project);
+        let s1 = db.find_type_item(&status);
+        assert!(p1.is_some());
+        assert!(s1.is_some());
+        assert_eq!(db.search_query_count(), 1);
+
+        let dirs1 = db.indexed_dirs();
+        let after_first = db.search_query_count();
+        assert!(!dirs1.is_empty());
+        let dirs2 = db.indexed_dirs();
+        assert_eq!(dirs2, dirs1);
+        assert_eq!(db.search_query_count(), after_first);
+
+        let extra_ty = TagType::from("cached_type_test");
+        assert!(db.create_type(&extra_ty).unwrap());
+        assert!(db.find_type_item(&extra_ty).is_some());
+    }
+
+    #[test]
+    fn ids_of_batches_multiple_paths_into_single_search_query() {
+        let db = Db::shared_samples();
+        let paths: Vec<std::path::PathBuf> = db
+            .items("item_kind:file")
+            .unwrap()
+            .into_iter()
+            .filter_map(|it| crate::domain::tags::item_path(&it))
+            .take(3)
+            .collect();
+        assert_eq!(paths.len(), 3);
+
+        db.reset_search_query_count();
+        let ids = db.ids_of(&paths).unwrap();
+        assert_eq!(ids.len(), 3);
+        assert_eq!(db.search_query_count(), 1);
+    }
+
+    #[test]
+    fn delete_library_tags_and_types_batch_multiple_targets() {
+        let db = Db::with_samples().unwrap();
+        let t1 = ttfm::TypedTag::new("project", "batch_a");
+        let t2 = ttfm::TypedTag::new("project", "batch_b");
+        let t3 = ttfm::TypedTag::new("project", "batch_c");
+        for t in [&t1, &t2, &t3] {
+            db.create_tag(t).unwrap();
+        }
+        db.edit_noconfirm(
+            "name:README.md",
+            Some("project:batch_a project:batch_b"),
+            QueryType::Tag,
+        )
+        .unwrap();
+        db.edit_noconfirm(
+            "name:design.md",
+            Some("project:batch_c"),
+            QueryType::Tag,
+        )
+        .unwrap();
+
+        db.reset_search_query_count();
+        let plan = db
+            .plan_delete_tags(&[t1.clone(), t2.clone(), t3.clone()])
+            .unwrap();
+        assert_eq!(plan.affected_items, 2);
+        assert_eq!(plan.stored_tag_defs, 3);
+        assert!(
+            db.search_query_count() <= 2,
+            "plan_delete_tags should batch queries, got {}",
+            db.search_query_count()
+        );
+
+        db.reset_write_query_count();
+        let res = db.delete_library_tags(&[t1, t2, t3]).unwrap();
+        assert_eq!(res.untagged_items, 3);
+        assert_eq!(res.deleted_defs, 3);
+        assert!(
+            db.write_query_count() <= 2,
+            "delete_library_tags should batch writes, got {}",
+            db.write_query_count()
+        );
+
+        let ty1 = TagType::from("batch_ty_1");
+        let ty2 = TagType::from("batch_ty_2");
+        db.create_type(&ty1).unwrap();
+        db.create_type(&ty2).unwrap();
+        db.create_tag(&ttfm::TypedTag::new("batch_ty_1", "v1"))
+            .unwrap();
+        db.create_tag(&ttfm::TypedTag::new("batch_ty_2", "v2"))
+            .unwrap();
+        db.edit_noconfirm(
+            "name:README.md",
+            Some("batch_ty_1:v1 batch_ty_2:v2"),
+            QueryType::Tag,
+        )
+        .unwrap();
+
+        db.reset_search_query_count();
+        let tplan = db.plan_delete_types(&[ty1.clone(), ty2.clone()]).unwrap();
+        assert_eq!(tplan.affected_items, 1);
+        assert_eq!(tplan.stored_tag_defs, 2);
+        assert_eq!(tplan.stored_type_defs, 2);
+        assert!(
+            db.search_query_count() <= 3,
+            "plan_delete_types should batch queries, got {}",
+            db.search_query_count()
+        );
+
+        db.reset_write_query_count();
+        let tres = db.delete_library_types(&[ty1, ty2]).unwrap();
+        assert_eq!(tres.untagged_items, 2);
+        assert_eq!(tres.deleted_defs, 4);
+        assert!(
+            db.write_query_count() <= 3,
+            "delete_library_types should batch writes, got {}",
+            db.write_query_count()
+        );
+    }
+
+    #[test]
+    fn rank_updates_bump_epoch_and_create_tag_avoids_extra_type_scan() {
+        let db = Db::with_samples().unwrap();
+        let project = TagType::from("project");
+        let e0 = db.epoch();
+        db.set_type_ranks(&[(project.clone(), 12_500)]).unwrap();
+        let e1 = db.epoch();
+        assert!(e1 > e0, "set_type_ranks must bump db.epoch()");
+
+        let tag = ttfm::TypedTag::new("project", "epoch_tag");
+        db.set_tag_ranks(&[(tag.clone(), 20_000)]).unwrap();
+        let e2 = db.epoch();
+        assert!(e2 > e1, "set_tag_ranks must bump db.epoch()");
+
+        // Creating a tag under an already-promoted custom type must not run
+        // a redundant `type:*` search after cache invalidation.
+        let _ = db.find_type_item(&project);
+        assert!(
+            db.type_rank(&project)
+                >= crate::domain::rank_adjust::CREATED_TYPE_RANK
+        );
+        db.reset_search_query_count();
+        let created = ttfm::TypedTag::new("project", "no_extra_type_scan");
+        assert!(db.create_tag(&created).unwrap());
+        assert_eq!(
+            db.search_query_count(),
+            0,
+            "create_tag on promoted custom type must not rescan type:*"
+        );
+    }
+
+    #[test]
+    fn set_tag_ranks_clears_tag_cache_for_existing_tag_reorder() {
+        let db = Db::with_samples().unwrap();
+        let alpha = ttfm::TypedTag::new("status", "alpha_cache");
+        let beta = ttfm::TypedTag::new("status", "beta_cache");
+        db.create_tag(&alpha).unwrap();
+        db.create_tag(&beta).unwrap();
+        db.set_tag_ranks(&[(alpha.clone(), 10_000), (beta.clone(), 9_000)])
+            .unwrap();
+
+        let filter = TagFilter::new("status", "_cache");
+        let before =
+            db.all_tag_page_with_seed(&filter, TagCursor::default(), None);
+        let before_pos_a =
+            before.entries.iter().position(|t| t == &alpha).unwrap();
+        let before_pos_b =
+            before.entries.iter().position(|t| t == &beta).unwrap();
+        assert!(before_pos_a < before_pos_b);
+
+        // Both tags already exist in tag_ranks; updating beta must still clear
+        // tag_cache so the new rank order is immediately visible.
+        db.set_tag_ranks(&[(beta.clone(), 12_000)]).unwrap();
+        let after =
+            db.all_tag_page_with_seed(&filter, TagCursor::default(), None);
+        let after_pos_a =
+            after.entries.iter().position(|t| t == &alpha).unwrap();
+        let after_pos_b =
+            after.entries.iter().position(|t| t == &beta).unwrap();
+        assert!(after_pos_b < after_pos_a);
     }
 }
