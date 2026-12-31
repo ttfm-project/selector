@@ -38,14 +38,30 @@
 }
 .stage-pinned {
     font-weight: bold;
-    border: 2px solid @theme_selected_bg_color;
-    background-color: alpha(@theme_selected_bg_color, 0.16);
-    padding: 2px 8px;
+    border: 1px solid @accent_color;
+    background-color: alpha(@accent_color, 0.10);
+    padding: 3px 9px;
     transition: border-color 1400ms ease-out, box-shadow 1400ms ease-out,
         background-color 1400ms ease-out, opacity 1400ms ease-out;
 }
 .stage-pinned:hover {
-    background-color: alpha(@theme_selected_bg_color, 0.24);
+    background-color: alpha(@accent_color, 0.16);
+}
+button.stage-shape-btn,
+button.stage-shape-btn.tag-chip,
+button.stage-shape-btn.stack-chip,
+button.stage-shape-btn.stage-temp,
+button.stage-shape-btn.stage-pinned,
+button.stage-shape-btn.stage-pinned:hover,
+button.stage-shape-btn.stage-rank-boost,
+button.stage-shape-btn.stage-rank-boost-stack {
+    padding: 0;
+    border: none;
+    background-color: transparent;
+    background-image: none;
+    box-shadow: none;
+    min-width: 0;
+    min-height: 0;
 }
 .stage-boost-pulsing {
     transition: border-color 140ms ease-out, box-shadow 140ms ease-out,
@@ -53,35 +69,34 @@
 }
 .stage-rank-boost {
     border-color: @accent_color;
-    background-color: alpha(@accent_color, 0.26);
-    box-shadow: 0 0 10px rgba(53, 132, 228, 0.85);
+    background-color: alpha(@accent_color, 0.16);
+    box-shadow: 0 0 8px alpha(@accent_color, 0.55);
     opacity: 1.0;
 }
 .stage-rank-boost-stack {
-    border-color: #62a0ea;
-    background-color: alpha(@accent_color, 0.42);
-    box-shadow:
-        0 0 16px rgba(53, 132, 228, 0.98),
-        0 0 28px rgba(53, 132, 228, 0.58);
+    border-color: @accent_color;
+    background-color: alpha(@accent_color, 0.24);
+    box-shadow: 0 0 12px alpha(@accent_color, 0.65);
     opacity: 1.0;
 }
 .stage-item-drop-target:drop(active) {
-    outline: 2px dashed @accent_color;
-    outline-offset: -2px;
-    background-color: rgba(53, 132, 228, 0.16);
+    outline: 1px dashed @accent_color;
+    outline-offset: -1px;
+    background-color: alpha(@accent_color, 0.10);
 }
-.stage-pane.stage-hover-muted .tag-chip:hover {
-    background-color: alpha(@theme_selected_bg_color, 0.10);
-}
+.stage-pane.stage-hover-muted .tag-chip:hover,
 .stage-pane.stage-hover-muted .stack-chip:hover {
-    background-color: alpha(@theme_selected_bg_color, 0.12);
+    background-color: transparent;
 }
 .stage-pane.stage-hover-muted .stage-pinned:hover {
-    background-color: alpha(@theme_selected_bg_color, 0.16);
+    background-color: alpha(@accent_color, 0.10);
+}
+.stage-pane.stage-hover-muted .stage-shape-btn.stage-pinned:hover {
+    background-color: transparent;
 }
 .stage-search-box {
     background-color: @surface_input;
-    border: 1px solid alpha(currentColor, 0.28);
+    border: 1px solid alpha(currentColor, 0.24);
     border-radius: 6px;
     padding: 0 6px;
     min-height: 28px;

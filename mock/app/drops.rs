@@ -608,6 +608,35 @@ impl App {
                 self.bar.reset_join_operator();
                 Ok(())
             }
+            DropAction::InsertQueryOperands {
+                index,
+                operands,
+                consume_func,
+            } => {
+                let op = self.bar.drop_join_operator();
+                let tokens = self.query.blocks();
+                let next = crate::query_bar::insert_operands_at(
+                    &tokens, index, op, &operands,
+                );
+                self.set_query(&next)?;
+                self.bar.reset_join_operator();
+                if consume_func {
+                    self.side.consume_func_oneshot();
+                }
+                Ok(())
+            }
+            DropAction::InsertQueryIds { index, ids } => {
+                let op = self.bar.drop_join_operator();
+                let tokens = self.query.blocks();
+                let operands: Vec<String> =
+                    ids.iter().map(|id| id_query(&[*id])).collect();
+                let next = crate::query_bar::insert_operands_at(
+                    &tokens, index, op, &operands,
+                );
+                self.set_query(&next)?;
+                self.bar.reset_join_operator();
+                Ok(())
+            }
             DropAction::ApplyFuncToBlock { index, func } => {
                 let tokens = self.query.blocks();
                 if let Some(next) = apply_func_to_block(&tokens, index, func) {

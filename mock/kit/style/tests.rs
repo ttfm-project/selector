@@ -29,6 +29,12 @@ fn assert_css_parses() {
     let provider = CssProvider::new();
     provider.connect_parsing_error(handler);
     provider.load_from_string(MOCK_CSS);
+    let theme_dir = super::theme_dir();
+    for file in ["gtk.css", "gtk-dark.css"] {
+        let p = CssProvider::new();
+        p.connect_parsing_error(error_handler(errors.clone()));
+        p.load_from_path(&theme_dir.join(file));
+    }
     let found = errors.borrow();
     let empty = found.is_empty();
     assert!(empty, "{found:?}");
@@ -79,7 +85,7 @@ fn mock_css_parses_cleanly_and_styles_left_pane_header_bar() {
     assert!(app_row.contains("transparent"), "{app_row}");
     let def_row = rule_body(MOCK_CSS, ".focus-open-app-row-default");
     assert!(def_row.contains("border:"), "{def_row}");
-    assert!(def_row.contains("alpha(white, 0.14)"), "{def_row}");
+    assert!(def_row.contains("alpha(currentColor, 0.14)"), "{def_row}");
     assert!(!def_row.contains("background-color"), "{def_row}");
     assert!(!def_row.contains("@accent_color"), "{def_row}");
     let app_hover = rule_body(MOCK_CSS, "button.focus-open-app-btn:hover");
@@ -95,17 +101,10 @@ fn mock_css_parses_cleanly_and_styles_left_pane_header_bar() {
         ".ttql-input-box.ttql-bar-error,\n\
          .ttql-input-box.ttql-bar-error:focus-within",
     );
-    assert!(bar_err.contains("2px solid @danger_color"), "{bar_err}");
-    assert!(bar_err.contains("padding: 1px 5px"), "{bar_err}");
+    assert!(bar_err.contains("1px solid @danger_color"), "{bar_err}");
 
-    let query_err = rule_body(
-        MOCK_CSS,
-        ".query-chip.tag-chip-error > button,\n\
-         .query-chip.tag-chip.tag-chip-error:hover > button,\n\
-         .query-chip.op-chip.tag-chip-error:hover > button",
-    );
-    assert!(query_err.contains("2px solid @danger_color"), "{query_err}");
-    assert!(query_err.contains("padding: 4px 10px"), "{query_err}");
+    let query_err = rule_body(MOCK_CSS, ".query-chip.tag-chip-error > button");
+    assert!(query_err.contains("1px solid @danger_color"), "{query_err}");
 
     let base = rule_body(MOCK_CSS, "button.left-pane-header");
     let no_border = base.contains("border: none");
@@ -131,18 +130,18 @@ fn mock_css_parses_cleanly_and_styles_left_pane_header_bar() {
     assert!(MOCK_CSS.contains(".left-pane-header-arrow"));
     let arrow_hover =
         rule_body(MOCK_CSS, "button.left-pane-header-arrow:hover");
-    assert!(arrow_hover.contains("color: #ffffff"));
+    assert!(arrow_hover.contains("color: @theme_fg_color"));
     assert!(arrow_hover.contains("opacity: 1"));
     assert!(MOCK_CSS.contains(".left-pane-header-entry"));
     assert!(!MOCK_CSS.contains(".left-pane-sep-near"));
     assert!(MOCK_CSS.contains(".tag-chip-selected"));
     let tag_chip = rule_body(MOCK_CSS, ".tag-chip");
     assert!(
-        tag_chip.contains("alpha(@theme_selected_bg_color, 0.10)"),
+        tag_chip.contains("background-color: transparent"),
         "{tag_chip}"
     );
     assert!(
-        tag_chip.contains("alpha(@theme_selected_bg_color, 0.45)"),
+        tag_chip.contains("1px solid alpha(currentColor, 0.34)"),
         "{tag_chip}"
     );
     let unremovable = rule_body(MOCK_CSS, ".tag-chip-unremovable");
@@ -152,27 +151,27 @@ fn mock_css_parses_cleanly_and_styles_left_pane_header_bar() {
     );
     let tag_selected = rule_body(MOCK_CSS, ".tag-chip-selected");
     assert!(
-        tag_selected.contains("2px solid @theme_selected_bg_color"),
+        tag_selected.contains("1px solid @accent_color"),
         "{tag_selected}"
     );
     assert!(
-        tag_selected.contains("alpha(@theme_selected_bg_color, 0.16)"),
+        tag_selected.contains("background-color: transparent"),
         "{tag_selected}"
     );
     let tag_sel_hover = rule_body(MOCK_CSS, ".tag-chip-selected:hover");
     assert!(
-        tag_sel_hover.contains("alpha(@theme_selected_bg_color, 0.42)"),
+        tag_sel_hover.contains("alpha(@accent_color, 0.10)"),
         "{tag_sel_hover}"
     );
     let tag_exact = rule_body(MOCK_CSS, ".tag-chip-exact");
-    assert!(tag_exact.contains("padding: 2px 8px"), "{tag_exact}");
+    assert!(tag_exact.contains("padding: 3px 9px"), "{tag_exact}");
     assert!(tag_exact.contains("font-weight: bold"), "{tag_exact}");
     assert!(
-        tag_exact.contains("alpha(@warning_color, 0.10)"),
+        tag_exact.contains("alpha(@warning_color, 0.11)"),
         "{tag_exact}"
     );
     assert!(
-        tag_exact.contains("2px solid alpha(@warning_color, 0.85)"),
+        tag_exact.contains("1px solid alpha(@warning_color, 0.85)"),
         "{tag_exact}"
     );
     let indirect_hover =
@@ -180,26 +179,26 @@ fn mock_css_parses_cleanly_and_styles_left_pane_header_bar() {
     assert!(indirect_hover.contains("opacity: 0.78"), "{indirect_hover}");
     let cut_frame = rule_body(MOCK_CSS, ".cut-types-frame");
     assert!(
-        cut_frame.contains("2px dashed alpha(@warning_color, 0.70)"),
+        cut_frame.contains("1px dashed alpha(@warning_color, 0.70)"),
         "{cut_frame}"
     );
     let query_and = rule_body(MOCK_CSS, ".tag-chip-query-and");
     assert!(
-        query_and.contains("1px dashed rgba(104, 158, 132, 0.55)"),
+        query_and.contains("1px dashed rgba(104, 158, 132, 0.75)"),
         "{query_and}"
     );
     assert!(
-        query_and.contains("rgba(104, 158, 132, 0.08)"),
+        query_and.contains("rgba(104, 158, 132, 0.12)"),
         "{query_and}"
     );
     assert!(!query_and.contains("46, 194, 126"), "{query_and}");
     let query_not = rule_body(MOCK_CSS, ".tag-chip-query-not");
     assert!(
-        query_not.contains("1px dotted rgba(176, 104, 108, 0.55)"),
+        query_not.contains("1px dotted rgba(176, 104, 108, 0.75)"),
         "{query_not}"
     );
     assert!(
-        query_not.contains("rgba(176, 104, 108, 0.07)"),
+        query_not.contains("rgba(176, 104, 108, 0.11)"),
         "{query_not}"
     );
     assert!(!query_not.contains("224, 27, 36"), "{query_not}");
@@ -233,7 +232,7 @@ fn mock_css_parses_cleanly_and_styles_left_pane_header_bar() {
     assert!(boost.contains("opacity: 1.0"), "{boost}");
     assert!(boost.contains("background-color:"), "{boost}");
     let stack_boost = rule_body(MOCK_CSS, ".stage-rank-boost-stack");
-    assert!(stack_boost.contains("0 0 28px"), "{stack_boost}");
+    assert!(stack_boost.contains("0 0 12px"), "{stack_boost}");
     assert!(MOCK_CSS.contains(".stage-boost-pulsing"));
     let boost_pos = MOCK_CSS.find(".stage-rank-boost").unwrap();
     let pinned_pos = MOCK_CSS.find(".stage-pinned {").unwrap();
@@ -243,33 +242,24 @@ fn mock_css_parses_cleanly_and_styles_left_pane_header_bar() {
     let pinned = rule_body(MOCK_CSS, ".stage-pinned");
     assert!(pinned.contains("font-weight: bold"), "{pinned}");
     assert!(
-        pinned.contains("border: 2px solid @theme_selected_bg_color"),
+        pinned.contains("border: 1px solid @accent_color"),
         "{pinned}"
     );
-    assert!(
-        pinned.contains("alpha(@theme_selected_bg_color, 0.16)"),
-        "{pinned}"
-    );
+    assert!(pinned.contains("alpha(@accent_color, 0.10)"), "{pinned}");
     assert!(pinned.contains("transition:"), "{pinned}");
     assert!(MOCK_CSS.contains(".stage-pinned:hover"));
-    let muted_tag =
-        rule_body(MOCK_CSS, ".stage-pane.stage-hover-muted .tag-chip:hover");
-    assert!(
-        muted_tag.contains("alpha(@theme_selected_bg_color, 0.10)"),
-        "{muted_tag}"
+    let muted_tag = rule_body(
+        MOCK_CSS,
+        ".stage-pane.stage-hover-muted .tag-chip:hover,\n\
+         .stage-pane.stage-hover-muted .stack-chip:hover",
     );
-    let muted_stack =
-        rule_body(MOCK_CSS, ".stage-pane.stage-hover-muted .stack-chip:hover");
-    assert!(
-        muted_stack.contains("alpha(@theme_selected_bg_color, 0.12)"),
-        "{muted_stack}"
-    );
+    assert!(muted_tag.contains("transparent"), "{muted_tag}");
     let muted_pin = rule_body(
         MOCK_CSS,
         ".stage-pane.stage-hover-muted .stage-pinned:hover",
     );
     assert!(
-        muted_pin.contains("alpha(@theme_selected_bg_color, 0.16)"),
+        muted_pin.contains("alpha(@accent_color, 0.10)"),
         "{muted_pin}"
     );
     assert!(MOCK_CSS.contains(".stage-section-label"));
@@ -284,7 +274,7 @@ fn mock_css_parses_cleanly_and_styles_left_pane_header_bar() {
     assert!(!MOCK_CSS.contains("item-highlight"));
     assert!(!MOCK_CSS.contains(".floating-action-pill"));
     let selected_frame = rule_body(MOCK_CSS, ".selected-tags-frame");
-    assert!(selected_frame.contains("2px dashed"), "{selected_frame}");
+    assert!(selected_frame.contains("1px dashed"), "{selected_frame}");
     assert!(
         !selected_frame.contains("background-color:"),
         "{selected_frame}"
@@ -328,7 +318,7 @@ fn mock_css_parses_cleanly_and_styles_left_pane_header_bar() {
         "{finder_pinned}"
     );
     let filter_frame = rule_body(MOCK_CSS, ".filter-results-frame");
-    assert!(filter_frame.contains("2px dashed"), "{filter_frame}");
+    assert!(filter_frame.contains("1px dashed"), "{filter_frame}");
     assert!(MOCK_CSS.contains(".filter-results-heading"));
     assert!(MOCK_CSS.contains(".focus-props"));
     let badge = rule_body(MOCK_CSS, ".focus-prop-badge");
@@ -356,7 +346,7 @@ fn mock_css_parses_cleanly_and_styles_left_pane_header_bar() {
     let type_scissors =
         rule_body(MOCK_CSS, ".side-type-toggle.side-type-scissors");
     assert!(
-        type_scissors.contains("alpha(@warning_color, 0.16)"),
+        type_scissors.contains("alpha(@warning_color, 0.12)"),
         "{type_scissors}"
     );
     assert!(MOCK_CSS.contains(".side-click-mode"));
@@ -365,7 +355,7 @@ fn mock_css_parses_cleanly_and_styles_left_pane_header_bar() {
     assert!(click_mode.contains("min-width: 24px;"), "{click_mode}");
     assert!(click_mode.contains("padding: 2px 5px;"), "{click_mode}");
     let click_or = rule_body(MOCK_CSS, ".side-click-mode.click-mode-or");
-    assert!(click_or.contains("@theme_selected_bg_color"), "{click_or}");
+    assert!(click_or.contains("@accent_color"), "{click_or}");
     let click_and = rule_body(MOCK_CSS, ".side-click-mode.click-mode-and");
     assert!(click_and.contains("104, 158, 132"), "{click_and}");
     assert!(MOCK_CSS.contains(".side-click-mode.click-mode-diff"));
@@ -389,23 +379,23 @@ fn mock_css_parses_cleanly_and_styles_left_pane_header_bar() {
     assert!(inline_fields.contains("min-width: 0;"), "{inline_fields}");
     let trash_ready =
         rule_body(MOCK_CSS, ".side-trash-button.trash-drop-ready");
-    assert!(trash_ready.contains("color: #f66151"), "{trash_ready}");
+    assert!(trash_ready.contains("@danger_color"), "{trash_ready}");
     assert!(
-        trash_ready.contains("rgba(224, 27, 36, 0.10)"),
+        trash_ready.contains("alpha(@danger_color, 0.10)"),
         "{trash_ready}"
     );
     assert!(
-        trash_ready.contains("rgba(224, 27, 36, 0.55)"),
+        trash_ready.contains("alpha(@danger_color, 0.60)"),
         "{trash_ready}"
     );
     let trash_hover =
         rule_body(MOCK_CSS, ".side-trash-button.trash-drop-ready:drop(active)");
     assert!(
-        trash_hover.contains("2px solid @danger_color"),
+        trash_hover.contains("1px solid @danger_color"),
         "{trash_hover}"
     );
     assert!(
-        trash_hover.contains("rgba(224, 27, 36, 0.24)"),
+        trash_hover.contains("alpha(@danger_color, 0.18)"),
         "{trash_hover}"
     );
     let trash_forbid = rule_body(
@@ -415,16 +405,16 @@ fn mock_css_parses_cleanly_and_styles_left_pane_header_bar() {
     assert!(trash_forbid.contains("opacity: 0.32"), "{trash_forbid}");
     let forbid_icon = rule_body(MOCK_CSS, ".trash-forbidden-icon");
     assert!(
-        forbid_icon.contains("rgba(255, 255, 255, 0.90)"),
+        forbid_icon.contains("alpha(currentColor, 0.90)"),
         "{forbid_icon}"
     );
     let preview_bar = rule_body(MOCK_CSS, ".delete-preview-bar");
     assert!(
-        preview_bar.contains("rgba(224, 27, 36, 0.70)"),
+        preview_bar.contains("alpha(@danger_color, 0.72)"),
         "{preview_bar}"
     );
     assert!(
-        preview_bar.contains("rgba(224, 27, 36, 0.12)"),
+        preview_bar.contains("alpha(@danger_color, 0.10)"),
         "{preview_bar}"
     );
     let trash_card = rule_body(
@@ -432,17 +422,20 @@ fn mock_css_parses_cleanly_and_styles_left_pane_header_bar() {
         ".trash-mode .items-grid > child:selected .item-card",
     );
     assert!(
-        trash_card.contains("2px solid @danger_color"),
+        trash_card.contains("1px solid @danger_color"),
         "{trash_card}"
     );
     assert!(!trash_card.contains("padding:"), "{trash_card}");
     assert!(
-        trash_card.contains("rgba(224, 27, 36, 0.16)"),
+        trash_card.contains("alpha(@danger_color, 0.11)"),
         "{trash_card}"
     );
     let trash_row =
         rule_body(MOCK_CSS, ".trash-mode columnview > listview > row:selected");
-    assert!(trash_row.contains("rgba(224, 27, 36, 0.16)"), "{trash_row}");
+    assert!(
+        trash_row.contains("alpha(@danger_color, 0.11)"),
+        "{trash_row}"
+    );
     let cb = rule_body(MOCK_CSS, ".trash-checkbox");
     assert!(cb.contains("min-width: 18px"), "{cb}");
     assert!(cb.contains("min-height: 18px"), "{cb}");
@@ -511,28 +504,11 @@ fn mock_css_parses_cleanly_and_styles_left_pane_header_bar() {
     assert!(grid_card.contains("margin: 10px"), "{grid_card}");
     let card_selected =
         rule_body(MOCK_CSS, ".items-grid > child:selected .item-card");
-    assert!(card_selected.contains("padding: 9px"), "{card_selected}");
-    let sel_small = rule_body(
-        MOCK_CSS,
-        ".items-grid > child:selected .item-card.item-card-icon-small",
-    );
     assert!(
-        sel_small.contains("padding: 19px 5px 7px 5px"),
-        "{sel_small}"
+        card_selected.contains("1px solid @accent_color"),
+        "{card_selected}"
     );
-    let sel_med = rule_body(
-        MOCK_CSS,
-        ".items-grid > child:selected .item-card.item-card-icon-medium",
-    );
-    assert!(sel_med.contains("padding: 25px 7px 7px 7px"), "{sel_med}");
-    let sel_large = rule_body(
-        MOCK_CSS,
-        ".items-grid > child:selected .item-card.item-card-icon-large",
-    );
-    assert!(
-        sel_large.contains("padding: 25px 9px 9px 9px"),
-        "{sel_large}"
-    );
+    assert!(!card_selected.contains("padding:"), "{card_selected}");
     assert!(MOCK_CSS.contains(".origin-id-num-user"));
     assert!(MOCK_CSS.contains(".origin-id-num-plugin"));
     assert!(MOCK_CSS.contains(".origin-id-num-builtin"));
@@ -649,7 +625,10 @@ fn mock_css_parses_cleanly_and_styles_left_pane_header_bar() {
         toggle_hover.contains("background-color: transparent"),
         "{toggle_hover}"
     );
-    assert!(toggle_hover.contains("color: #ffffff"), "{toggle_hover}");
+    assert!(
+        toggle_hover.contains("color: @theme_fg_color"),
+        "{toggle_hover}"
+    );
     let collapsed_toggle = rule_body(
         MOCK_CSS,
         ".items-view-menu.items-view-menu-collapsed\n\
@@ -674,7 +653,7 @@ fn mock_css_parses_cleanly_and_styles_left_pane_header_bar() {
     let slider_hl =
         rule_body(MOCK_CSS, ".items-view-menu scale > trough > highlight");
     assert!(
-        slider_hl.contains("rgba(255, 255, 255, 0.68)"),
+        slider_hl.contains("alpha(currentColor, 0.52)"),
         "{slider_hl}"
     );
     let short_mark = rule_body(
@@ -702,7 +681,7 @@ fn mock_css_parses_cleanly_and_styles_left_pane_header_bar() {
         "{slider_knob}"
     );
     assert!(
-        slider_knob.contains("background-color: #f4f6f8"),
+        slider_knob.contains("background-color: @surface_elevated"),
         "{slider_knob}"
     );
     let card_divider = rule_body(MOCK_CSS, ".card-tag-divider");
@@ -723,7 +702,7 @@ fn mock_css_parses_cleanly_and_styles_left_pane_header_bar() {
     let card_tag_hover = rule_body(MOCK_CSS, ".card-tag-icon:hover");
     assert!(card_tag_hover.contains("opacity: 1.0"), "{card_tag_hover}");
     assert!(
-        card_tag_hover.contains("color: #ffffff"),
+        card_tag_hover.contains("color: @theme_fg_color"),
         "{card_tag_hover}"
     );
     assert!(
@@ -763,13 +742,9 @@ fn mock_css_parses_cleanly_and_styles_left_pane_header_bar() {
     );
     assert!(col_btn.contains("margin: 0"), "{col_btn}");
     assert!(MOCK_CSS.contains("button.list-columns-header-btn:hover"));
-    let row_hover =
-        rule_body(MOCK_CSS, "columnview > listview > row:not(:selected):hover");
     assert!(
-        row_hover.contains("background-color: transparent"),
-        "{row_hover}"
+        !MOCK_CSS.contains("columnview > listview > row:not(:selected):hover")
     );
-    assert!(row_hover.contains("background-image: none"), "{row_hover}");
     assert!(MOCK_CSS.contains(".item-media-row"));
     let list_media_handle =
         rule_body(MOCK_CSS, ".item-media-row.item-drag-handle");

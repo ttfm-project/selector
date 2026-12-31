@@ -11,12 +11,14 @@ use super::model::{
     cloud_font_size_px, hit_test_cloud_groups, hit_test_vertical_groups,
     FocusTagItem, FocusTagViewMode, GroupBound,
 };
-use super::{build_cloud_label_box, disable_label_hyphens, FocusTagAreaInner};
+use super::{disable_label_hyphens, FocusTagAreaInner};
 use crate::app::Msg;
 use crate::domain::dnd::{Origin, Payload};
 use crate::domain::tags::{format_tag_display, format_tag_label, is_editable};
 use crate::kit::dnd;
 use crate::kit::identicon::label_identicon_widget;
+use crate::kit::style;
+use crate::kit::tag_shape::{TagShape, TagShapeKind};
 use crate::kit::wrap_box::WrapBox;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,7 +71,16 @@ fn collect_group_bounds(
         if entry.in_stowed != in_stowed {
             continue;
         }
-        let Some(w) = entry.widget.upgrade() else {
+        let target_w: Option<gtk::Widget> = if entry.in_multi {
+            entry
+                .shape
+                .upgrade()
+                .map(|s| s.upcast())
+                .or_else(|| entry.widget.upgrade().map(|w| w.upcast()))
+        } else {
+            entry.widget.upgrade().map(|w| w.upcast())
+        };
+        let Some(w) = target_w else {
             continue;
         };
         let Some(b) = w.compute_bounds(&content) else {
@@ -208,6 +219,12 @@ pub(super) fn clear_drag_guides(inner: &FocusTagAreaInner) {
                 w.remove_css_class("fc-row-type-peer");
                 w.remove_css_class("fc-cloud-item-peer");
             }
+            if entry.in_multi {
+                if let Some(sh) = entry.shape.upgrade() {
+                    sh.remove_css_class("fc-drag-origin");
+                    sh.remove_css_class("fc-row-type-peer");
+                }
+            }
         }
     }
     inner.drag_bounds_main.borrow_mut().clear();
@@ -250,7 +267,16 @@ pub(super) fn apply_drag_guides(inner: &FocusTagAreaInner, payload: &Payload) {
         if entry.item.tag_type != ty_name {
             continue;
         }
-        let Some(w) = entry.widget.upgrade() else {
+        let target_w: Option<gtk::Widget> = if entry.in_multi {
+            entry
+                .shape
+                .upgrade()
+                .map(|s| s.upcast())
+                .or_else(|| entry.widget.upgrade().map(|w| w.upcast()))
+        } else {
+            entry.widget.upgrade().map(|w| w.upcast())
+        };
+        let Some(w) = target_w else {
             continue;
         };
         if entry.in_stowed == in_stowed {
@@ -260,6 +286,12 @@ pub(super) fn apply_drag_guides(inner: &FocusTagAreaInner, payload: &Payload) {
             } else {
                 "fc-row-type-peer"
             });
+            if entry.in_multi {
+                if let Some(sh) = entry.shape.upgrade() {
+                    sh.add_css_class("fc-drag-origin");
+                    sh.add_css_class("fc-row-type-peer");
+                }
+            }
         }
     }
     if in_stowed {
@@ -355,10 +387,25 @@ fn build_ghost_row(
     row.set_widget_name("fc-drop-ghost");
     row.add_css_class("fc-drop-ghost");
     row.set_can_target(false);
+    let pal = style::tag_palette();
     match mode {
         FocusTagViewMode::TagCloud => {
             row.add_css_class("fc-cloud-item");
-            row.append(&build_cloud_label_box(item, cloud_sz, cloud_t, None));
+            let base_h = (cloud_sz * 1.9).clamp(20.0, 34.0);
+            let sh = TagShape::new(TagShapeKind::Tag, base_h);
+            sh.set_style(pal.ghost());
+            let _ = cloud_t;
+            let ty = gtk::Label::new(Some(&item.tag_type));
+            ty.add_css_class("tag-shape-type");
+            sh.set_type_child(Some(&ty));
+            if item.tag_type == "file_id" {
+                sh.set_label_child(Some(&label_identicon_widget(&item.label)));
+            } else {
+                let lbl = gtk::Label::new(Some(&item.display_label));
+                lbl.add_css_class("tag-shape-label");
+                sh.set_label_child(Some(&lbl));
+            }
+            row.append(&sh);
         }
         FocusTagViewMode::TagList => {
             row.add_css_class("fc-list-row");
@@ -366,39 +413,38 @@ fn build_ghost_row(
                 row.add_css_class("fc-list-row-cont");
             }
             row.set_hexpand(true);
+            let sh = TagShape::new(TagShapeKind::Tag, 25.0);
+            sh.add_css_class("tag-shape-md");
+            sh.set_style(pal.ghost());
+            sh.set_type_min_width(type_col_w);
+            sh.set_type_align(gtk::Align::Start);
+            sh.set_hexpand(true);
+            sh.set_halign(gtk::Align::Fill);
             let ty_text = if is_cont { "" } else { item.tag_type.as_str() };
             let ty_lbl = gtk::Label::new(Some(ty_text));
             ty_lbl.add_css_class("fc-row-type-col");
+            ty_lbl.add_css_class("tag-shape-type");
             ty_lbl.set_xalign(0.0);
-            ty_lbl.set_halign(gtk::Align::Start);
-            ty_lbl.set_valign(gtk::Align::Start);
+            ty_lbl.set_halign(gtk::Align::Fill);
             disable_label_hyphens(&ty_lbl);
             ty_lbl.set_wrap(true);
             ty_lbl.set_wrap_mode(pango::WrapMode::WordChar);
-            ty_lbl.set_size_request(type_col_w, -1);
             ty_lbl.set_max_width_chars(1);
-            let colon = gtk::Label::new(Some(":"));
-            colon.add_css_class("fc-row-type-colon");
-            colon.set_margin_start(7);
-            colon.set_margin_end(8);
-            colon.set_valign(gtk::Align::Start);
-            if is_cont {
-                colon.set_opacity(0.0);
-            }
-            row.append(&ty_lbl);
-            row.append(&colon);
+            sh.set_type_child(Some(&ty_lbl));
             if item.tag_type == "file_id" {
-                row.append(&label_identicon_widget(&item.label));
+                sh.set_label_child(Some(&label_identicon_widget(&item.label)));
             } else {
                 let lbl = gtk::Label::new(Some(&item.display_label));
                 lbl.add_css_class("fc-row-label-col");
+                lbl.add_css_class("tag-shape-label");
                 lbl.set_hexpand(true);
                 disable_label_hyphens(&lbl);
                 lbl.set_wrap(true);
                 lbl.set_wrap_mode(pango::WrapMode::WordChar);
                 lbl.set_xalign(0.0);
-                row.append(&lbl);
+                sh.set_label_child(Some(&lbl));
             }
+            row.append(&sh);
         }
         FocusTagViewMode::LabelList => {
             row.add_css_class("fc-list-row");
@@ -406,20 +452,86 @@ fn build_ghost_row(
                 row.add_css_class("fc-list-row-cont");
             }
             row.set_hexpand(true);
+            let sh = TagShape::new(TagShapeKind::Label, 25.0);
+            sh.add_css_class("tag-shape-md");
+            sh.set_style(pal.ghost());
+            sh.set_hexpand(true);
+            sh.set_halign(gtk::Align::Fill);
             if item.tag_type == "file_id" {
-                row.append(&label_identicon_widget(&item.label));
+                sh.set_single_child(Some(&label_identicon_widget(&item.label)));
             } else {
                 let lbl = gtk::Label::new(Some(&item.display_label));
                 lbl.add_css_class("fc-row-label-col");
+                lbl.add_css_class("tag-shape-label");
                 lbl.set_hexpand(true);
                 disable_label_hyphens(&lbl);
                 lbl.set_wrap(true);
                 lbl.set_wrap_mode(pango::WrapMode::WordChar);
                 lbl.set_xalign(0.0);
-                row.append(&lbl);
+                sh.set_single_child(Some(&lbl));
             }
+            row.append(&sh);
         }
     }
+    row
+}
+
+fn build_multi_label_ghost_row(
+    items: &[FocusTagItem],
+    type_col_w: i32,
+) -> gtk::Box {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    row.set_widget_name("fc-drop-ghost");
+    row.add_css_class("fc-drop-ghost");
+    row.add_css_class("fc-list-row");
+    row.set_can_target(false);
+    row.set_hexpand(true);
+    let pal = style::tag_palette();
+    let sh = TagShape::new(TagShapeKind::MultiLabelTag, 25.0);
+    sh.add_css_class("tag-shape-md");
+    sh.set_style(pal.ghost());
+    sh.set_type_min_width(type_col_w);
+    sh.set_type_align(gtk::Align::Start);
+    sh.set_hexpand(true);
+    sh.set_halign(gtk::Align::Fill);
+    let ty_lbl = gtk::Label::new(Some(items[0].tag_type.as_str()));
+    ty_lbl.add_css_class("fc-row-type-col");
+    ty_lbl.add_css_class("tag-shape-type");
+    ty_lbl.set_xalign(0.0);
+    ty_lbl.set_halign(gtk::Align::Fill);
+    disable_label_hyphens(&ty_lbl);
+    ty_lbl.set_wrap(true);
+    ty_lbl.set_wrap_mode(pango::WrapMode::WordChar);
+    ty_lbl.set_max_width_chars(1);
+    sh.set_type_child(Some(&ty_lbl));
+    let mut label_widgets: Vec<gtk::Widget> = Vec::with_capacity(items.len());
+    for item in items {
+        let slot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        slot.add_css_class("fc-multi-label-slot");
+        slot.set_hexpand(true);
+        slot.set_vexpand(true);
+        slot.set_valign(gtk::Align::Fill);
+        let inner = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        inner.set_valign(gtk::Align::Center);
+        inner.set_hexpand(true);
+        if item.tag_type == "file_id" {
+            inner.append(&label_identicon_widget(&item.label));
+        } else {
+            let lbl = gtk::Label::new(Some(&item.display_label));
+            lbl.add_css_class("fc-row-label-col");
+            lbl.add_css_class("tag-shape-label");
+            lbl.set_hexpand(true);
+            disable_label_hyphens(&lbl);
+            lbl.set_wrap(true);
+            lbl.set_wrap_mode(pango::WrapMode::WordChar);
+            lbl.set_xalign(0.0);
+            inner.append(&lbl);
+        }
+        slot.append(&inner);
+        label_widgets.push(slot.upcast());
+    }
+    sh.set_label_children(label_widgets);
+    row.append(&sh);
     row
 }
 
@@ -525,31 +637,47 @@ fn update_ghost_preview(
     } else {
         0.5
     };
-    let anchor = refs
+    let anchor: Option<gtk::Widget> = refs
         .tag_widgets
         .borrow()
         .iter()
         .find(|e| e.in_stowed == in_stowed && e.group_idx == insert_before)
-        .and_then(|e| e.widget.upgrade());
+        .and_then(|e| {
+            if e.in_multi {
+                e.shape.upgrade().and_then(|sh| sh.parent())
+            } else {
+                e.widget.upgrade().map(|w| w.upcast())
+            }
+        });
     let mut created = Vec::new();
     if let Ok(list_box) = container.clone().downcast::<gtk::Box>() {
         let mut prev = anchor.as_ref().and_then(|w| w.prev_sibling());
-        for (idx, item) in ghost_items.iter().enumerate() {
-            let g = build_ghost_row(
-                item,
-                view_mode,
-                idx > 0,
-                type_col_w,
-                cloud_sz,
-                cloud_t,
-            );
+        if view_mode == FocusTagViewMode::TagList && ghost_items.len() >= 2 {
+            let g = build_multi_label_ghost_row(&ghost_items, type_col_w);
             if anchor.is_some() {
                 list_box.insert_child_after(&g, prev.as_ref());
             } else {
                 list_box.append(&g);
             }
-            prev = Some(g.clone().upcast());
             created.push(g.upcast::<gtk::Widget>().downgrade());
+        } else {
+            for (idx, item) in ghost_items.iter().enumerate() {
+                let g = build_ghost_row(
+                    item,
+                    view_mode,
+                    idx > 0,
+                    type_col_w,
+                    cloud_sz,
+                    cloud_t,
+                );
+                if anchor.is_some() {
+                    list_box.insert_child_after(&g, prev.as_ref());
+                } else {
+                    list_box.append(&g);
+                }
+                prev = Some(g.clone().upcast());
+                created.push(g.upcast::<gtk::Widget>().downgrade());
+            }
         }
     } else if let Ok(wrap) = container.downcast::<WrapBox>() {
         let anchor_ref = anchor.as_ref().map(|w| w.upcast_ref::<gtk::Widget>());

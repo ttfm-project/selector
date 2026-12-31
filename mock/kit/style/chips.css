@@ -1,15 +1,15 @@
 .tag-chip {
     padding: 3px 9px;
     border-radius: 999px;
-    background-color: alpha(@theme_selected_bg_color, 0.10);
-    border: 1px solid alpha(@theme_selected_bg_color, 0.45);
+    background-color: transparent;
+    border: 1px solid alpha(currentColor, 0.34);
     font-size: 13px;
 }
 .tag-chip-wrap {
     border-radius: 12px;
 }
 .tag-chip:hover {
-    background-color: alpha(@theme_selected_bg_color, 0.18);
+    background-color: alpha(currentColor, 0.08);
 }
 .tag-chip-unremovable {
     border-color: rgba(120, 120, 120, 0.50);
@@ -17,70 +17,106 @@
 .stack-chip {
     padding: 3px 9px;
     border-radius: 8px;
-    background-color: alpha(@theme_selected_bg_color, 0.12);
-    border: 1px solid alpha(@theme_selected_bg_color, 0.55);
+    background-color: transparent;
+    border: 1px solid alpha(currentColor, 0.40);
     font-size: 13px;
 }
 .stack-chip:hover {
-    background-color: alpha(@theme_selected_bg_color, 0.20);
+    background-color: alpha(currentColor, 0.08);
 }
 .tag-chip-forbidden {
     padding: 3px 9px;
     border-radius: 999px;
     opacity: 0.55;
-    background-color: rgba(120, 120, 120, 0.20);
-    border: 1px solid rgba(120, 120, 120, 0.35);
+    background-color: rgba(120, 120, 120, 0.12);
+    border: 1px solid rgba(120, 120, 120, 0.42);
     font-size: 13px;
 }
 .tag-chip-indirect {
     opacity: 0.58;
-    background-color: alpha(currentColor, 0.04);
-    border: 1px dashed alpha(currentColor, 0.25);
+    background-color: transparent;
+    border: 1px dashed alpha(currentColor, 0.32);
 }
 .tag-chip.tag-chip-indirect:hover {
     background-color: alpha(currentColor, 0.08);
     opacity: 0.78;
 }
 .tag-chip-exact {
-    padding: 2px 8px;
+    padding: 3px 9px;
     font-weight: bold;
-    background-color: alpha(@warning_color, 0.10);
-    border: 2px solid alpha(@warning_color, 0.85);
+    background-color: alpha(@warning_color, 0.11);
+    border: 1px solid alpha(@warning_color, 0.85);
 }
 .tag-chip-exact:hover {
-    background-color: alpha(@warning_color, 0.16);
+    background-color: alpha(@warning_color, 0.17);
 }
 .tag-chip-query-and {
-    border: 1px dashed rgba(104, 158, 132, 0.55);
-    background-color: rgba(104, 158, 132, 0.08);
+    border: 1px dashed rgba(104, 158, 132, 0.75);
+    background-color: rgba(104, 158, 132, 0.12);
 }
 .tag-chip-query-and:hover {
-    background-color: rgba(104, 158, 132, 0.15);
+    background-color: rgba(104, 158, 132, 0.18);
 }
 .tag-chip-query-not {
-    border: 1px dotted rgba(176, 104, 108, 0.55);
-    background-color: rgba(176, 104, 108, 0.07);
+    border: 1px dotted rgba(176, 104, 108, 0.75);
+    background-color: rgba(176, 104, 108, 0.11);
 }
 .tag-chip-query-not:hover {
-    background-color: rgba(176, 104, 108, 0.14);
+    background-color: rgba(176, 104, 108, 0.17);
 }
 .tag-chip-query-nest {
-    border: 1px dashed rgba(168, 120, 224, 0.72);
-    background-color: rgba(168, 120, 224, 0.10);
+    border: 1px dashed rgba(168, 120, 224, 0.78);
+    background-color: rgba(168, 120, 224, 0.11);
 }
 .tag-chip-query-nest:hover {
-    background-color: rgba(168, 120, 224, 0.18);
+    background-color: rgba(168, 120, 224, 0.17);
 }
 .tag-chip-selected {
-    padding: 2px 8px;
+    padding: 3px 9px;
     border-radius: 5px;
-    border: 2px solid @theme_selected_bg_color;
-    background-color: alpha(@theme_selected_bg_color, 0.16);
+    border: 1px solid @accent_color;
+    background-color: transparent;
     font-size: 13px;
 }
 .tag-chip-selected:hover {
-    background-color: alpha(@theme_selected_bg_color, 0.42);
-    border-color: @theme_selected_bg_color;
+    background-color: alpha(@accent_color, 0.10);
+    border-color: @accent_color;
+}
+.tag-shape-host,
+.tag-shape-host.tag-chip,
+.tag-shape-host.tag-chip:hover,
+.tag-shape-host.tag-chip-selected,
+.tag-shape-host.tag-chip-selected:hover,
+.tag-shape-host.stack-chip,
+.tag-shape-host.stack-chip:hover,
+.tag-shape-host.tag-chip-exact,
+.tag-shape-host.tag-chip-exact:hover,
+.tag-shape-host.tag-chip-query-and,
+.tag-shape-host.tag-chip-query-and:hover,
+.tag-shape-host.tag-chip-query-not,
+.tag-shape-host.tag-chip-query-not:hover,
+.tag-shape-host.tag-chip-query-nest,
+.tag-shape-host.tag-chip-query-nest:hover,
+.tag-shape-host.tag-chip-forbidden,
+.tag-shape-host.tag-chip-indirect,
+.tag-shape-host.tag-chip-indirect:hover,
+.tag-shape-host.tag-chip-unremovable,
+.tag-shape.tag-chip,
+.tag-shape.tag-chip-selected,
+.tag-shape.stack-chip,
+.tag-shape.tag-chip-exact,
+.tag-shape.tag-chip-query-and,
+.tag-shape.tag-chip-query-not,
+.tag-shape.tag-chip-query-nest,
+.tag-shape.tag-chip-forbidden,
+.tag-shape.tag-chip-indirect,
+.tag-shape.tag-chip-unremovable {
+    padding: 0;
+    border: none;
+    background-color: transparent;
+    background-image: none;
+    border-radius: 0;
+    box-shadow: none;
 }
 .tag-chip-editing {
     padding: 1px 5px;

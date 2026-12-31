@@ -2,9 +2,9 @@
     padding: 8px;
     background-color: @surface_elevated;
     color: @fg_elevated;
-    border: 1px solid alpha(white, 0.15);
+    border: 1px solid alpha(currentColor, 0.15);
     border-radius: 10px;
-    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.5);
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
 }
 .modal-backdrop {
     background-color: rgba(0, 0, 0, 0.74);
@@ -14,8 +14,8 @@ box.modal-card {
     background-color: @surface_elevated;
     color: @fg_elevated;
     border-radius: 12px;
-    border: 1px solid rgba(255, 255, 255, 0.22);
-    box-shadow: 0 16px 48px rgba(0, 0, 0, 0.7);
+    border: 1px solid alpha(currentColor, 0.22);
+    box-shadow: 0 16px 48px rgba(0, 0, 0, 0.55);
     padding: 24px;
 }
 .icon-picker-grid {
@@ -51,29 +51,29 @@ button.modal-confirm-btn {
     transition: none;
 }
 button.modal-cancel-btn {
-    background-color: alpha(white, 0.06);
-    border: 1px solid alpha(white, 0.20);
+    background-color: alpha(currentColor, 0.06);
+    border: 1px solid alpha(currentColor, 0.20);
     color: alpha(@fg_elevated, 0.88);
 }
 button.modal-cancel-btn:hover {
-    background-color: alpha(white, 0.12);
-    border-color: alpha(white, 0.34);
-    color: #ffffff;
+    background-color: alpha(currentColor, 0.12);
+    border-color: alpha(currentColor, 0.34);
+    color: @fg_elevated;
 }
 button.modal-confirm-btn {
     background-color: alpha(@accent_color, 0.18);
     border: 1px solid alpha(@accent_color, 0.78);
-    color: #f6f5f4;
+    color: @fg_elevated;
     font-weight: bold;
 }
 button.modal-confirm-btn:hover {
     background-color: alpha(@accent_color, 0.30);
     border-color: @accent_color;
-    color: #ffffff;
+    color: @fg_elevated;
 }
 button.modal-confirm-btn:disabled {
-    background-color: alpha(white, 0.03);
-    border-color: alpha(white, 0.12);
+    background-color: alpha(currentColor, 0.03);
+    border-color: alpha(currentColor, 0.12);
     color: alpha(@fg_elevated, 0.36);
 }
 .decal-title {
@@ -86,15 +86,15 @@ button.modal-confirm-btn:disabled {
 .decal-mini-card {
     padding: 10px 12px;
     border-radius: 10px;
-    background-color: alpha(white, 0.05);
-    border: 1px solid alpha(white, 0.14);
+    background-color: alpha(currentColor, 0.05);
+    border: 1px solid alpha(currentColor, 0.14);
 }
 .decal-mini-card-stack {
-    background-color: alpha(white, 0.06);
-    border: 1px solid alpha(white, 0.22);
+    background-color: alpha(currentColor, 0.06);
+    border: 1px solid alpha(currentColor, 0.22);
     box-shadow:
         4px 4px 0 -1px @surface_elevated,
-        4px 4px 0 0 alpha(white, 0.16);
+        4px 4px 0 0 alpha(currentColor, 0.16);
 }
 .decal-mini-card-icon {
     color: alpha(@fg_elevated, 0.90);
@@ -102,7 +102,7 @@ button.modal-confirm-btn:disabled {
 .decal-mini-card-label {
     font-size: 14px;
     font-weight: bold;
-    color: #f6f5f4;
+    color: @fg_elevated;
 }
 .decal-stack-badge {
     min-width: 16px;
@@ -113,7 +113,7 @@ button.modal-confirm-btn:disabled {
     font-weight: bold;
     font-feature-settings: "tnum";
     background-color: #3d4859;
-    border: 1px solid alpha(white, 0.38);
+    border: 1px solid alpha(currentColor, 0.38);
     color: #ffffff;
 }
 .decal-arrow-glyph {
@@ -137,26 +137,26 @@ button.toggle.decal-type-mode-btn {
     padding: 3px 10px;
     border-radius: 999px;
     background-image: none;
-    background-color: alpha(white, 0.04);
-    border: 1px solid alpha(white, 0.20);
+    background-color: alpha(currentColor, 0.04);
+    border: 1px solid alpha(currentColor, 0.20);
     box-shadow: none;
     color: alpha(@fg_elevated, 0.78);
     transition: none;
 }
 button.toggle.decal-type-mode-btn:hover {
-    background-color: alpha(white, 0.11);
-    border-color: alpha(white, 0.32);
+    background-color: alpha(currentColor, 0.11);
+    border-color: alpha(currentColor, 0.32);
     color: @fg_elevated;
 }
 button.toggle.decal-type-mode-btn:checked {
-    background-color: alpha(white, 0.04);
+    background-color: alpha(currentColor, 0.04);
     border-color: @accent_color;
     color: @fg_elevated;
 }
 button.toggle.decal-type-mode-btn:checked:hover {
-    background-color: alpha(white, 0.11);
+    background-color: alpha(currentColor, 0.11);
     border-color: @accent_color;
-    color: #ffffff;
+    color: @fg_elevated;
 }
 .decal-mode-label {
     font-size: 13px;
@@ -179,8 +179,8 @@ button.decal-footer-btn {
     transition: none;
 }
 button.decal-footer-btn:hover {
-    background-color: alpha(white, 0.08);
-    color: #f6f5f4;
+    background-color: alpha(currentColor, 0.08);
+    color: @fg_elevated;
 }
 button.decal-footer-btn:disabled {
     opacity: 0.35;
@@ -190,8 +190,7 @@ entry.decal-query-entry {
     padding: 6px 10px;
 }
 entry.decal-query-entry.decal-query-entry-error {
-    border-color: #ff8a80;
-    outline-color: #ff8a80;
+    border-color: @danger_color;
 }
 .decal-error-label {
     font-size: 13px;
@@ -204,8 +203,8 @@ button.toggle.decal-type-toggle {
     border-radius: 7px;
     min-height: 0;
     min-width: 0;
-    border: 1px dashed alpha(white, 0.34);
-    background-color: alpha(white, 0.04);
+    border: 1px dashed alpha(currentColor, 0.34);
+    background-color: alpha(currentColor, 0.04);
     background-image: none;
     box-shadow: none;
     text-shadow: none;
@@ -213,31 +212,44 @@ button.toggle.decal-type-toggle {
     transition: none;
 }
 button.toggle.decal-type-toggle:hover {
-    border-color: alpha(white, 0.58);
-    background-color: alpha(white, 0.10);
+    border-color: alpha(currentColor, 0.58);
+    background-color: alpha(currentColor, 0.10);
     color: alpha(@fg_elevated, 0.90);
 }
 button.toggle.decal-type-toggle:checked {
     padding: 5px 11px;
     border: 1px solid @accent_color;
-    background-color: shade(@accent_color, 0.80);
-    color: #ffffff;
+    background-color: alpha(@accent_color, 0.18);
+    color: @fg_elevated;
     font-weight: bold;
 }
 button.toggle.decal-type-toggle:checked:hover {
-    background-color: shade(@accent_color, 0.90);
+    background-color: alpha(@accent_color, 0.26);
 }
 button.toggle.decal-type-toggle.decal-type-toggle-partial {
     padding: 5px 11px;
     border: 1px dashed @accent_color;
-    background-color: alpha(@accent_color, 0.24);
-    color: #ffffff;
+    background-color: alpha(@accent_color, 0.11);
+    color: @fg_elevated;
     font-weight: bold;
+}
+button.toggle.decal-type-toggle.decal-shape-btn,
+button.toggle.decal-type-toggle.decal-shape-btn:hover,
+button.toggle.decal-type-toggle.decal-shape-btn:checked,
+button.toggle.decal-type-toggle.decal-shape-btn:checked:hover,
+button.toggle.decal-type-toggle.decal-shape-btn.decal-type-toggle-partial {
+    padding: 0;
+    border: none;
+    background-color: transparent;
+    background-image: none;
+    box-shadow: none;
+    min-width: 0;
+    min-height: 0;
 }
 separator.decal-special-sep {
     min-height: 1px;
     margin: 2px 36px;
-    background-color: alpha(white, 0.16);
+    background-color: alpha(currentColor, 0.16);
 }
 box.modal-card.modal-card-bare {
     background-color: transparent;

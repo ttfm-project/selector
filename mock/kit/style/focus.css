@@ -6,8 +6,8 @@ box.focus-card {
     background-color: @surface_elevated;
     color: @fg_elevated;
     border-radius: 14px;
-    border: 2px solid @accent_color;
-    box-shadow: 0 16px 48px rgba(0, 0, 0, 0.7);
+    border: 1px solid alpha(@accent_color, 0.72);
+    box-shadow: 0 16px 48px rgba(0, 0, 0, 0.55);
     padding: 24px;
 }
 box.focus-card.focus-card-medium {
@@ -128,8 +128,8 @@ button.focus-nav-side.focus-nav-side-compact {
     opacity: 0;
 }
 .focus-preview-frame {
-    background-color: rgba(0, 0, 0, 0.24);
-    border: 1px solid alpha(white, 0.14);
+    background-color: @surface_panel_sub;
+    border: 1px solid alpha(currentColor, 0.14);
     border-radius: 8px;
 }
 .focus-preview-frame.focus-preview-frame-editing {
@@ -171,14 +171,14 @@ button.focus-edit-state-btn.focus-edit-icon-idle:hover {
     padding: 2px 4px;
 }
 .focus-open-apps-sep {
-    background-color: alpha(white, 0.14);
+    background-color: alpha(currentColor, 0.14);
 }
 .focus-open-app-row {
     border: 1px solid transparent;
     border-radius: 6px;
 }
 .focus-open-app-row-default {
-    border: 1px solid alpha(white, 0.14);
+    border: 1px solid alpha(currentColor, 0.14);
     border-radius: 6px;
 }
 button.focus-open-app-btn {
@@ -199,10 +199,10 @@ button.focus-open-radio-btn {
     transition: none;
 }
 button.focus-open-radio-btn:hover {
-    background-color: alpha(white, 0.08);
+    background-color: alpha(currentColor, 0.08);
 }
 button.focus-open-radio-btn:focus {
-    outline-color: alpha(white, 0.25);
+    outline-color: alpha(currentColor, 0.25);
 }
 .focus-action-slot {
     min-height: 0;
@@ -228,7 +228,7 @@ button.focus-open-radio-btn:focus {
     transition: none;
 }
 .focus-title-editable:hover {
-    background-color: alpha(white, 0.08);
+    background-color: alpha(currentColor, 0.08);
 }
 entry.focus-title-entry {
     min-width: 0;
@@ -247,7 +247,7 @@ button.focus-more-menu-item {
     transition: none;
 }
 button.focus-more-menu-item:hover {
-    background-color: alpha(white, 0.08);
+    background-color: alpha(currentColor, 0.08);
 }
 .focus-radio-active {
     color: @fg_elevated;
@@ -260,8 +260,8 @@ textview.focus-preview-text text {
     font-size: 13px;
 }
 .focus-text-gutter {
-    background-color: rgba(0, 0, 0, 0.20);
-    border-right: 1px solid alpha(white, 0.12);
+    background-color: @surface_panel;
+    border-right: 1px solid alpha(currentColor, 0.12);
 }
 .focus-preview-dir {
     padding: 8px 10px;
@@ -288,6 +288,10 @@ box.focus-card.focus-card-compact-with-drawer {
     border-right: none;
     padding: 20px 2px 20px 20px;
 }
+box.focus-card.focus-card-with-drawer .focus-viewer-bar,
+box.focus-card.focus-card-compact-with-drawer .focus-compact-top-bar {
+    margin-right: 12px;
+}
 .focus-card-frame {
     border-radius: 14px;
 }
@@ -295,12 +299,12 @@ box.focus-card.focus-card-compact-with-drawer {
     border-radius: 0 14px 14px 0;
 }
 .fc-attach-slot-bordered {
-    border-top: 2px solid @accent_color;
-    border-right: 2px solid @accent_color;
-    border-bottom: 2px solid @accent_color;
+    border-top: 1px solid alpha(@accent_color, 0.72);
+    border-right: 1px solid alpha(@accent_color, 0.72);
+    border-bottom: 1px solid alpha(@accent_color, 0.72);
     border-radius: 0 14px 14px 0;
     background-color: @surface_elevated;
-    box-shadow: 0 16px 48px rgba(0, 0, 0, 0.7);
+    box-shadow: 0 16px 48px rgba(0, 0, 0, 0.55);
 }
 .fc-toggle-strip {
     min-width: 0;
@@ -309,7 +313,7 @@ box.focus-card.focus-card-compact-with-drawer {
     border-radius: 0;
     border: none;
     background-color: transparent;
-    color: #9e9da8;
+    color: alpha(@fg_elevated, 0.62);
 }
 .fc-collapsed-tab {
     min-width: 0;
@@ -318,12 +322,12 @@ box.focus-card.focus-card-compact-with-drawer {
     border-radius: 0 12.5px 12.5px 0;
     border: none;
     background-color: transparent;
-    color: #9e9da8;
+    color: alpha(@fg_elevated, 0.62);
 }
 .fc-toggle-strip:focus-visible,
 .fc-collapsed-tab:focus-visible {
-    outline: 2px solid alpha(@accent_color, 0.85);
-    outline-offset: -2px;
+    outline: 1px solid alpha(@accent_color, 0.85);
+    outline-offset: -1px;
 }
 .fc-collapsed-strip {
     min-width: 0;
@@ -338,11 +342,11 @@ box.focus-card.focus-card-compact-with-drawer {
 .fc-toggle-strip:hover .fc-strip-tag-icon,
 .fc-toggle-strip.fc-strip-linked-hover .fc-strip-tag-icon {
     opacity: 1.0;
-    color: #ffffff;
+    color: @fg_elevated;
 }
 .fc-strip-chevron {
     opacity: 0.0;
-    color: #ffffff;
+    color: @fg_elevated;
     transition: opacity 120ms ease;
 }
 .fc-collapsed-tab:hover .fc-strip-chevron,
@@ -352,32 +356,32 @@ box.focus-card.focus-card-compact-with-drawer {
 }
 .fc-collapsed-end-cap {
     min-width: 0;
-    background-color: #222226;
-    border-left: 1px solid alpha(white, 0.08);
+    background-color: @surface_panel;
+    border-left: 1px solid alpha(currentColor, 0.10);
     border-radius: 0 12.5px 12.5px 0;
     transition: background-color 110ms ease;
 }
 .fc-collapsed-tab:hover .fc-collapsed-end-cap {
-    background-color: #2c2c34;
+    background-color: @surface_panel_hover;
 }
 .fc-end-cap-grip-dot {
     min-width: 3px;
     min-height: 3px;
     border-radius: 999px;
-    background-color: alpha(white, 0.24);
+    background-color: alpha(currentColor, 0.24);
     transition: background-color 110ms ease;
 }
 .fc-collapsed-tab:hover .fc-end-cap-grip-dot,
 .fc-resize-handle:hover .fc-end-cap-grip-dot,
 .fc-resize-handle.fc-end-cap-linked-hover .fc-end-cap-grip-dot {
-    background-color: alpha(white, 0.68);
+    background-color: alpha(currentColor, 0.68);
 }
 .fc-resize-handle.fc-resizing .fc-end-cap-grip-dot {
-    background-color: alpha(white, 0.90);
+    background-color: alpha(currentColor, 0.90);
 }
 .fc-tag-panel {
-    background-color: #222226;
-    border-left: 1px solid alpha(white, 0.08);
+    background-color: @surface_panel;
+    border-left: 1px solid alpha(currentColor, 0.10);
     border-radius: 0;
 }
 .fc-tag-panel:focus,
@@ -386,15 +390,15 @@ box.focus-card.focus-card-compact-with-drawer {
 }
 .fc-resize-handle {
     min-width: 0;
-    background-color: #222226;
-    border-left: 1px solid alpha(white, 0.08);
+    background-color: @surface_panel;
+    border-left: 1px solid alpha(currentColor, 0.10);
     border-radius: 0 12.5px 12.5px 0;
     transition: background-color 110ms ease;
 }
 .fc-resize-handle:hover,
 .fc-resize-handle.fc-end-cap-linked-hover,
 .fc-resize-handle.fc-resizing {
-    background-color: #2c2c34;
+    background-color: @surface_panel_hover;
 }
 .fc-tag-header {
     padding: 18px 5px 14px 5px;
@@ -404,22 +408,22 @@ entry.fc-filter-entry {
     padding: 1px 6px;
     font-size: 13px;
     border-radius: 7px;
-    background-color: #19191d;
+    background-color: @surface_input;
     background-image: none;
-    border: 1px solid alpha(white, 0.14);
-    color: #f2f1f0;
-    caret-color: #f2f1f0;
+    border: 1px solid alpha(currentColor, 0.16);
+    color: @fg_elevated;
+    caret-color: @fg_elevated;
     box-shadow: none;
 }
 entry.fc-filter-entry text {
-    color: #f2f1f0;
+    color: @fg_elevated;
     background-color: transparent;
 }
 entry.fc-filter-entry image {
-    color: #9a99a4;
+    color: alpha(@fg_elevated, 0.62);
 }
 entry.fc-filter-entry image:hover {
-    color: #f2f1f0;
+    color: @fg_elevated;
 }
 entry.fc-filter-entry:focus-within {
     border-color: alpha(@accent_color, 0.85);
@@ -427,11 +431,11 @@ entry.fc-filter-entry:focus-within {
 entry.fc-entry-error,
 entry.fc-entry-error:focus-within {
     border-color: @danger_color;
-    background-color: rgba(224, 27, 36, 0.10);
+    background-color: alpha(@danger_color, 0.10);
 }
 .fc-inline-error {
     font-size: 11px;
-    color: #ff8f93;
+    color: @danger_color;
     padding: 2px 2px 0 2px;
 }
 button.fc-view-mode-btn {
@@ -439,33 +443,33 @@ button.fc-view-mode-btn {
     min-width: 28px;
     padding: 2px;
     border-radius: 6px;
-    border: 1px solid alpha(white, 0.10);
+    border: 1px solid alpha(currentColor, 0.12);
     background-image: none;
-    background-color: #19191d;
+    background-color: @surface_input;
     box-shadow: none;
-    color: #d6d5de;
+    color: alpha(@fg_elevated, 0.85);
     transition: background-color 100ms ease, color 100ms ease,
         border-color 100ms ease;
 }
 button.fc-view-mode-btn:hover {
-    background-color: alpha(white, 0.10);
-    border-color: alpha(white, 0.22);
-    color: #ffffff;
+    background-color: alpha(currentColor, 0.10);
+    border-color: alpha(currentColor, 0.24);
+    color: @fg_elevated;
 }
 .fc-drop-ready-attach,
 .fc-drop-ready-restore,
 .fc-drop-ready-untag {
-    outline: 1px dashed alpha(white, 0.18);
+    outline: 1px dashed alpha(currentColor, 0.20);
     outline-offset: -3px;
 }
 .fc-drop-ready-stow {
-    outline: 1px dashed alpha(white, 0.20);
+    outline: 1px dashed alpha(currentColor, 0.22);
     outline-offset: -2px;
 }
 .fc-drop-forbidden {
     opacity: 0.36;
-    background-color: #19191d;
-    border-color: alpha(white, 0.06);
+    background-color: @surface_input;
+    border-color: alpha(currentColor, 0.08);
 }
 .fc-drag-origin {
     opacity: 0.28;
@@ -481,7 +485,7 @@ button.fc-view-mode-btn:hover {
 .fc-drop-ready-attach:drop(active),
 .fc-drop-ready-restore:drop(active),
 .fc-drop-ready-untag:drop(active) {
-    outline: 1px dashed alpha(white, 0.20);
+    outline: 1px dashed alpha(currentColor, 0.20);
     outline-offset: -3px;
     background-color: transparent;
 }
@@ -492,24 +496,29 @@ button.fc-view-mode-btn:hover {
     padding: 0 5px 4px 5px;
 }
 .fc-list-row {
-    padding: 3px 4px;
-    border-radius: 5px;
+    padding: 1px 2px;
+    border-radius: 0;
     border: none;
     background-color: transparent;
-    font-size: 14.5px;
-    color: #c9c8cd;
-    transition: box-shadow 90ms ease;
+    font-size: 13px;
+    color: alpha(@fg_elevated, 0.88);
+    box-shadow: none;
 }
 .fc-list-group-sep {
     margin-top: 2px;
 }
 .fc-list-row-cont {
-    padding-top: 2px;
-    padding-bottom: 2px;
+    padding-top: 1px;
+    padding-bottom: 1px;
+}
+.fc-multi-label-slot {
+    padding: 0;
+    background-color: transparent;
+    border: none;
 }
 .fc-list-row:hover {
     background-color: transparent;
-    box-shadow: inset 0 0 0 1px alpha(white, 0.18);
+    box-shadow: none;
 }
 .fc-list-row-selected,
 .fc-row-flash {
@@ -521,28 +530,30 @@ button.fc-view-mode-btn:hover {
 }
 .fc-list-row-selected .fc-row-type-col,
 .fc-list-row-selected .fc-row-label-col,
+.fc-list-row-selected .tag-shape-suffix,
 .fc-row-flash .fc-row-type-col,
 .fc-row-flash .fc-row-label-col,
+.fc-row-flash .tag-shape-suffix,
 .fc-cloud-item-selected label,
 .fc-cloud-item-flash label {
     text-decoration-line: underline;
 }
 .fc-row-type-col {
-    font-size: 13.5px;
-    color: #9a99a4;
+    font-size: 12.5px;
+    color: alpha(@fg_elevated, 0.72);
 }
 .fc-row-type-colon {
-    font-size: 13.5px;
-    color: #7c7b88;
+    font-size: 12.5px;
+    color: alpha(@fg_elevated, 0.50);
 }
 .fc-row-type-hint {
     font-size: 11px;
     padding: 1px 6px;
     border-radius: 4px;
-    background-color: #2c2c34;
-    border: 1px solid alpha(white, 0.14);
-    box-shadow: -10px 0 12px 0 #26262d;
-    color: #d6d5de;
+    background-color: @surface_panel_hover;
+    border: 1px solid alpha(currentColor, 0.16);
+    box-shadow: -10px 0 12px 0 @surface_panel;
+    color: @fg_elevated;
     opacity: 0.0;
     transition: opacity 110ms ease;
 }
@@ -554,19 +565,19 @@ button.fc-view-mode-btn:hover {
 }
 .fc-row-type-peer {
     background-color: transparent;
-    box-shadow: inset 0 0 0 1px alpha(white, 0.24);
+    box-shadow: none;
 }
 .fc-cloud-item {
-    padding: 2px 6px;
-    border-radius: 6px;
+    padding: 0;
+    border-radius: 0;
     background-color: transparent;
-    border: 1px solid transparent;
-    color: #c9c8cd;
-    transition: border-color 90ms ease;
+    border: none;
+    color: alpha(@fg_elevated, 0.88);
+    box-shadow: none;
 }
 .fc-cloud-item:hover {
     background-color: transparent;
-    border-color: alpha(white, 0.18);
+    border-color: transparent;
 }
 .fc-cloud-item-selected,
 .fc-cloud-item-flash {
@@ -578,95 +589,93 @@ button.fc-view-mode-btn:hover {
 }
 .fc-cloud-item-peer {
     background-color: transparent;
-    border-color: alpha(white, 0.26);
+    border-color: transparent;
 }
 .fc-drop-ghost,
 .fc-list-row.fc-drop-ghost,
 .fc-cloud-item.fc-drop-ghost {
-    opacity: 0.80;
+    opacity: 0.82;
     background-color: transparent;
-    border: 1px dashed alpha(@accent_color, 0.68);
-    border-radius: 6px;
-    color: #cce2ff;
+    border: none;
+    color: @calm_teal;
 }
 .fc-drop-ghost .fc-row-type-col,
 .fc-drop-ghost .fc-row-type-colon {
-    color: #9dc4f2;
+    color: @calm_teal;
 }
 button.fc-quick-add-btn {
-    min-height: 32px;
+    min-height: 28px;
     min-width: 0;
-    padding: 4px 10px;
+    padding: 0;
     margin: 0 0 4px 0;
-    border-radius: 6px;
+    border-radius: 0;
+    border: none;
+    background-color: transparent;
     background-image: none;
     box-shadow: none;
-    background-color: alpha(@accent_color, 0.14);
-    border: 1px solid alpha(@accent_color, 0.55);
-    color: #dce9fa;
+    color: @fg_elevated;
     font-size: 13px;
     font-weight: bold;
 }
 button.fc-quick-add-btn:hover {
-    background-color: alpha(@accent_color, 0.24);
-    border-color: @accent_color;
-    color: #ffffff;
+    background-color: transparent;
+    color: @fg_elevated;
 }
 .fc-kbd-hint {
     font-size: 10px;
     font-weight: normal;
     padding: 1px 5px;
     border-radius: 4px;
-    background-color: alpha(white, 0.12);
-    color: #d6d5de;
+    background-color: alpha(currentColor, 0.10);
+    color: @fg_elevated;
 }
 .fc-row-suffix {
     font-size: 11px;
-    color: #9a99a4;
+    color: alpha(@fg_elevated, 0.60);
     margin-left: 6px;
 }
 .fc-main-empty {
     font-size: 13px;
-    color: #9a99a4;
+    color: alpha(@fg_elevated, 0.62);
     padding: 14px 10px 4px 10px;
 }
 .fc-empty-hint {
     font-size: 11.5px;
-    color: #8c8b96;
+    color: alpha(@fg_elevated, 0.54);
     padding: 0 10px 10px 10px;
 }
 .fc-stowed-bar {
     min-height: 28px;
     padding: 0 6px;
-    background-color: #1d1d21;
-    border-top: 1px solid alpha(white, 0.12);
+    background-color: @surface_panel_sub;
+    border-top: 1px solid alpha(currentColor, 0.12);
     border-radius: 0;
     transition: background-color 140ms ease, border-color 140ms ease;
 }
 .fc-stowed-bar:hover {
-    background-color: #26262c;
+    background-color: @surface_panel_hover;
 }
 .fc-stowed-bar.fc-stowed-pulse {
-    border-top-color: alpha(white, 0.36);
+    border-top-color: alpha(currentColor, 0.36);
 }
 .fc-stowed-bar:drop(active) {
-    border-color: alpha(white, 0.12);
+    border-color: alpha(currentColor, 0.12);
     box-shadow: none;
-    outline: 1px dashed alpha(white, 0.20);
+    outline: 1px dashed alpha(currentColor, 0.22);
     outline-offset: -2px;
-    background-color: #1d1d21;
+    background-color: @surface_panel_sub;
 }
 .fc-stowed-drawer:drop(active) {
-    border-color: alpha(white, 0.18);
+    border-color: alpha(currentColor, 0.18);
     box-shadow: none;
-    outline: 1px dashed alpha(white, 0.20);
+    outline: 1px dashed alpha(currentColor, 0.22);
     outline-offset: -2px;
-    background-color: #1c1c21;
+    background-color: @surface_panel_sub;
 }
 .fc-stowed-title {
     font-size: 12px;
     font-weight: bold;
-    color: #dedde5;
+    color: @fg_elevated;
 }
 .fc-stowed-count {
     font-size: 11px;
@@ -677,18 +686,18 @@ button.fc-quick-add-btn:hover {
     border: none;
     border-radius: 0;
     background-color: transparent;
-    color: #8e8d98;
+    color: alpha(@fg_elevated, 0.58);
     font-variant-numeric: tabular-nums;
 }
 .fc-stowed-summary {
     font-size: 11px;
-    color: #9a99a4;
+    color: alpha(@fg_elevated, 0.62);
 }
 .fc-stowed-drawer {
-    background-color: #1c1c21;
-    border-top: 1px solid alpha(white, 0.18);
+    background-color: @surface_panel_sub;
+    border-top: 1px solid alpha(currentColor, 0.18);
     border-radius: 0;
-    box-shadow: 0 -8px 20px rgba(0, 0, 0, 0.45);
+    box-shadow: 0 -8px 20px rgba(0, 0, 0, 0.28);
 }
 .fc-stowed-resize-handle {
     min-height: 6px;
@@ -697,22 +706,22 @@ button.fc-quick-add-btn:hover {
 }
 .fc-stowed-resize-handle:hover,
 .fc-stowed-resize-handle.fc-resizing {
-    background-color: alpha(white, 0.12);
+    background-color: alpha(currentColor, 0.12);
 }
 .fc-stowed-drawer-header {
     min-height: 28px;
     padding: 0 6px;
-    background-color: #24242a;
-    border-bottom: 1px solid alpha(white, 0.08);
+    background-color: @surface_panel;
+    border-bottom: 1px solid alpha(currentColor, 0.08);
 }
 .fc-stowed-drawer-header:hover {
-    background-color: #2c2c34;
+    background-color: @surface_panel_hover;
 }
 .fc-rank-badge {
     font-size: 10.5px;
     padding: 1px 6px;
     border-radius: 4px;
-    background-color: alpha(white, 0.07);
-    color: #b4b3be;
+    background-color: alpha(currentColor, 0.08);
+    color: alpha(@fg_elevated, 0.72);
     font-variant-numeric: tabular-nums;
 }

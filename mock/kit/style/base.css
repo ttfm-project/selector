@@ -17,9 +17,16 @@ paned.horizontal > separator:dir(ltr) {
 }
 .drag-badge {
     padding: 4px 10px;
-    border-radius: 8px;
-    background-color: @accent_color;
-    color: white;
+    border-radius: 6px;
+    background-color: @surface_elevated;
+    color: @fg_elevated;
+    border: 1px solid alpha(@accent_color, 0.85);
+}
+.drag-badge-shape {
+    background: transparent;
+    border: none;
+    padding: 0;
+    box-shadow: none;
 }
 .dimmed-bg {
     opacity: 0.30;

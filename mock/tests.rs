@@ -249,4 +249,5 @@ mod tests {
     mod right_pane_random_and_tag_edit;
     mod stage_stack_and_tag_selection;
     mod star_scroll_repro;
+    mod visual_theme_capture;
 }

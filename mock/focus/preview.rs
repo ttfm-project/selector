@@ -736,10 +736,14 @@ fn syntax_set() -> &'static syntect::parsing::SyntaxSet {
     SYNTAXES.get_or_init(two_face::syntax::extra_newlines)
 }
 
-fn highlight_theme() -> &'static syntect::highlighting::Theme {
+fn highlight_theme(is_dark: bool) -> &'static syntect::highlighting::Theme {
     static THEMES: OnceLock<EmbeddedLazyThemeSet> = OnceLock::new();
     let set = THEMES.get_or_init(two_face::theme::extra);
-    &set[EmbeddedThemeName::Nord]
+    if is_dark {
+        &set[EmbeddedThemeName::Nord]
+    } else {
+        &set[EmbeddedThemeName::Base16OceanLight]
+    }
 }
 
 #[cfg(test)]
@@ -747,6 +751,7 @@ pub(super) struct HighlightRequest {
     pub(super) generation: u64,
     pub(super) text: String,
     path: PathBuf,
+    is_dark: bool,
     reply: relm4::Sender<Vec<HighlightSpan>>,
 }
 
@@ -755,6 +760,7 @@ struct HighlightRequest {
     generation: u64,
     text: String,
     path: PathBuf,
+    is_dark: bool,
     reply: relm4::Sender<Vec<HighlightSpan>>,
 }
 
@@ -800,6 +806,7 @@ impl HighlightMailbox {
         &self,
         text: String,
         path: PathBuf,
+        is_dark: bool,
         reply: relm4::Sender<Vec<HighlightSpan>>,
     ) {
         let mut pending =
@@ -814,6 +821,7 @@ impl HighlightMailbox {
             generation,
             text,
             path,
+            is_dark,
             reply,
         });
         self.wake.notify_one();
@@ -843,7 +851,8 @@ impl HighlightMailbox {
             };
             if do_warmup {
                 let _ = syntax_set();
-                let _ = highlight_theme();
+                let _ = highlight_theme(true);
+                let _ = highlight_theme(false);
                 continue;
             }
             let Some(req) = req else {
@@ -852,9 +861,10 @@ impl HighlightMailbox {
             if self.is_superseded(req.generation) {
                 continue;
             }
-            let spans = highlight_source_text_cancellable(
+            let spans = highlight_source_text_cancellable_for_theme(
                 &req.text,
                 Some(&req.path),
+                req.is_dark,
                 || self.is_superseded(req.generation),
             );
             if let Some(spans) = spans {
@@ -899,11 +909,19 @@ pub fn request_highlight_source_text(
     if text.is_empty() {
         return None;
     }
+    let is_dark = crate::kit::style::is_dark_theme();
     let (reply, rx) = relm4::channel();
     if let Some(mb) = highlight_mailbox() {
-        mb.submit(text, path, reply);
+        mb.submit(text, path, is_dark, reply);
     } else {
-        reply.emit(highlight_source_text(&text, Some(&path)));
+        let spans = highlight_source_text_cancellable_for_theme(
+            &text,
+            Some(&path),
+            is_dark,
+            || false,
+        )
+        .unwrap_or_default();
+        reply.emit(spans);
     }
     Some(rx)
 }
@@ -922,9 +940,10 @@ fn resolve_syntax<'a>(
         .and_then(|name| ss.find_syntax_by_extension(name))
 }
 
-pub(crate) fn highlight_source_text_cancellable(
+pub(crate) fn highlight_source_text_cancellable_for_theme(
     text: &str,
     path: Option<&Path>,
+    is_dark: bool,
     is_cancelled: impl Fn() -> bool,
 ) -> Option<Vec<HighlightSpan>> {
     let Some(path) = path.filter(|_| !text.is_empty()) else {
@@ -941,7 +960,7 @@ pub(crate) fn highlight_source_text_cancellable(
         return Some(Vec::new());
     }
     let mut highlighter =
-        syntect::easy::HighlightLines::new(syntax, highlight_theme());
+        syntect::easy::HighlightLines::new(syntax, highlight_theme(is_dark));
     let mut spans = Vec::new();
     let mut char_offset = 0_usize;
     for line in syntect::util::LinesWithEndings::from(text) {
@@ -979,6 +998,16 @@ pub(crate) fn highlight_source_text_cancellable(
     Some(spans)
 }
 
+#[cfg(test)]
+pub(crate) fn highlight_source_text_cancellable(
+    text: &str,
+    path: Option<&Path>,
+    is_cancelled: impl Fn() -> bool,
+) -> Option<Vec<HighlightSpan>> {
+    highlight_source_text_cancellable_for_theme(text, path, true, is_cancelled)
+}
+
+#[cfg(test)]
 pub fn highlight_source_text(
     text: &str,
     path: Option<&Path>,

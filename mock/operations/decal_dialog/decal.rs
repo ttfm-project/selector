@@ -10,8 +10,9 @@ use super::{build_direction_cards, DecalSide, AUTO_TYPE_MODE_THRESHOLD};
 use crate::domain::identicon::is_always_icon_label;
 use crate::kit::identicon::label_identicon_widget;
 use crate::kit::overlay::{Modal, WeakModal};
+use crate::kit::tag_shape::{TagShape, TagShapeKind};
 use crate::kit::wrap_box::WrapBox;
-use crate::kit::{resource_icon_image, scrolled, set_class};
+use crate::kit::{resource_icon_image, scrolled, set_class, style};
 use crate::operations::decal::{
     build_type_query_from_selection, parse_type_query, DecalEntry,
     DecalEntryKind,
@@ -222,7 +223,10 @@ fn build_list_footer() -> (gtk::Box, gtk::Button, gtk::Button) {
     (row, select_all, deselect_all)
 }
 
-fn make_tag_toggle(idx: usize, entry: &DecalEntry) -> gtk::ToggleButton {
+fn make_tag_toggle(
+    idx: usize,
+    entry: &DecalEntry,
+) -> (gtk::ToggleButton, TagShape) {
     let (key, val, tip) = entry_button_parts(entry);
     let full_text = format!("{key}:{val}");
     let probe = gtk::Label::new(Some(&full_text));
@@ -231,38 +235,50 @@ fn make_tag_toggle(idx: usize, entry: &DecalEntry) -> gtk::ToggleButton {
     let btn = gtk::ToggleButton::new();
     btn.set_widget_name(&format!("decal-tag-btn-{idx}"));
     btn.add_css_class("decal-type-toggle");
+    btn.add_css_class("decal-shape-btn");
     btn.set_tooltip_text(Some(&tip));
+
+    let shape = TagShape::new(TagShapeKind::Tag, 27.0);
+    shape.add_css_class("tag-shape-md");
+    shape.set_style(style::tag_palette().decal_unchecked());
+    let ty = gtk::Label::new(Some(&key));
+    ty.add_css_class("tag-shape-type");
+    shape.set_type_child(Some(&ty));
 
     if is_always_icon_label(&key, &val)
         || full_width > MAX_TAG_BUTTON_CONTENT_WIDTH
     {
-        let content = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-        content.set_halign(gtk::Align::Center);
-        content.set_valign(gtk::Align::Center);
-        let prefix = gtk::Label::new(Some(&format!("{key}:")));
-        content.append(&prefix);
-        content.append(&label_identicon_widget(&val));
-        btn.set_child(Some(&content));
+        shape.set_label_child(Some(&label_identicon_widget(&val)));
     } else {
-        btn.set_child(Some(&probe));
+        let lbl = gtk::Label::new(Some(&val));
+        lbl.add_css_class("tag-shape-label");
+        shape.set_label_child(Some(&lbl));
     }
-    btn
+    btn.set_child(Some(&shape));
+    (btn, shape)
 }
 
 fn make_type_toggle(
     key: &str,
     text: &str,
     tooltip: &str,
-) -> (gtk::ToggleButton, gtk::Label) {
-    let label = gtk::Label::new(Some(text));
+) -> (gtk::ToggleButton, gtk::Label, TagShape) {
+    let clean = text.replace(": ", " ").trim_end_matches(':').to_string();
+    let label = gtk::Label::new(Some(&clean));
+    label.add_css_class("tag-shape-type");
     label.set_ellipsize(pango::EllipsizeMode::Middle);
     label.set_max_width_chars(24);
+    let shape = TagShape::new(TagShapeKind::Type, 27.0);
+    shape.add_css_class("tag-shape-md");
+    shape.set_style(style::tag_palette().decal_unchecked());
+    shape.set_single_child(Some(&label));
     let btn = gtk::ToggleButton::new();
     btn.set_widget_name(&format!("decal-type-btn-{key}"));
     btn.add_css_class("decal-type-toggle");
-    btn.set_child(Some(&label));
+    btn.add_css_class("decal-shape-btn");
+    btn.set_child(Some(&shape));
     btn.set_tooltip_text(Some(tooltip));
-    (btn, label)
+    (btn, label, shape)
 }
 
 fn wrap_scroll(child: &WrapBox, max_height: i32) -> gtk::ScrolledWindow {
@@ -328,9 +344,15 @@ struct SyncState {
     groups: Vec<DecalTypeGroup>,
     mode: Cell<ViewMode>,
     buttons_stack: glib::WeakRef<gtk::Stack>,
-    tag_btns: RefCell<Vec<glib::WeakRef<gtk::ToggleButton>>>,
+    tag_btns: RefCell<
+        Vec<(glib::WeakRef<gtk::ToggleButton>, glib::WeakRef<TagShape>)>,
+    >,
     type_btns: RefCell<
-        Vec<(glib::WeakRef<gtk::ToggleButton>, glib::WeakRef<gtk::Label>)>,
+        Vec<(
+            glib::WeakRef<gtk::ToggleButton>,
+            glib::WeakRef<gtk::Label>,
+            glib::WeakRef<TagShape>,
+        )>,
     >,
     selected: RefCell<Vec<bool>>,
     query_entry: glib::WeakRef<gtk::Entry>,
@@ -344,33 +366,50 @@ struct SyncState {
 
 impl SyncState {
     fn sync_buttons(&self, selected: &[bool]) {
-        for (&on, btn_ref) in selected.iter().zip(self.tag_btns.borrow().iter())
+        let pal = style::tag_palette();
+        for (&on, (btn_ref, shape_ref)) in
+            selected.iter().zip(self.tag_btns.borrow().iter())
         {
             if let Some(btn) = btn_ref.upgrade() {
                 btn.set_active(on);
                 btn.remove_css_class("decal-type-toggle-partial");
             }
+            if let Some(sh) = shape_ref.upgrade() {
+                sh.set_style(if on {
+                    pal.decal_checked()
+                } else {
+                    pal.decal_unchecked()
+                });
+                set_class(&sh, "tag-shape-bold", on);
+            }
         }
-        for (group, (btn_ref, lbl_ref)) in
+        for (group, (btn_ref, lbl_ref, shape_ref)) in
             self.groups.iter().zip(self.type_btns.borrow().iter())
         {
             let total = group.entry_indices.len();
             let on_count =
                 group.entry_indices.iter().filter(|&&i| selected[i]).count();
+            let partial = on_count > 0 && on_count < total;
             if let Some(btn) = btn_ref.upgrade() {
                 btn.set_active(on_count > 0);
-                set_class(
-                    &btn,
-                    "decal-type-toggle-partial",
-                    on_count > 0 && on_count < total,
-                );
+                set_class(&btn, "decal-type-toggle-partial", partial);
+            }
+            if let Some(sh) = shape_ref.upgrade() {
+                sh.set_style(if partial {
+                    pal.decal_partial()
+                } else if on_count > 0 {
+                    pal.decal_checked()
+                } else {
+                    pal.decal_unchecked()
+                });
+                set_class(&sh, "tag-shape-bold", on_count > 0);
             }
             if let Some(lbl) = lbl_ref.upgrade() {
-                lbl.set_text(&format_group_label(
-                    &group.base_label,
-                    on_count,
-                    total,
-                ));
+                let raw =
+                    format_group_label(&group.base_label, on_count, total);
+                let clean =
+                    raw.replace(": ", " ").trim_end_matches(':').to_string();
+                lbl.set_text(&clean);
             }
         }
     }
@@ -501,7 +540,7 @@ impl SyncState {
         let tag_has_special = self.entries.iter().any(|e| e.is_special);
         let mut tag_btns = Vec::with_capacity(self.entries.len());
         for (idx, entry) in self.entries.iter().enumerate() {
-            let btn = make_tag_toggle(idx, entry);
+            let (btn, sh) = make_tag_toggle(idx, entry);
             let st = self.clone();
             btn.connect_toggled(move |b| {
                 st.toggle_entry(idx, b.is_active());
@@ -511,7 +550,7 @@ impl SyncState {
             } else {
                 tag_normal.append(&btn);
             }
-            tag_btns.push(btn.downgrade());
+            tag_btns.push((btn.downgrade(), sh.downgrade()));
         }
         append_button_sections(
             &tag_box,
@@ -537,7 +576,7 @@ impl SyncState {
                 .map(|&i| entry_button_parts(&self.entries[i]).2)
                 .collect::<Vec<_>>()
                 .join("\n");
-            let (btn, lbl) =
+            let (btn, lbl, sh) =
                 make_type_toggle(&group.key, &group.base_label, &tip);
             let st = self.clone();
             btn.connect_toggled(move |b| {
@@ -548,7 +587,7 @@ impl SyncState {
             } else {
                 type_normal.append(&btn);
             }
-            type_btns.push((btn.downgrade(), lbl.downgrade()));
+            type_btns.push((btn.downgrade(), lbl.downgrade(), sh.downgrade()));
         }
         append_button_sections(
             &type_box,

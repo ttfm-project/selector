@@ -166,11 +166,13 @@ pub(super) fn sync_func_chip_labels(
         let display = func.display_chip(&entry.base_display);
         let tip = func.display_chip(&entry.base_tooltip);
         entry.compact.set_display(&display, &tip);
+        entry.compact.set_func_wrapper(func);
     }
     for entry in type_chips {
         let base = type_chip_text(&entry.tag_type);
         let display = func.display_chip(&base);
-        entry.label.set_label(&display);
+        entry.label.set_label(entry.tag_type.as_str());
+        entry.set_func_wrapper(func);
         entry.widget.set_tooltip_text(Some(&display));
     }
 }

@@ -197,11 +197,12 @@ fn paint_corner_pair(
     fill_header_rect(cr, w - c, y, c, c);
 }
 
-pub(crate) fn paint_header_band(
+fn paint_header_band_with_alpha(
     cr: &gtk::cairo::Context,
     width: i32,
     height: i32,
     corners: HeaderCorners,
+    alpha: f64,
 ) {
     if width <= 0 || height <= 0 {
         return;
@@ -209,12 +210,22 @@ pub(crate) fn paint_header_band(
     let w = f64::from(width);
     let h = f64::from(height);
     let c = f64::from(HEADER_CORNER).min(w / 2.0).min(h / 2.0);
-    cr.set_source_rgba(0.0, 0.0, 0.0, HEADER_BAND_ALPHA);
+    cr.set_source_rgba(0.0, 0.0, 0.0, alpha);
     fill_header_rect(cr, c, 0.0, w - 2.0 * c, h);
     fill_header_rect(cr, 0.0, c, c, h - 2.0 * c);
     fill_header_rect(cr, w - c, c, c, h - 2.0 * c);
     paint_corner_pair(cr, w, c, 0.0, corners.top);
     paint_corner_pair(cr, w, c, h - c, corners.bottom);
+}
+
+#[cfg(test)]
+pub(crate) fn paint_header_band(
+    cr: &gtk::cairo::Context,
+    width: i32,
+    height: i32,
+    corners: HeaderCorners,
+) {
+    paint_header_band_with_alpha(cr, width, height, corners, HEADER_BAND_ALPHA);
 }
 
 fn header_bg(corner: Rc<Cell<HeaderCorners>>) -> gtk::DrawingArea {
@@ -224,7 +235,12 @@ fn header_bg(corner: Rc<Cell<HeaderCorners>>) -> gtk::DrawingArea {
     area.set_hexpand(true);
     area.set_vexpand(true);
     let draw = move |_: &gtk::DrawingArea, cr: &gtk::cairo::Context, w, h| {
-        paint_header_band(cr, w, h, corner.get());
+        let alpha = if crate::kit::style::is_dark_theme() {
+            HEADER_BAND_ALPHA
+        } else {
+            0.06
+        };
+        paint_header_band_with_alpha(cr, w, h, corner.get(), alpha);
     };
     area.set_draw_func(draw);
     area

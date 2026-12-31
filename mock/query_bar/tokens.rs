@@ -93,6 +93,7 @@ impl QueryFunc {
         }
     }
 
+    #[cfg(test)]
     pub fn block_open_display(self) -> &'static str {
         match self {
             Self::Id => "",
@@ -359,10 +360,181 @@ pub fn replace_block_part(token: &str, part: BlockPart, value: &str) -> String {
         (BlockPart::Label, Some((type_part, _))) => {
             let prefix = format!("{type_part}:");
             let label = value.strip_prefix(&prefix).unwrap_or(value);
+            let label = label
+                .strip_prefix("!=")
+                .map(|rest| format!("^{rest}"))
+                .unwrap_or_else(|| label.to_string());
             format!("{prefix}{label}")
         }
         _ => value.to_string(),
     }
+}
+
+/// Split a raw TTQL label starting with a comparison operator into
+/// `(display_op, value)`. Both `^` and `^=` display as `!=`.
+pub fn split_comparison_label(raw_label: &str) -> Option<(&'static str, &str)> {
+    const OPS: [(&str, &str); 6] = [
+        (">=", ">="),
+        ("<=", "<="),
+        ("^=", "!="),
+        (">", ">"),
+        ("<", "<"),
+        ("^", "!="),
+    ];
+    for (prefix, display) in OPS {
+        if let Some(rest) = raw_label.strip_prefix(prefix) {
+            return Some((display, rest));
+        }
+    }
+    None
+}
+
+/// Convert a display comparison operator back to its TTQL token form.
+#[allow(dead_code)]
+pub fn ttql_op_from_display(display_op: &str) -> &'static str {
+    match display_op {
+        "!=" => "^",
+        ">=" => ">=",
+        "<=" => "<=",
+        ">" => ">",
+        "<" => "<",
+        _ => "",
+    }
+}
+
+/// Insert `operands` (joined by `op`) at `index` inside `tokens`.
+pub fn insert_operands_at(
+    tokens: &[String],
+    index: usize,
+    op: &str,
+    operands: &[String],
+) -> String {
+    if operands.is_empty() {
+        return join_blocks(tokens);
+    }
+    let eff_op = match op {
+        "|" | "-" | "-:" | "&" => op,
+        _ => "&",
+    };
+    let pos = index.min(tokens.len());
+    let mut out = Vec::with_capacity(tokens.len() + operands.len() * 2 + 2);
+    out.extend(tokens[..pos].iter().cloned());
+    let need_before = out
+        .last()
+        .is_some_and(|prev| is_operand(prev) || prev == ")");
+    if need_before {
+        out.push(eff_op.to_string());
+    }
+    for (i, operand) in operands.iter().enumerate() {
+        if i > 0 {
+            out.push(eff_op.to_string());
+        }
+        out.push(operand.clone());
+    }
+    let need_after = tokens
+        .get(pos)
+        .is_some_and(|next| is_operand(next) || is_open_paren(next));
+    if need_after {
+        out.push(eff_op.to_string());
+    }
+    out.extend(tokens[pos..].iter().cloned());
+    normalize_blocks(&mut out);
+    join_blocks(&out)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QueryElem {
+    Group {
+        open_idx: usize,
+        close_idx: usize,
+        func: QueryFunc,
+        children: Vec<QueryElem>,
+    },
+    Chain {
+        token_indices: Vec<usize>,
+        ends_with_tag: bool,
+    },
+    Token {
+        index: usize,
+    },
+    Operator {
+        index: usize,
+    },
+}
+
+fn is_plain_type_token(token: &str) -> bool {
+    let Some(name) = token.strip_suffix(':') else {
+        return false;
+    };
+    !name.is_empty() && !name.contains(['(', ')', '"', ' ', ':'])
+}
+
+fn parse_query_slice(
+    tokens: &[String],
+    start: usize,
+    end: usize,
+) -> Vec<QueryElem> {
+    let mut out = Vec::new();
+    let mut idx = start;
+    while idx < end {
+        let tok = tokens[idx].as_str();
+        if is_open_paren(tok) {
+            if let Some(close_idx) =
+                partner_of(tokens, idx).filter(|&c| c < end && c > idx)
+            {
+                let func =
+                    QueryFunc::from_open_token(tok).unwrap_or(QueryFunc::Paren);
+                let children = parse_query_slice(tokens, idx + 1, close_idx);
+                out.push(QueryElem::Group {
+                    open_idx: idx,
+                    close_idx,
+                    func,
+                    children,
+                });
+                idx = close_idx + 1;
+                continue;
+            }
+        }
+        if is_operator(tok) {
+            out.push(QueryElem::Operator { index: idx });
+            idx += 1;
+            continue;
+        }
+        if is_plain_type_token(tok)
+            && idx + 2 < end
+            && tokens[idx + 1] == "&:"
+            && is_operand(&tokens[idx + 2])
+        {
+            let mut chain_indices = vec![idx];
+            let mut cursor = idx;
+            while cursor + 2 < end
+                && is_plain_type_token(&tokens[cursor])
+                && tokens[cursor + 1] == "&:"
+                && is_operand(&tokens[cursor + 2])
+            {
+                chain_indices.push(cursor + 2);
+                cursor += 2;
+            }
+            let last_tok = tokens[cursor].as_str();
+            let ends_with_tag = block_has_parts(last_tok)
+                && !part_text(last_tok, BlockPart::Label).is_empty();
+            out.push(QueryElem::Chain {
+                token_indices: chain_indices,
+                ends_with_tag,
+            });
+            idx = cursor + 1;
+            continue;
+        }
+        out.push(QueryElem::Token { index: idx });
+        idx += 1;
+    }
+    out
+}
+
+/// Parse query tokens into a tree of bracket groups, unified `&:` chains,
+/// plain tokens, and operators. Unbalanced parens fall back to flat tokens.
+pub fn parse_query_tree(tokens: &[String]) -> Vec<QueryElem> {
+    parse_query_slice(tokens, 0, tokens.len())
 }
 
 pub fn blocks(text: &str) -> Vec<String> {

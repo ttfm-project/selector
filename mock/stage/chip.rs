@@ -14,17 +14,26 @@ use crate::app::Msg;
 use crate::domain::identicon::{
     is_always_icon_label, parse_origin_id_label, CompactSlot,
 };
+use crate::domain::tags::format_tag_label;
 use crate::focus::model::{
     format_tags_for_clipboard, tags_definition_query, types_definition_query,
 };
 use crate::kit::dnd::{self, Zone};
 use crate::kit::identicon::{label_identicon_widget, origin_id_widget};
-use crate::kit::{context_menu, on_click, stack_icon_widget, Tx, UiShell};
+use crate::kit::tag_shape::{TagShape, TagShapeKind, TagShapeStyle};
+use crate::kit::{
+    context_menu, on_click, stack_icon_widget, style, Tx, UiShell,
+};
 
 const STAGE_FLASH_SINGLE_MS: u64 = 900;
 const STAGE_FLASH_STACK_STEPS_MS: &[u64] = &[350, 180, 350, 180, 900];
 
-fn run_stack_flash_step(weak: glib::WeakRef<gtk::Button>, step: usize) {
+fn run_stack_flash_step(
+    weak: glib::WeakRef<gtk::Button>,
+    shape_w: Option<glib::WeakRef<TagShape>>,
+    base_style: Option<TagShapeStyle>,
+    step: usize,
+) {
     let Some(delay) = STAGE_FLASH_STACK_STEPS_MS.get(step).copied() else {
         return;
     };
@@ -35,43 +44,72 @@ fn run_stack_flash_step(weak: glib::WeakRef<gtk::Button>, step: usize) {
         if btn.parent().is_none() {
             return;
         }
+        let shape = shape_w.as_ref().and_then(|w| w.upgrade());
         match step {
             0 | 2 => {
                 btn.remove_css_class("stage-rank-boost");
                 btn.remove_css_class("stage-rank-boost-stack");
-                run_stack_flash_step(weak, step + 1);
+                if let (Some(sh), Some(bs)) = (shape, base_style) {
+                    sh.set_style(bs);
+                }
+                run_stack_flash_step(weak, shape_w, base_style, step + 1);
             }
             1 | 3 => {
                 btn.add_css_class("stage-rank-boost");
                 btn.add_css_class("stage-rank-boost-stack");
-                run_stack_flash_step(weak, step + 1);
+                if let Some(sh) = shape {
+                    sh.set_style(style::tag_palette().stage_boost());
+                }
+                run_stack_flash_step(weak, shape_w, base_style, step + 1);
             }
             _ => {
                 btn.remove_css_class("stage-boost-pulsing");
                 btn.remove_css_class("stage-rank-boost");
                 btn.remove_css_class("stage-rank-boost-stack");
+                if let (Some(sh), Some(bs)) = (shape, base_style) {
+                    sh.set_style(bs);
+                }
             }
         }
     });
 }
 
-fn schedule_stage_boost_flash(btn: &gtk::Button, is_stack: bool) {
+fn schedule_stage_boost_flash(
+    btn: &gtk::Button,
+    is_stack: bool,
+    shape: Option<&TagShape>,
+    base_style: Option<TagShapeStyle>,
+) {
     btn.add_css_class("stage-rank-boost");
+    if let Some(sh) = shape {
+        sh.set_style(style::tag_palette().stage_boost());
+    }
     if !is_stack {
         let weak = btn.downgrade();
+        let shape_w = shape.map(|s| s.downgrade());
         glib::timeout_add_local_once(
             Duration::from_millis(STAGE_FLASH_SINGLE_MS),
             move || {
                 if let Some(btn) = weak.upgrade() {
                     btn.remove_css_class("stage-rank-boost");
                 }
+                if let (Some(sw), Some(bs)) = (shape_w, base_style) {
+                    if let Some(sh) = sw.upgrade() {
+                        sh.set_style(bs);
+                    }
+                }
             },
         );
         return;
     }
-    btn.add_css_class("stage-rank-boost-stack");
     btn.add_css_class("stage-boost-pulsing");
-    run_stack_flash_step(btn.downgrade(), 0);
+    btn.add_css_class("stage-rank-boost-stack");
+    run_stack_flash_step(
+        btn.downgrade(),
+        shape.map(|s| s.downgrade()),
+        base_style,
+        0,
+    );
 }
 
 struct ChipLabels {
@@ -81,7 +119,7 @@ struct ChipLabels {
     always_compact: bool,
 }
 
-fn build_chip_labels(staged: &Staged, full_text: &str) -> ChipLabels {
+fn build_item_chip_labels(staged: &Staged, full_text: &str) -> ChipLabels {
     let compact_parts = staged.compact_parts();
     let origin_id = compact_parts.as_ref().and_then(|(p, lbl, sfx)| {
         let prefix = p.as_deref()?;
@@ -126,6 +164,122 @@ fn build_chip_labels(staged: &Staged, full_text: &str) -> ChipLabels {
         label_chars,
         always_compact,
     }
+}
+
+fn build_shape_chip(
+    staged: &Staged,
+    is_temp: bool,
+) -> (TagShape, TagShapeStyle, ChipLabels) {
+    let pal = style::tag_palette();
+    let base_style = if is_temp {
+        pal.stage_temp()
+    } else {
+        pal.stage_pinned()
+    };
+    let (shape, labels) = match staged {
+        Staged::Tags(tags) => {
+            let sh = TagShape::new(TagShapeKind::Tag, 26.0);
+            sh.add_css_class("tag-shape-md");
+            sh.set_style(base_style);
+            let first = &tags[0];
+            let ty_name = first.tag_type().to_string();
+            let lbl_text = format_tag_label(first);
+            let suffix =
+                (tags.len() > 1).then(|| format!(" (+{})", tags.len() - 1));
+            let ty = gtk::Label::new(Some(&ty_name));
+            ty.add_css_class("tag-shape-type");
+            sh.set_type_child(Some(&ty));
+
+            let prefix = format!("{ty_name}:");
+            let full_widget: gtk::Widget = if let Some((origin, offset)) =
+                parse_origin_id_label(&prefix, &lbl_text)
+            {
+                let fbox = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+                fbox.set_valign(gtk::Align::Center);
+                fbox.append(&origin_id_widget(origin, offset));
+                if let Some(sfx) = &suffix {
+                    let sl = gtk::Label::new(Some(sfx));
+                    sl.add_css_class("tag-shape-suffix");
+                    fbox.append(&sl);
+                }
+                fbox.upcast()
+            } else {
+                let fbox = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+                fbox.set_valign(gtk::Align::Center);
+                let l = gtk::Label::new(Some(&lbl_text));
+                l.add_css_class("tag-shape-label");
+                fbox.append(&l);
+                if let Some(sfx) = &suffix {
+                    let sl = gtk::Label::new(Some(sfx));
+                    sl.add_css_class("tag-shape-suffix");
+                    fbox.append(&sl);
+                }
+                fbox.upcast()
+            };
+            let cbox = gtk::Box::new(gtk::Orientation::Horizontal, 3);
+            cbox.set_valign(gtk::Align::Center);
+            cbox.append(&label_identicon_widget(&lbl_text));
+            if let Some(sfx) = &suffix {
+                let sl = gtk::Label::new(Some(sfx));
+                sl.add_css_class("tag-shape-suffix");
+                cbox.append(&sl);
+            }
+            cbox.set_visible(false);
+            let holder = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            holder.set_valign(gtk::Align::Center);
+            holder.append(&full_widget);
+            holder.append(&cbox);
+            sh.set_label_child(Some(&holder));
+            let always_compact = is_always_icon_label(&prefix, &lbl_text);
+            full_widget.set_visible(!always_compact);
+            cbox.set_visible(always_compact);
+            if tags.len() > 1 {
+                sh.set_stack_layers(3);
+            }
+            let labels = ChipLabels {
+                full_widget,
+                compact_box: Some(cbox),
+                label_chars: lbl_text.chars().count(),
+                always_compact,
+            };
+            (sh, labels)
+        }
+        Staged::Types(types) => {
+            let sh = TagShape::new(TagShapeKind::Type, 26.0);
+            sh.add_css_class("tag-shape-md");
+            sh.set_style(base_style);
+            let first = types[0].to_string();
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            row.set_valign(gtk::Align::Center);
+            let ty = gtk::Label::new(Some(&first));
+            ty.add_css_class("tag-shape-type");
+            row.append(&ty);
+            if types.len() > 1 {
+                let sfx =
+                    gtk::Label::new(Some(&format!(" (+{})", types.len() - 1)));
+                sfx.add_css_class("tag-shape-suffix");
+                row.append(&sfx);
+                sh.set_stack_layers(3);
+            }
+            sh.set_single_child(Some(&row));
+            let labels = ChipLabels {
+                full_widget: row.upcast(),
+                compact_box: None,
+                label_chars: 0,
+                always_compact: false,
+            };
+            (sh, labels)
+        }
+        Staged::Items(_) => unreachable!("items use non-TagShape builder"),
+    };
+    if !is_temp {
+        let pin = gtk::Image::from_icon_name("view-pin-symbolic");
+        pin.set_pixel_size(11);
+        pin.add_css_class("stage-pin-icon");
+        pin.set_widget_name("stage-pin-icon");
+        shape.set_head_child(Some(&pin));
+    }
+    (shape, base_style, labels)
 }
 
 fn wire_chip_click(placed: &gtk::Button, entry: &StageEntry, tx: &Tx) {
@@ -195,12 +349,14 @@ fn wire_item_drop_target(placed: &gtk::Button, entry: &StageEntry, tx: &Tx) {
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn wire_stage_drag(
     placed: &gtk::Button,
     entry: &StageEntry,
     is_temp: bool,
     full_text: &str,
     payload: &dnd::Payload,
+    shape: Option<&TagShape>,
     tx: &Tx,
     dragging: &Rc<Cell<bool>>,
 ) {
@@ -212,8 +368,13 @@ fn wire_stage_drag(
     let rank_class = stage_temp_rank_class(entry.rank);
     placed.add_css_class("stage-temp");
     placed.add_css_class(rank_class);
-    let (btn_ref, dragging_b, tx_b, id) =
-        (placed.downgrade(), dragging.clone(), tx.clone(), entry.id);
+    let (btn_ref, shape_ref, dragging_b, tx_b, id) = (
+        placed.downgrade(),
+        shape.map(|s| s.downgrade()),
+        dragging.clone(),
+        tx.clone(),
+        entry.id,
+    );
     let (dragging_e, tx_e) = (dragging.clone(), tx.clone());
     dnd::stage_drag_source(
         placed,
@@ -227,6 +388,16 @@ fn wire_stage_drag(
                 btn_ref.remove_css_class("stage-boost-pulsing");
                 btn_ref.remove_css_class(rank_class);
                 btn_ref.add_css_class("stage-pinned");
+            }
+            if let Some(sw) = &shape_ref {
+                if let Some(sh) = sw.upgrade() {
+                    sh.set_style(style::tag_palette().stage_pinned());
+                    let pin = gtk::Image::from_icon_name("view-pin-symbolic");
+                    pin.set_pixel_size(11);
+                    pin.add_css_class("stage-pin-icon");
+                    pin.set_widget_name("stage-pin-icon");
+                    sh.set_head_child(Some(&pin));
+                }
             }
             dragging_b.set(true);
             tx_b.emit(Msg::PromoteStage(id));
@@ -353,37 +524,62 @@ impl StageChipView {
         let full_text = entry.staged.text();
         let placed = gtk::Button::new();
         placed.set_tooltip_text(Some(&entry.staged.tooltip()));
-        let labels = build_chip_labels(&entry.staged, &full_text);
         let is_stack = entry.staged.is_stack();
-        if !is_temp || is_stack || labels.compact_box.is_some() {
-            let row = gtk::Box::new(gtk::Orientation::Horizontal, 5);
-            if !is_temp {
-                let pin = gtk::Image::from_icon_name("view-pin-symbolic");
-                pin.set_pixel_size(12);
-                pin.add_css_class("stage-pin-icon");
-                pin.set_widget_name("stage-pin-icon");
-                row.append(&pin);
+        let (labels, shape_opt, base_style_opt) = match &entry.staged {
+            Staged::Tags(_) | Staged::Types(_) => {
+                placed.add_css_class("tag-shape-hit");
+                placed.add_css_class("stage-shape-btn");
+                let (sh, bs, labels) = build_shape_chip(&entry.staged, is_temp);
+                placed.set_child(Some(&sh));
+                (labels, Some(sh), Some(bs))
             }
-            if is_stack {
-                row.append(&stack_icon_widget(18));
+            Staged::Items(_) => {
+                let labels = build_item_chip_labels(&entry.staged, &full_text);
+                if !is_temp || is_stack || labels.compact_box.is_some() {
+                    let row = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+                    if !is_temp {
+                        let pin =
+                            gtk::Image::from_icon_name("view-pin-symbolic");
+                        pin.set_pixel_size(12);
+                        pin.add_css_class("stage-pin-icon");
+                        pin.set_widget_name("stage-pin-icon");
+                        row.append(&pin);
+                    }
+                    if is_stack {
+                        row.append(&stack_icon_widget(18));
+                    }
+                    row.append(&labels.full_widget);
+                    if let Some(cbox) = &labels.compact_box {
+                        row.append(cbox);
+                    }
+                    placed.set_child(Some(&row));
+                } else {
+                    placed.set_child(Some(&labels.full_widget));
+                }
+                (labels, None, None)
             }
-            row.append(&labels.full_widget);
-            if let Some(cbox) = &labels.compact_box {
-                row.append(cbox);
-            }
-            placed.set_child(Some(&row));
-        } else {
-            placed.set_child(Some(&labels.full_widget));
-        }
+        };
         placed.add_css_class(if is_stack { "stack-chip" } else { "tag-chip" });
         wire_chip_click(&placed, entry, &shell.tx);
         wire_item_drop_target(&placed, entry, &shell.tx);
         if glow {
-            schedule_stage_boost_flash(&placed, is_stack);
+            schedule_stage_boost_flash(
+                &placed,
+                is_stack,
+                shape_opt.as_ref(),
+                base_style_opt,
+            );
         }
         let payload = entry.staged.payload(entry.id);
         wire_stage_drag(
-            &placed, entry, is_temp, &full_text, &payload, &shell.tx, dragging,
+            &placed,
+            entry,
+            is_temp,
+            &full_text,
+            &payload,
+            shape_opt.as_ref(),
+            &shell.tx,
+            dragging,
         );
         wire_chip_menu(&placed, entry, is_temp, payload, shell);
         let slot = measure_compact_slot(&placed, &labels);

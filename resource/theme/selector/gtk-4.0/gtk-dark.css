@@ -1,0 +1,15 @@
+@import url("resource:///org/gtk/libgtk/theme/Default/Default-dark.css");
+
+@define-color accent_color #3584e4;
+@define-color danger_color #e01b24;
+@define-color calm_teal #60a6ae;
+@define-color surface_input @theme_base_color;
+@define-color surface_elevated #2b2b2b;
+@define-color surface_elevated_hover #32353a;
+@define-color surface_panel #222226;
+@define-color surface_panel_sub #1d1d21;
+@define-color surface_panel_hover #2c2c34;
+@define-color surface_viewer #161618;
+@define-color fg_elevated #f6f5f4;
+
+@import url("selector.css");

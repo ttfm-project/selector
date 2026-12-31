@@ -14,27 +14,27 @@
     min-width: 0;
     min-height: 0;
     padding: 1px;
-    border: 2px solid transparent;
+    border: 1px solid transparent;
     border-radius: 3px;
 }
 .left-pane-history-current {
     border-color: @accent_color;
 }
 .left-pane-row-active {
-    background-color: alpha(currentColor, 0.14);
+    background-color: alpha(currentColor, 0.12);
     font-weight: bold;
 }
 .left-pane-row-flash {
-    background-color: rgba(53, 132, 228, 0.45);
+    background-color: alpha(@accent_color, 0.28);
 }
 .left-pane-drop-active {
-    outline: 2px dashed @accent_color;
-    outline-offset: -2px;
-    background-color: rgba(53, 132, 228, 0.10);
+    outline: 1px dashed @accent_color;
+    outline-offset: -1px;
+    background-color: alpha(@accent_color, 0.10);
 }
 .left-pane-entry-error {
-    border: 2px solid @danger_color;
-    background-color: rgba(224, 27, 36, 0.08);
+    border: 1px solid @danger_color;
+    background-color: alpha(@danger_color, 0.08);
 }
 button.left-pane-header {
     min-height: 0;
@@ -86,7 +86,7 @@ button.left-pane-header-arrow {
     opacity: 0.72;
 }
 button.left-pane-header-arrow:hover {
-    color: #ffffff;
+    color: @theme_fg_color;
     opacity: 1;
     background-color: transparent;
 }

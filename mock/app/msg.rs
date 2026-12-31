@@ -489,6 +489,7 @@ pub(crate) fn blocked_by_focus(msg: &Msg, has_focus: bool) -> bool {
         | Msg::UpdateDraft(_)
         | Msg::CommitDraft
         | Msg::Dropped(_, Zone::Query)
+        | Msg::Dropped(_, Zone::QueryInsert(_))
         | Msg::Dropped(_, Zone::QueryBlock(_))
         | Msg::OpenCreateMenu { .. }
         | Msg::ClickEmptyCreateCard { .. }

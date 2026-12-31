@@ -8,12 +8,16 @@ use relm4::gtk::gio;
 use relm4::gtk::glib;
 use relm4::gtk::prelude::*;
 
-use super::Tx;
+use super::tag_shape::{TagShape, TagShapeKind};
+use super::{clear, style, Tx};
 use crate::app::Msg;
+#[cfg(test)]
+#[allow(unused_imports)]
+pub use crate::domain::dnd::type_tab_preview_text;
 pub use crate::domain::dnd::{
-    can_accept_drop, extract_cut_types, type_tab_preview_text, Origin, Payload,
-    Zone,
+    can_accept_drop, extract_cut_types, Origin, Payload, Zone,
 };
+use crate::domain::tags::format_tag_label;
 
 #[derive(Clone, Debug, glib::Boxed)]
 #[boxed_type(name = "SelectorPayload")]
@@ -21,14 +25,110 @@ struct Dragged(Payload);
 
 type DragListener = Box<dyn Fn(Option<&Payload>) -> bool>;
 
+struct ActiveBadge {
+    host: gtk::Box,
+    original: gtk::Widget,
+    fallback: Option<(gtk::Label, String)>,
+}
+
 thread_local! {
     static ACTIVE_DRAG: RefCell<Option<Payload>> = const { RefCell::new(None) };
-    static ACTIVE_BADGE: RefCell<Option<(gtk::Label, String)>> =
+    static ACTIVE_BADGE: RefCell<Option<ActiveBadge>> =
         const { RefCell::new(None) };
     static DRAG_LISTENERS: RefCell<Vec<DragListener>> =
         const { RefCell::new(Vec::new()) };
     static FOCUS_ACTIVE: Cell<bool> = const { Cell::new(false) };
     static DRAG_BLOCKED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn build_drag_icon_widget(
+    payload: Option<&Payload>,
+    fallback_text: &str,
+) -> (gtk::Widget, Option<(gtk::Label, String)>) {
+    let pal = style::tag_palette();
+    let lv4 = pal.selected_lv4();
+    match payload {
+        Some(Payload::Tag(tag, _)) => {
+            let sh = TagShape::tag_text(
+                26.0,
+                tag.tag_type().as_str(),
+                &format_tag_label(tag),
+                lv4,
+            );
+            sh.add_css_class("tag-shape-md");
+            (sh.upcast(), None)
+        }
+        Some(Payload::Tags(tags, _)) if !tags.is_empty() => {
+            let first = &tags[0];
+            let sh = TagShape::new(TagShapeKind::Tag, 26.0);
+            sh.add_css_class("tag-shape-md");
+            sh.set_style(lv4);
+            let ty = gtk::Label::new(Some(first.tag_type().as_str()));
+            ty.add_css_class("tag-shape-type");
+            sh.set_type_child(Some(&ty));
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            row.set_valign(gtk::Align::Center);
+            let lbl = gtk::Label::new(Some(&format_tag_label(first)));
+            lbl.add_css_class("tag-shape-label");
+            row.append(&lbl);
+            if tags.len() > 1 {
+                let sfx =
+                    gtk::Label::new(Some(&format!(" (+{})", tags.len() - 1)));
+                sfx.add_css_class("tag-shape-suffix");
+                row.append(&sfx);
+                sh.set_stack_layers(3);
+            }
+            sh.set_label_child(Some(&row));
+            (sh.upcast(), None)
+        }
+        Some(Payload::Type(ty, _)) => {
+            let sh = TagShape::type_text(26.0, ty.as_str(), lv4);
+            sh.add_css_class("tag-shape-md");
+            (sh.upcast(), None)
+        }
+        Some(Payload::Types(tys, _)) if !tys.is_empty() => {
+            let sh = TagShape::new(TagShapeKind::Type, 26.0);
+            sh.add_css_class("tag-shape-md");
+            sh.set_style(lv4);
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            row.set_valign(gtk::Align::Center);
+            let lbl = gtk::Label::new(Some(tys[0].as_str()));
+            lbl.add_css_class("tag-shape-type");
+            row.append(&lbl);
+            if tys.len() > 1 {
+                let sfx =
+                    gtk::Label::new(Some(&format!(" (+{})", tys.len() - 1)));
+                sfx.add_css_class("tag-shape-suffix");
+                row.append(&sfx);
+                sh.set_stack_layers(3);
+            }
+            sh.set_single_child(Some(&row));
+            (sh.upcast(), None)
+        }
+        _ => {
+            let badge = gtk::Label::new(Some(fallback_text));
+            badge.add_css_class("drag-badge");
+            (
+                badge.clone().upcast(),
+                Some((badge, fallback_text.to_string())),
+            )
+        }
+    }
+}
+
+fn attach_drag_badge(drag: &gdk::Drag, payload: Option<&Payload>, text: &str) {
+    let host = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    host.add_css_class("drag-badge-shape");
+    let (original, fallback) = build_drag_icon_widget(payload, text);
+    host.append(&original);
+    gtk::DragIcon::for_drag(drag).set_child(Some(&host));
+    ACTIVE_BADGE.with(|slot| {
+        *slot.borrow_mut() = Some(ActiveBadge {
+            host,
+            original,
+            fallback,
+        });
+    });
 }
 
 pub(crate) fn on_active_drag_changed(
@@ -37,15 +137,50 @@ pub(crate) fn on_active_drag_changed(
     DRAG_LISTENERS.with(|slot| slot.borrow_mut().push(Box::new(listener)));
 }
 
+#[cfg(test)]
 pub(crate) fn set_active_badge(badge: Option<(gtk::Label, String)>) {
-    ACTIVE_BADGE.with(|slot| *slot.borrow_mut() = badge);
+    ACTIVE_BADGE.with(|slot| {
+        *slot.borrow_mut() = badge.map(|(lbl, text)| {
+            let host = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            host.append(&lbl);
+            ActiveBadge {
+                host,
+                original: lbl.clone().upcast(),
+                fallback: Some((lbl, text)),
+            }
+        });
+    });
 }
 
 pub(crate) fn preview_active_badge(override_text: Option<&str>) {
     ACTIVE_BADGE.with(|slot| {
-        if let Some((label, original)) = slot.borrow().as_ref() {
-            let next = override_text.unwrap_or(original);
-            label.set_label(next);
+        let Some(active) = slot
+            .borrow()
+            .as_ref()
+            .map(|a| (a.host.clone(), a.original.clone(), a.fallback.clone()))
+        else {
+            return;
+        };
+        let (host, original, fallback) = active;
+        match override_text {
+            Some(text) => {
+                if let Some((lbl, _)) = &fallback {
+                    lbl.set_label(text);
+                } else {
+                    clear(&host);
+                    let lbl = gtk::Label::new(Some(text));
+                    lbl.add_css_class("drag-badge");
+                    host.append(&lbl);
+                }
+            }
+            None => {
+                if let Some((lbl, orig_text)) = &fallback {
+                    lbl.set_label(orig_text);
+                } else {
+                    clear(&host);
+                    host.append(&original);
+                }
+            }
         }
     });
 }
@@ -55,13 +190,39 @@ pub(crate) fn preview_type_tab_hover(entering: bool) {
         preview_active_badge(None);
         return;
     }
-    let preview = active_drag().as_ref().and_then(type_tab_preview_text);
-    preview_active_badge(preview.as_deref());
+    let Some(types) = active_drag().as_ref().and_then(extract_cut_types) else {
+        return;
+    };
+    let pal = style::tag_palette();
+    let lv4 = pal.selected_lv4();
+    ACTIVE_BADGE.with(|slot| {
+        let Some(host) = slot.borrow().as_ref().map(|a| a.host.clone()) else {
+            return;
+        };
+        clear(&host);
+        let sh = TagShape::new(TagShapeKind::Type, 26.0);
+        sh.add_css_class("tag-shape-md");
+        sh.set_style(lv4);
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        row.set_valign(gtk::Align::Center);
+        let lbl = gtk::Label::new(Some(types[0].as_str()));
+        lbl.add_css_class("tag-shape-type");
+        row.append(&lbl);
+        if types.len() > 1 {
+            let sfx =
+                gtk::Label::new(Some(&format!(" (+{})", types.len() - 1)));
+            sfx.add_css_class("tag-shape-suffix");
+            row.append(&sfx);
+            sh.set_stack_layers(3);
+        }
+        sh.set_single_child(Some(&row));
+        host.append(&sh);
+    });
 }
 
 pub(crate) fn set_active_drag(payload: Option<Payload>) {
     if payload.is_none() {
-        set_active_badge(None);
+        ACTIVE_BADGE.with(|slot| *slot.borrow_mut() = None);
     }
     ACTIVE_DRAG.with(|slot| *slot.borrow_mut() = payload.clone());
     let mut listeners =
@@ -189,11 +350,9 @@ where
     let (begin_lbl, begin_pay) = (label, dragged);
     source.connect_drag_begin(move |_, drag| {
         let text = begin_lbl.borrow().clone();
-        let badge = gtk::Label::new(Some(&text));
-        badge.add_css_class("drag-badge");
-        gtk::DragIcon::for_drag(drag).set_child(Some(&badge));
-        set_active_badge(Some((badge, text)));
-        set_active_drag(begin_pay.borrow().clone());
+        let payload = begin_pay.borrow().clone();
+        attach_drag_badge(drag, payload.as_ref(), &text);
+        set_active_drag(payload);
     });
     source.connect_drag_end(move |_, _, _| set_active_drag(None));
     source.connect_drag_cancel(move |_, _, _| {
@@ -241,10 +400,7 @@ fn hooked_drag_source(
         Some(provider(prep_payload.clone(), &[]))
     });
     source.connect_drag_begin(move |_, drag| {
-        let badge = gtk::Label::new(Some(&badge_text));
-        badge.add_css_class("drag-badge");
-        gtk::DragIcon::for_drag(drag).set_child(Some(&badge));
-        set_active_badge(Some((badge, badge_text.clone())));
+        attach_drag_badge(drag, Some(&payload), &badge_text);
         set_active_drag(Some(payload.clone()));
         on_begin();
     });

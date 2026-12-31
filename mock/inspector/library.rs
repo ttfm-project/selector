@@ -28,9 +28,11 @@ use crate::domain::tags::{
     format_tag_label,
 };
 use crate::kit::dnd::{self, Origin, Payload, Zone};
+use crate::kit::tag_shape::{TagShape, TagShapeKind};
 use crate::kit::wrap_box::WrapBox;
 use crate::kit::{
-    clear, on_click, set_class, tag_menu_with_mode, type_menu, Tx, UiShell,
+    clear, on_click, set_class, style, tag_menu_with_mode, type_menu, Tx,
+    UiShell,
 };
 use crate::query_bar::QueryFunc;
 
@@ -93,6 +95,8 @@ pub(super) fn build_trash_button(tx: &Tx) -> gtk::Button {
 
 pub(super) struct AddButton {
     pub(super) button: gtk::Button,
+    shape: TagShape,
+    kind: SideAddKind,
     wanted: Rc<RefCell<String>>,
     shown: RefCell<(String, u64)>,
 }
@@ -106,10 +110,22 @@ impl AddButton {
     ) -> Self {
         let button = gtk::Button::new();
         button.set_widget_name(widget_name);
-        button.add_css_class("tag-chip");
+        button.add_css_class("tag-shape-hit");
         button.set_halign(gtk::Align::Start);
         button.set_tooltip_text(Some(tooltip));
         button.set_visible(false);
+        let shape_kind = if kind == SideAddKind::CreateType {
+            TagShapeKind::Type
+        } else {
+            TagShapeKind::Tag
+        };
+        let shape = TagShape::new(shape_kind, 26.0);
+        shape.add_css_class("tag-shape-md");
+        shape.set_style(style::tag_palette().outline_dashed());
+        let plus = gtk::Image::from_icon_name("list-add-symbolic");
+        plus.set_pixel_size(12);
+        shape.set_head_child(Some(&plus));
+        button.set_child(Some(&shape));
         let wanted = Rc::new(RefCell::new(String::new()));
         let (adding, text_ref) = (tx.clone(), wanted.clone());
         button.connect_clicked(move |_| {
@@ -118,6 +134,8 @@ impl AddButton {
         });
         Self {
             button,
+            shape,
+            kind,
             wanted,
             shown: RefCell::new((String::new(), u64::MAX)),
         }
@@ -125,7 +143,24 @@ impl AddButton {
 
     pub(super) fn set_state(&self, text: &str, visible: bool) {
         self.button.set_visible(visible);
-        self.button.set_label(&format!("+ ({text})"));
+        if self.kind == SideAddKind::CreateType {
+            let ty = gtk::Label::new(Some(text.trim_end_matches(':')));
+            ty.add_css_class("tag-shape-type");
+            self.shape.set_single_child(Some(&ty));
+        } else if let Some((ty_s, lbl_s)) = text.split_once(':') {
+            self.shape.set_kind(TagShapeKind::Tag);
+            let ty = gtk::Label::new(Some(ty_s));
+            ty.add_css_class("tag-shape-type");
+            let lbl = gtk::Label::new(Some(lbl_s));
+            lbl.add_css_class("tag-shape-label");
+            self.shape.set_type_child(Some(&ty));
+            self.shape.set_label_child(Some(&lbl));
+        } else {
+            self.shape.set_kind(TagShapeKind::Type);
+            let ty = gtk::Label::new(Some(text));
+            ty.add_css_class("tag-shape-type");
+            self.shape.set_single_child(Some(&ty));
+        }
         *self.wanted.borrow_mut() = text.to_string();
     }
 
@@ -234,14 +269,24 @@ impl Side {
     ) -> TypeChipEntry {
         let tag_type = &entry.tag_type;
         let base_text = type_chip_text(tag_type);
-        let text = self.modes.effective_func().display_chip(&base_text);
+        let func = self.modes.effective_func();
+        let text = func.display_chip(&base_text);
         let chip_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         chip_box.add_css_class("tag-chip");
+        chip_box.add_css_class("tag-shape-host");
         chip_box.set_tooltip_text(Some(&text));
-        let label = gtk::Label::new(Some(&text));
+        let inner_slot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        inner_slot.set_valign(gtk::Align::Center);
+        let shape = TagShape::new(TagShapeKind::Type, 26.0);
+        shape.add_css_class("tag-shape-md");
+        shape.set_style(style::tag_palette().outline_default());
+        let label = gtk::Label::new(Some(tag_type.as_str()));
+        label.add_css_class("tag-shape-type");
         label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
         label.set_max_width_chars(26);
-        chip_box.append(&label);
+        shape.set_single_child(Some(&label));
+        inner_slot.append(&shape);
+        chip_box.append(&inner_slot);
         let click = gtk::GestureClick::new();
         click.set_button(gdk::BUTTON_PRIMARY);
         let mods = Rc::new(Cell::new(gdk::ModifierType::empty()));
@@ -339,12 +384,18 @@ impl Side {
             Some((badge, dnd::provider(payload, &[])))
         });
         flow.append(&chip_box);
-        TypeChipEntry {
+        let entry = TypeChipEntry {
             tag_type: tag_type.clone(),
             match_kind: entry.match_kind,
             widget: chip_box,
+            inner_slot,
+            shape,
             label,
-        }
+            func_state: Rc::new(Cell::new(QueryFunc::Id)),
+            active_frame: Rc::new(RefCell::new(None)),
+        };
+        entry.set_func_wrapper(func);
+        entry
     }
 
     fn load_tags(&self, list: &Listing) {
@@ -580,10 +631,13 @@ impl Side {
         let tag_type = &entry.tag_type;
         let name = tag_type.to_string();
         let base_text = type_chip_text(tag_type);
-        let text = self.modes.effective_func().display_chip(&base_text);
+        let func = self.modes.effective_func();
+        let text = func.display_chip(&base_text);
         let (base_class, unremovable) = type_chip_classes(tag_type);
+        let pal = style::tag_palette();
         let chip_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         chip_box.add_css_class(base_class);
+        chip_box.add_css_class("tag-shape-host");
         set_class(&chip_box, "tag-chip-unremovable", unremovable);
         set_class(
             &chip_box,
@@ -602,10 +656,37 @@ impl Side {
         } else {
             format!("{name}:* (クリックで展開 / ドラッグで {name}:*)")
         }));
-        let label = gtk::Label::new(Some(&text));
+        let shape = TagShape::new(TagShapeKind::Type, 26.0);
+        shape.add_css_class("tag-shape-md");
+        shape.add_css_class("tag-shape-bold");
+        shape.set_style(if entry.match_kind == TypeMatch::Exact {
+            pal.exact()
+        } else if entry.match_kind == TypeMatch::Indirect {
+            pal.indirect()
+        } else if base_class == "tag-chip-forbidden" {
+            pal.forbidden()
+        } else if unremovable {
+            pal.unremovable()
+        } else {
+            pal.outline_default()
+        });
+        let label = gtk::Label::new(Some(&name));
+        label.add_css_class("tag-shape-type");
         label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
         label.set_max_width_chars(26);
-        chip_box.append(&label);
+        shape.set_single_child(Some(&label));
+        if func != QueryFunc::Id {
+            let frame = crate::kit::tag_shape::wrap_in_func_bracket(
+                func.button_label(),
+                func.menu_label(),
+                pal.calm_teal,
+                &shape,
+            );
+            chip_box.append(&frame);
+        } else {
+            chip_box.append(&shape);
+        }
+        let _ = text;
 
         let click = gtk::GestureClick::new();
         click.set_button(gdk::BUTTON_PRIMARY);
@@ -1079,6 +1160,7 @@ fn build_library_tag_chip(
     );
     let root = &known.root;
     set_class(root, "tag-chip-unremovable", unremovable);
+    known.set_func_wrapper(func);
     root.set_visible(visible);
     let zone = Zone::Chip(tag.clone(), Origin::Library);
     dnd::drop_target(root, &shell.tx, move || zone.clone());

@@ -16,7 +16,10 @@ use crate::domain::selection::ChipSelection;
 use crate::domain::tags::{format_tag_display, tag_text};
 use crate::kit::dnd::{self, Origin, Payload};
 pub(super) use crate::kit::identicon::CompactTagChip;
-use crate::kit::{set_class, UiShell};
+use crate::kit::tag_shape::{
+    wrap_in_func_bracket, BracketFrame, TagShape, TagShapeStyle,
+};
+use crate::kit::{clear, set_class, style, UiShell};
 use crate::query_bar::{ChipQueryRole, QueryChipStates, QueryFunc};
 
 #[derive(Clone)]
@@ -33,7 +36,69 @@ pub(super) struct TypeChipEntry {
     pub(super) tag_type: TagType,
     pub(super) match_kind: TypeMatch,
     pub(super) widget: gtk::Box,
+    pub(super) inner_slot: gtk::Box,
+    pub(super) shape: TagShape,
     pub(super) label: gtk::Label,
+    pub(super) func_state: Rc<Cell<QueryFunc>>,
+    pub(super) active_frame: Rc<RefCell<Option<BracketFrame>>>,
+}
+
+impl TypeChipEntry {
+    pub(super) fn set_func_wrapper(&self, func: QueryFunc) {
+        if self.func_state.get() == func {
+            return;
+        }
+        if let Some(parent) = self.shape.parent() {
+            if let Ok(bx) = parent.downcast::<gtk::Box>() {
+                bx.remove(&self.shape);
+            }
+        }
+        clear(&self.inner_slot);
+        self.active_frame.replace(None);
+        if func == QueryFunc::Id {
+            self.inner_slot.append(&self.shape);
+        } else {
+            let pal = style::tag_palette();
+            let frame = wrap_in_func_bracket(
+                func.button_label(),
+                func.menu_label(),
+                pal.calm_teal,
+                &self.shape,
+            );
+            self.inner_slot.append(&frame);
+            self.active_frame.replace(Some(frame));
+        }
+        self.func_state.set(func);
+    }
+}
+
+fn shape_style_for(
+    base_class: &str,
+    role: Option<ChipQueryRole>,
+    exact: bool,
+    unremovable: bool,
+    indirect: bool,
+) -> TagShapeStyle {
+    let pal = style::tag_palette();
+    if role == Some(ChipQueryRole::Or) {
+        pal.selected()
+    } else if exact {
+        pal.exact()
+    } else if role == Some(ChipQueryRole::And) {
+        pal.query_and()
+    } else if role == Some(ChipQueryRole::Not) {
+        pal.query_not()
+    } else if role == Some(ChipQueryRole::Nest) {
+        pal.query_nest()
+    } else if base_class == "tag-chip-forbidden" {
+        pal.forbidden()
+    } else if indirect {
+        pal.indirect()
+    } else if unremovable {
+        pal.unremovable()
+    } else {
+        pal.outline_default()
+    }
 }
 
 pub(super) fn apply_chip_visual(
@@ -79,12 +144,18 @@ impl SelectableChip<TypedTag> for ChipEntry {
     }
 
     fn set_visual(&self, role: Option<ChipQueryRole>, exact: bool) {
-        apply_chip_visual(
-            self.compact.root.upcast_ref(),
+        let w = self.compact.root.upcast_ref::<gtk::Widget>();
+        let unremovable = w.has_css_class("tag-chip-unremovable");
+        let indirect = w.has_css_class("tag-chip-indirect");
+        apply_chip_visual(w, self.base_class, role, exact);
+        self.compact.set_shape_style(shape_style_for(
             self.base_class,
             role,
             exact,
-        );
+            unremovable,
+            indirect,
+        ));
+        self.compact.set_bold(exact);
     }
 }
 
@@ -98,18 +169,20 @@ impl SelectableChip<TagType> for TypeChipEntry {
     }
 
     fn set_visual(&self, role: Option<ChipQueryRole>, exact: bool) {
-        let w = self.widget.upcast_ref();
-        apply_chip_visual(
-            w,
+        let w = self.widget.upcast_ref::<gtk::Widget>();
+        let is_exact = exact || self.match_kind == TypeMatch::Exact;
+        let is_indirect = self.match_kind == TypeMatch::Indirect;
+        let unremovable = w.has_css_class("tag-chip-unremovable");
+        apply_chip_visual(w, "tag-chip", role, is_exact);
+        set_class(w, "tag-chip-indirect", is_indirect);
+        self.shape.set_style(shape_style_for(
             "tag-chip",
             role,
-            exact || self.match_kind == TypeMatch::Exact,
-        );
-        set_class(
-            w,
-            "tag-chip-indirect",
-            self.match_kind == TypeMatch::Indirect,
-        );
+            is_exact,
+            unremovable,
+            is_indirect,
+        ));
+        set_class(&self.shape, "tag-shape-bold", is_exact);
     }
 }
 
@@ -136,6 +209,7 @@ pub(super) fn sync_chip_classes<T: Clone + PartialEq, C: SelectableChip<T>>(
     }
 }
 
+#[cfg(test)]
 pub(super) fn tag_chip_label(text: &str, base_class: &str) -> gtk::Label {
     let label = gtk::Label::new(Some(text));
     label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);

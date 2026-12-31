@@ -1,47 +1,46 @@
 .trash-active {
-    border: 2px solid @danger_color;
-    background-color: rgba(224, 27, 36, 0.18);
+    border: 1px solid @danger_color;
+    background-color: alpha(@danger_color, 0.11);
     color: @danger_color;
 }
 .side-trash-button.trash-drop-ready {
-    border: 1.5px solid rgba(224, 27, 36, 0.55);
-    background-color: rgba(224, 27, 36, 0.10);
-    color: #f66151;
+    border: 1px solid alpha(@danger_color, 0.60);
+    background-color: alpha(@danger_color, 0.10);
+    color: @danger_color;
 }
 .side-trash-button.trash-drop-ready:drop(active) {
-    border: 2px solid @danger_color;
-    background-color: rgba(224, 27, 36, 0.24);
-    color: #ff7b63;
+    border: 1px solid @danger_color;
+    background-color: alpha(@danger_color, 0.18);
+    color: @danger_color;
 }
 .side-trash-button.trash-drop-forbidden .trash-base-icon {
     opacity: 0.32;
 }
 .trash-forbidden-icon {
-    color: rgba(255, 255, 255, 0.90);
+    color: alpha(currentColor, 0.90);
 }
 .delete-preview-bar {
     padding: 8px 12px;
     border-radius: 8px;
-    border: 1.5px solid rgba(224, 27, 36, 0.70);
-    background-color: rgba(224, 27, 36, 0.12);
+    border: 1px solid alpha(@danger_color, 0.72);
+    background-color: alpha(@danger_color, 0.10);
 }
 .delete-preview-icon {
     color: @danger_color;
 }
 .trash-mode .items-grid > child:selected .item-card {
-    border: 2px solid @danger_color;
-    background-color: rgba(224, 27, 36, 0.16);
+    border: 1px solid @danger_color;
+    background-color: alpha(@danger_color, 0.11);
 }
 .trash-mode .items-grid > child:selected .item-id-tab {
-    margin: 12px 0 0 12px;
-    border-radius: 8px 0 8px 0;
     background-image: linear-gradient(
-        rgba(224, 27, 36, 0.16),
-        rgba(224, 27, 36, 0.16)
+        alpha(@danger_color, 0.11),
+        alpha(@danger_color, 0.11)
     );
 }
 .trash-mode columnview > listview > row:selected {
-    background-color: rgba(224, 27, 36, 0.16);
+    background-color: alpha(@danger_color, 0.11);
+    box-shadow: inset 0 0 0 1px alpha(@danger_color, 0.80);
 }
 .trash-checkbox {
     min-width: 18px;

@@ -528,6 +528,7 @@ mod preview_model_tests {
             mb.submit(
                 format!("# Title {idx}\n"),
                 PathBuf::from("README.md"),
+                true,
                 reply,
             );
             rxs.push(rx);

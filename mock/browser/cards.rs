@@ -198,7 +198,7 @@ pub(in crate::browser) fn build_item_icon(
         shared,
         &fav_icon,
         pixel_size,
-        host.color(),
+        crate::kit::style::tag_palette().neutral_fg,
         host.scale_factor(),
     );
     widget.set_widget_name("item-main-icon");
@@ -228,7 +228,7 @@ fn build_card_tag_icons(
     row.add_css_class("card-tag-icons");
     row.set_halign(gtk::Align::Center);
     row.set_size_request(-1, 20);
-    let fg = card.color();
+    let fg = crate::kit::style::tag_palette().neutral_fg;
     let scale = card.scale_factor();
     for tag in &tags {
         let (tip, icon) = resolve_card_tag(shared, card, tag);

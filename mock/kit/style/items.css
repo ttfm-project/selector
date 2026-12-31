@@ -32,21 +32,8 @@ gridview.items-grid {
     background-color: alpha(currentColor, 0.06);
 }
 .items-grid > child:selected .item-card {
-    padding: 9px;
-    border: 2px solid @accent_color;
-    background-color: rgba(53, 132, 228, 0.16);
-}
-.items-grid > child:selected .item-card.item-card-icon-small {
-    padding: 19px 5px 7px 5px;
-}
-.items-grid > child:selected .item-card.item-card-icon-medium {
-    padding: 25px 7px 7px 7px;
-}
-.items-grid > child:selected .item-card.item-card-icon-large {
-    padding: 25px 9px 9px 9px;
-}
-.items-grid > child:selected .item-card.item-card-thumb {
-    padding: 7px;
+    border: 1px solid @accent_color;
+    background-color: alpha(@accent_color, 0.10);
 }
 .item-id-tab {
     margin: 11px 0 0 11px;
@@ -70,20 +57,14 @@ gridview.items-grid {
     );
 }
 .items-grid > child:selected .item-id-tab {
-    margin: 12px 0 0 12px;
-    border-radius: 8px 0 8px 0;
     background-image: linear-gradient(
-        rgba(53, 132, 228, 0.16),
-        rgba(53, 132, 228, 0.16)
+        alpha(@accent_color, 0.10),
+        alpha(@accent_color, 0.10)
     );
 }
 .item-id-tab:not(.item-id-tab-volatile):hover .origin-id-icon {
-    color: #ffffff;
+    color: @theme_fg_color;
     opacity: 1.0;
-}
-columnview > listview > row:not(:selected):hover {
-    background-color: transparent;
-    background-image: none;
 }
 columnview > listview > row > cell {
     padding: 0;
@@ -173,14 +154,14 @@ button.list-columns-header-btn:active {
 }
 .items-view-menu button.items-view-menu-toggle:hover {
     opacity: 1.0;
-    color: #ffffff;
+    color: @theme_fg_color;
     background-color: transparent;
     background-image: none;
     box-shadow: none;
 }
 .items-view-menu button.items-view-menu-toggle:active {
     opacity: 1.0;
-    color: #ffffff;
+    color: @theme_fg_color;
     background-color: transparent;
     background-image: none;
     box-shadow: none;
@@ -197,8 +178,8 @@ button.list-columns-header-btn:active {
     min-height: 4px;
 }
 .items-view-menu scale > trough > highlight {
-    background-color: rgba(255, 255, 255, 0.68);
-    border-color: rgba(255, 255, 255, 0.68);
+    background-color: alpha(currentColor, 0.52);
+    border-color: alpha(currentColor, 0.52);
 }
 .items-view-menu scale.horizontal > marks.bottom {
     margin-top: 3px;
@@ -219,24 +200,24 @@ button.list-columns-header-btn:active {
     min-height: 12px;
     margin: -5px;
     border-radius: 999px;
-    border: 1px solid #ffffff;
+    border: 1px solid alpha(currentColor, 0.45);
     background-image: none;
-    background-color: #f4f6f8;
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+    background-color: @surface_elevated;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
 }
 .items-view-menu scale > trough > slider:hover,
 .items-view-menu scale.horizontal.marks-after:not(.marks-before)
     > trough > slider:hover {
     background-image: none;
-    background-color: #ffffff;
-    border-color: #ffffff;
+    background-color: @surface_elevated_hover;
+    border-color: alpha(currentColor, 0.65);
 }
 .items-view-menu scale > trough > slider:active,
 .items-view-menu scale.horizontal.marks-after:not(.marks-before)
     > trough > slider:active {
     background-image: none;
-    background-color: #e2e7ef;
-    border-color: #ffffff;
+    background-color: @surface_panel_hover;
+    border-color: alpha(currentColor, 0.78);
 }
 .card-tag-divider {
     min-height: 1px;
@@ -254,7 +235,7 @@ button.list-columns-header-btn:active {
 }
 .card-tag-icon:hover {
     opacity: 1.0;
-    color: #ffffff;
+    color: @theme_fg_color;
     background-color: transparent;
 }
 .thumb-frame {
@@ -343,9 +324,9 @@ button.list-columns-header-btn:active {
 .item-drop-cell.item-drop-group-active .item-card,
 .item-drop-cell.item-drop-group-active .item-media-row,
 .item-drop-cell.item-drop-group-active .item-row {
-    outline: 2px dashed @accent_color;
-    outline-offset: -2px;
-    background-color: rgba(53, 132, 228, 0.12);
+    outline: 1px dashed @accent_color;
+    outline-offset: -1px;
+    background-color: alpha(@accent_color, 0.10);
 }
 button.empty-create-card {
     min-width: 112px;

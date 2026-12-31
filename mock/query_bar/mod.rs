@@ -21,17 +21,20 @@ pub use self::chips::{
     remove_or_tag, remove_or_type, ChipQueryRole, QueryChipStates,
 };
 pub use self::tokens::{
-    apply_func_to_block, block_has_parts, blocks, delete_block, invalid_blocks,
-    is_blockable, is_func_open, is_operator, is_paren, join_all_and,
-    join_all_diff, join_all_nest, join_all_or, join_blocks, join_chain_with,
-    join_operands_with, join_with, normalize_blocks, normalize_pasted_query,
-    normalized, operators, part_candidate_query, part_text, partial_type,
-    replace_block_part, validate, wrap_blocks, BlockPart, QueryFunc,
+    apply_func_to_block, block_has_parts, blocks, delete_block,
+    insert_operands_at, invalid_blocks, is_blockable, is_operator, is_paren,
+    join_all_and, join_all_diff, join_all_nest, join_all_or, join_blocks,
+    join_chain_with, join_operands_with, join_with, normalize_blocks,
+    normalize_pasted_query, normalized, operators, parse_query_tree,
+    part_candidate_query, part_text, partial_type, replace_block_part,
+    split_comparison_label, validate, wrap_blocks, BlockPart, QueryElem,
+    QueryFunc,
 };
 #[cfg(test)]
 #[allow(unused_imports)]
 pub use self::tokens::{
-    is_open_paren, is_projection_or_nest_expr, join_and, join_diff, join_nest,
+    is_func_open, is_open_paren, is_projection_or_nest_expr, join_and,
+    join_diff, join_nest,
 };
 
 pub const STAR_QUERY: &str = "*:*";
@@ -325,7 +328,7 @@ impl QueryBar {
 // --- bar ---
 
 use self::adder::{Adder, Mode};
-use self::block::{block, BlockView};
+use self::block::{build_query_tree, BlockView, BracketHandle};
 use crate::domain::identicon::{plan_label_compaction, CompactSlot};
 use crate::kit::dnd::{self, Zone};
 use crate::kit::overlay::WeakPanel;
@@ -352,6 +355,8 @@ pub struct Bar {
     error: gtk::Button,
     tokens: RefCell<Vec<String>>,
     block_views: Rc<RefCell<Vec<BlockView>>>,
+    bracket_handles: Rc<RefCell<Vec<BracketHandle>>>,
+    gap_widgets: Rc<RefCell<Vec<gtk::Widget>>>,
     last_blocks_budget: Rc<Cell<i32>>,
     syncing: Rc<Cell<bool>>,
     pending_drafts: Rc<RefCell<VecDeque<String>>>,
@@ -647,7 +652,28 @@ impl Bar {
         frame.add_controller(click);
         let adder_ref = blank.adder.root.clone();
         let block_views: Rc<RefCell<Vec<BlockView>>> = Rc::default();
+        let bracket_handles: Rc<RefCell<Vec<BracketHandle>>> = Rc::default();
+        let gap_widgets: Rc<RefCell<Vec<gtk::Widget>>> = Rc::default();
         let last_blocks_budget = Rc::new(Cell::new(0));
+        let b_drag = Rc::downgrade(&bracket_handles);
+        let g_drag = Rc::downgrade(&gap_widgets);
+        dnd::on_active_drag_changed(move |payload| {
+            let (Some(brackets), Some(gaps)) =
+                (b_drag.upgrade(), g_drag.upgrade())
+            else {
+                return false;
+            };
+            let expand = payload.is_some_and(|p| {
+                dnd::can_accept_drop(p, &Zone::Query, dnd::is_focus_active())
+            });
+            for h in brackets.borrow().iter() {
+                h.set_expanded(expand);
+            }
+            for g in gaps.borrow().iter() {
+                g.set_visible(expand);
+            }
+            true
+        });
         let blocks_page = scrolled(&row, true);
         let hadj = blocks_page.hadjustment();
         for_resize(
@@ -703,6 +729,8 @@ impl Bar {
             error,
             tokens: RefCell::default(),
             block_views,
+            bracket_handles,
+            gap_widgets,
             last_blocks_budget,
             syncing,
             pending_drafts,
@@ -720,29 +748,42 @@ impl Bar {
         if rebuilt {
             self.shell.panel.close_inside(&self.frame);
             clear(&self.blocks);
-            let mut views = Vec::with_capacity(tokens.len());
-            for (index, token) in tokens.iter().enumerate() {
-                let view = block(&self.shell, &self.completer, index, token);
-                self.blocks.append(&view.root);
-                views.push(view);
+            let built = build_query_tree(
+                &self.blocks,
+                &self.shell,
+                &self.completer,
+                &tokens,
+            );
+            let drag_expand = dnd::active_drag().is_some_and(|p| {
+                dnd::can_accept_drop(&p, &Zone::Query, dnd::is_focus_active())
+            });
+            for h in &built.brackets {
+                h.set_expanded(drag_expand);
             }
-            self.block_views.replace(views);
+            for g in &built.gap_widgets {
+                g.set_visible(drag_expand);
+            }
+            self.block_views.replace(built.views);
+            self.bracket_handles.replace(built.brackets);
+            self.gap_widgets.replace(built.gap_widgets);
         }
         let invalid = match query.error {
             Some(_) => invalid_blocks(&tokens),
             None => Vec::new(),
         };
         let selected = query.selected_blocks();
-        let mut child = self.blocks.first_child();
-        for index in 0..tokens.len() {
-            let Some(block) = child else {
-                break;
-            };
-            let is_selected = selected
-                .is_some_and(|(start, end)| (start..=end).contains(&index));
-            set_class(&block, "block-selected", is_selected);
-            set_class(&block, "tag-chip-error", invalid.contains(&index));
-            child = block.next_sibling();
+        for view in self.block_views.borrow().iter() {
+            let is_selected = selected.is_some_and(|(start, end)| {
+                view.token_indices()
+                    .iter()
+                    .any(|idx| (start..=end).contains(idx))
+            });
+            let is_invalid =
+                view.token_indices().iter().any(|idx| invalid.contains(idx));
+            set_class(&view.root, "block-selected", is_selected);
+            set_class(&view.root, "tag-chip-error", is_invalid);
+            view.set_selected(is_selected);
+            view.set_error(is_invalid);
         }
         self.tokens.replace(tokens);
         if rebuilt {

@@ -12,6 +12,7 @@ pub mod identicon;
 pub mod overlay;
 pub mod style;
 pub mod tag_menus;
+pub mod tag_shape;
 pub mod window;
 pub mod wrap_box;
 

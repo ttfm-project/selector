@@ -100,6 +100,7 @@ pub enum Zone {
     SideFuncButton(QueryFunc),
     SideFinder,
     Query,
+    QueryInsert(usize),
     QueryBlock(usize),
     Center,
     Item(DropItemTarget),
@@ -166,6 +167,15 @@ pub enum DropAction {
         consume_func: bool,
     },
     AppendQueryIds(Vec<ItemId>),
+    InsertQueryOperands {
+        index: usize,
+        operands: Vec<String>,
+        consume_func: bool,
+    },
+    InsertQueryIds {
+        index: usize,
+        ids: Vec<ItemId>,
+    },
     ApplyFuncToBlock {
         index: usize,
         func: QueryFunc,
@@ -300,6 +310,7 @@ pub fn extract_cut_types(payload: &Payload) -> Option<Vec<TagType>> {
     }
 }
 
+#[cfg(test)]
 pub fn type_tab_preview_text(payload: &Payload) -> Option<String> {
     let types = extract_cut_types(payload)?;
     match types.as_slice() {
@@ -449,7 +460,9 @@ pub fn can_accept_drop(payload: &Payload, zone: &Zone, focused: bool) -> bool {
                 | Payload::Type(..)
                 | Payload::Types(..)
         ),
-        Zone::Query => !focused && !matches!(payload, Payload::Func(_)),
+        Zone::Query | Zone::QueryInsert(_) => {
+            !focused && !matches!(payload, Payload::Func(_))
+        }
         Zone::QueryBlock(_) => {
             !focused
                 && matches!(payload, Payload::Func(f) if *f != QueryFunc::Id)

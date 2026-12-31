@@ -40,8 +40,9 @@ use crate::domain::tags::{
 use crate::domain::{QueryCompleter, TagCatalog};
 use crate::kit::icons::resource_icon_image;
 use crate::kit::identicon::label_identicon_widget;
+use crate::kit::tag_shape::{TagShape, TagShapeKind};
 use crate::kit::wrap_box::WrapBox;
-use crate::kit::{clear, set_class, UiShell};
+use crate::kit::{clear, set_class, style, UiShell};
 
 pub(super) struct TagWidgetEntry {
     pub(super) key: String,
@@ -49,7 +50,9 @@ pub(super) struct TagWidgetEntry {
     pub(super) in_stowed: bool,
     pub(super) group_idx: usize,
     pub(super) view_mode: FocusTagViewMode,
+    pub(super) in_multi: bool,
     pub(super) widget: glib::WeakRef<gtk::Box>,
+    pub(super) shape: glib::WeakRef<TagShape>,
 }
 
 pub(super) struct TagAreaState {
@@ -203,6 +206,7 @@ pub(super) fn disable_label_hyphens(label: &gtk::Label) {
     label.set_attributes(Some(&attrs));
 }
 
+#[allow(dead_code)]
 pub(super) fn build_cloud_label_box(
     item: &FocusTagItem,
     font_px: f64,
@@ -1550,27 +1554,34 @@ impl FocusTagAreaInner {
         let btn = gtk::Button::new();
         btn.set_widget_name("fc-quick-add-btn");
         btn.add_css_class("fc-quick-add-btn");
+        btn.add_css_class("tag-shape-hit");
         btn.set_cursor_from_name(Some("pointer"));
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let pal = style::tag_palette();
+        let shape = TagShape::new(TagShapeKind::Tag, 26.0);
+        shape.add_css_class("tag-shape-md");
+        shape.set_style(pal.ghost());
         let plus = gtk::Image::from_icon_name("list-add-symbolic");
-        plus.set_pixel_size(13);
+        plus.set_pixel_size(12);
+        shape.set_head_child(Some(&plus));
+        let ty = gtk::Label::new(Some(tag.tag_type().as_str()));
+        ty.add_css_class("tag-shape-type");
+        shape.set_type_child(Some(&ty));
+        let lbl_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        lbl_row.set_valign(gtk::Align::Center);
         let dest = if is_stowed {
             "収納へ付与"
         } else {
             "付与"
         };
-        let text = gtk::Label::new(Some(&format!("「{tag}」を{dest}")));
-        text.set_hexpand(true);
-        text.set_halign(gtk::Align::Fill);
-        text.set_width_chars(0);
-        text.set_xalign(0.0);
+        let text = gtk::Label::new(Some(&format!("{} ({dest})", tag.label)));
+        text.add_css_class("tag-shape-label");
         text.set_ellipsize(pango::EllipsizeMode::End);
         let kbd = gtk::Label::new(Some("Enter"));
         kbd.add_css_class("fc-kbd-hint");
-        row.append(&plus);
-        row.append(&text);
-        row.append(&kbd);
-        btn.set_child(Some(&row));
+        lbl_row.append(&text);
+        lbl_row.append(&kbd);
+        shape.set_label_child(Some(&lbl_row));
+        btn.set_child(Some(&shape));
         let (i_c, tag_c) = (Rc::clone(self), tag.clone());
         btn.connect_clicked(move |_| {
             if let Some(entry) = i_c
@@ -1631,6 +1642,39 @@ impl FocusTagAreaInner {
             }
             if tags.is_empty() && quick_add.is_none() {
                 append_empty(&list_box, empty_text, empty_hint);
+            } else if view_mode == FocusTagViewMode::TagList {
+                let mut i = 0;
+                while i < tags.len() {
+                    let ty = tags[i].tag_type.as_str();
+                    let mut end = i + 1;
+                    while end < tags.len() && tags[end].tag_type == ty {
+                        end += 1;
+                    }
+                    let g_idx = group_idx_for(ty);
+                    let is_sep = i > 0;
+                    if end - i >= 2 {
+                        list_box.append(&self.build_multi_label_group(
+                            &tags[i..end],
+                            in_stowed,
+                            g_idx,
+                            is_sep,
+                            type_col_w,
+                        ));
+                    } else {
+                        list_box.append(&self.build_tag_item(
+                            &tags[i],
+                            in_stowed,
+                            g_idx,
+                            view_mode,
+                            false,
+                            is_sep,
+                            type_col_w,
+                            CLOUD_MID_PX,
+                            0.5,
+                        ));
+                    }
+                    i = end;
+                }
             } else {
                 let mut prev: Option<&str> = None;
                 for tag in tags {
@@ -1969,6 +2013,146 @@ impl FocusTagAreaInner {
         drawer
     }
 
+    fn build_multi_label_group(
+        self: &Rc<Self>,
+        items: &[FocusTagItem],
+        in_stowed: bool,
+        group_idx: usize,
+        is_sep: bool,
+        type_col_w: i32,
+    ) -> gtk::Box {
+        let group_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        group_row.add_css_class("fc-list-row");
+        group_row.set_hexpand(true);
+        set_class(&group_row, "fc-list-group-sep", is_sep);
+
+        let pal = style::tag_palette();
+        let sh = TagShape::new(TagShapeKind::MultiLabelTag, 25.0);
+        sh.add_css_class("tag-shape-md");
+        sh.set_style(pal.focus_card());
+        sh.set_type_min_width(type_col_w);
+        sh.set_type_align(gtk::Align::Start);
+        sh.set_hexpand(true);
+        sh.set_halign(gtk::Align::Fill);
+
+        let first = &items[0];
+        let (needle, tokens) = {
+            let st = self.state.borrow();
+            (
+                st.filter.trim().to_lowercase(),
+                parse_filter_tokens(&st.filter),
+            )
+        };
+        let first_masks = (!tokens.is_empty()).then(|| {
+            compute_filter_match_masks(
+                &first.tag_type,
+                &first.display_label,
+                &tokens,
+            )
+        });
+        let ty_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        ty_box.set_valign(gtk::Align::Center);
+        ty_box.set_hexpand(true);
+        let ty_lbl = gtk::Label::new(Some(first.tag_type.as_str()));
+        ty_lbl.set_widget_name("fc-row-type-col");
+        ty_lbl.add_css_class("fc-row-type-col");
+        ty_lbl.add_css_class("tag-shape-type");
+        if let Some((ty_m, _)) = &first_masks {
+            ty_lbl.set_markup(&format_highlighted_markup(
+                &first.tag_type,
+                ty_m,
+                COLOR_TYPE_MATCH,
+                COLOR_TYPE_UNMATCH,
+            ));
+        }
+        ty_lbl.set_xalign(0.0);
+        ty_lbl.set_halign(gtk::Align::Fill);
+        ty_lbl.set_hexpand(true);
+        ty_lbl.set_valign(gtk::Align::Center);
+        disable_label_hyphens(&ty_lbl);
+        ty_lbl.set_wrap(true);
+        ty_lbl.set_wrap_mode(pango::WrapMode::WordChar);
+        ty_lbl.set_max_width_chars(1);
+        ty_box.append(&ty_lbl);
+        attach_tag_drag_source(&ty_box, first, false, self);
+        sh.set_type_child(Some(&ty_box));
+
+        let zone = if in_stowed { "stowed" } else { "main" };
+        let type_rank = self.catalog.type_rank(&first.tag.tag_type());
+        let mut label_widgets: Vec<gtk::Widget> =
+            Vec::with_capacity(items.len());
+        for item in items {
+            let key = item.key();
+            let (selected, flashed) = {
+                let st = self.state.borrow();
+                (
+                    st.selected_key.as_deref() == Some(key.as_str()),
+                    st.flashed_key.as_deref() == Some(key.as_str()),
+                )
+            };
+            let exact = is_exact_filter_match(item, &needle);
+            let masks = (!tokens.is_empty()).then(|| {
+                compute_filter_match_masks(
+                    &item.tag_type,
+                    &item.display_label,
+                    &tokens,
+                )
+            });
+            let slot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            slot.set_widget_name(&format!("fc-tag-{zone}-{key}"));
+            slot.add_css_class("fc-multi-label-slot");
+            set_class(&slot, "fc-list-row-selected", selected);
+            set_class(&slot, "fc-list-row-exact", exact);
+            set_class(&slot, "fc-row-flash", flashed);
+            slot.set_hexpand(true);
+            slot.set_vexpand(true);
+            slot.set_valign(gtk::Align::Fill);
+            let tip = format!(
+                "{}\nType rank: {}{}",
+                item.display_text(),
+                format_rank_r(type_rank),
+                if item.removable {
+                    ""
+                } else {
+                    " (解除不可)"
+                }
+            );
+            slot.set_tooltip_text(Some(&tip));
+
+            let lbl_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            lbl_box.set_valign(gtk::Align::Center);
+            lbl_box.set_hexpand(true);
+            append_label_widget(&lbl_box, item, masks.as_ref());
+            if let Some(suf) = &item.suffix {
+                let sl = gtk::Label::new(Some(suf));
+                sl.add_css_class("fc-row-suffix");
+                sl.add_css_class("tag-shape-suffix");
+                sl.set_valign(gtk::Align::Center);
+                lbl_box.append(&sl);
+            }
+            slot.append(&lbl_box);
+            self.attach_tag_click(&slot, item, false);
+            attach_tag_drag_source(&slot, item, false, self);
+            self.attach_tag_context_menu(&slot, item, in_stowed, false);
+            if let Some(refs) = self.refs.borrow().as_ref() {
+                refs.tag_widgets.borrow_mut().push(TagWidgetEntry {
+                    key,
+                    item: item.clone(),
+                    in_stowed,
+                    group_idx,
+                    view_mode: FocusTagViewMode::TagList,
+                    in_multi: true,
+                    widget: slot.downgrade(),
+                    shape: sh.downgrade(),
+                });
+            }
+            label_widgets.push(slot.upcast());
+        }
+        sh.set_label_children(label_widgets);
+        group_row.append(&sh);
+        group_row
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn build_tag_item(
         self: &Rc<Self>,
@@ -2034,16 +2218,21 @@ impl FocusTagAreaInner {
         );
         row.set_tooltip_text(Some(&tip));
 
-        let content = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        if view_mode.is_list() {
-            content.set_hexpand(true);
-        }
-        match view_mode {
+        let pal = style::tag_palette();
+        let shape = match view_mode {
             FocusTagViewMode::TagList => {
+                let sh = TagShape::new(TagShapeKind::Tag, 25.0);
+                sh.add_css_class("tag-shape-md");
+                sh.set_style(pal.focus_card());
+                sh.set_type_min_width(type_col_w);
+                sh.set_type_align(gtk::Align::Start);
+                sh.set_hexpand(true);
+                sh.set_halign(gtk::Align::Fill);
                 let ty_text = if is_cont { "" } else { item.tag_type.as_str() };
                 let ty_lbl = gtk::Label::new(Some(ty_text));
                 ty_lbl.set_widget_name("fc-row-type-col");
                 ty_lbl.add_css_class("fc-row-type-col");
+                ty_lbl.add_css_class("tag-shape-type");
                 if !is_cont {
                     if let Some((ty_m, _)) = &masks {
                         ty_lbl.set_markup(&format_highlighted_markup(
@@ -2055,47 +2244,126 @@ impl FocusTagAreaInner {
                     }
                 }
                 ty_lbl.set_xalign(0.0);
-                ty_lbl.set_halign(gtk::Align::Start);
-                ty_lbl.set_valign(gtk::Align::Start);
+                ty_lbl.set_halign(gtk::Align::Fill);
+                ty_lbl.set_valign(gtk::Align::Center);
                 disable_label_hyphens(&ty_lbl);
                 ty_lbl.set_wrap(true);
                 ty_lbl.set_wrap_mode(pango::WrapMode::WordChar);
-                ty_lbl.set_size_request(type_col_w, -1);
                 ty_lbl.set_max_width_chars(1);
-                let colon = gtk::Label::new(Some(":"));
-                colon.add_css_class("fc-row-type-colon");
-                colon.set_margin_start(7);
-                colon.set_margin_end(8);
-                colon.set_valign(gtk::Align::Start);
-                if is_cont {
-                    colon.set_opacity(0.0);
+                sh.set_type_child(Some(&ty_lbl));
+
+                let lbl_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+                lbl_box.set_valign(gtk::Align::Center);
+                lbl_box.set_hexpand(true);
+                append_label_widget(&lbl_box, item, masks.as_ref());
+                if let Some(suf) = &item.suffix {
+                    let sl = gtk::Label::new(Some(suf));
+                    sl.add_css_class("fc-row-suffix");
+                    sl.add_css_class("tag-shape-suffix");
+                    sl.set_valign(gtk::Align::Center);
+                    lbl_box.append(&sl);
                 }
-                content.append(&ty_lbl);
-                content.append(&colon);
-                append_label_widget(&content, item, masks.as_ref());
+                sh.set_label_child(Some(&lbl_box));
+                sh
             }
             FocusTagViewMode::LabelList => {
-                append_label_widget(&content, item, masks.as_ref());
+                let sh = TagShape::new(TagShapeKind::Label, 25.0);
+                sh.add_css_class("tag-shape-md");
+                sh.set_style(pal.focus_card());
+                sh.set_hexpand(true);
+                sh.set_halign(gtk::Align::Fill);
+                let lbl_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+                lbl_box.set_valign(gtk::Align::Center);
+                lbl_box.set_hexpand(true);
+                append_label_widget(&lbl_box, item, masks.as_ref());
+                if let Some(suf) = &item.suffix {
+                    let sl = gtk::Label::new(Some(suf));
+                    sl.add_css_class("fc-row-suffix");
+                    sl.add_css_class("tag-shape-suffix");
+                    sl.set_valign(gtk::Align::Center);
+                    lbl_box.append(&sl);
+                }
+                sh.set_single_child(Some(&lbl_box));
+                sh
             }
             FocusTagViewMode::TagCloud => {
-                content.append(&build_cloud_label_box(
-                    item,
-                    cloud_sz,
-                    cloud_t,
-                    masks.as_ref(),
-                ));
+                let base_h = (cloud_sz * 1.9).clamp(20.0, 34.0);
+                let sh = TagShape::new(TagShapeKind::Tag, base_h);
+                sh.set_style(pal.focus_card());
+                let ty_px = (cloud_sz * 0.78).max(9.5);
+                let ty_pt = (ty_px * 1024.0).round() as i32;
+                let lbl_pt = (cloud_sz * 1024.0).round() as i32;
+                let weight = if cloud_t >= 0.70 { "bold" } else { "normal" };
+                let ty_lbl = gtk::Label::new(None);
+                ty_lbl.add_css_class("tag-shape-type");
+                if let Some((ty_m, _)) = &masks {
+                    let inner = format_highlighted_markup(
+                        &item.tag_type,
+                        ty_m,
+                        COLOR_TYPE_MATCH,
+                        COLOR_TYPE_UNMATCH,
+                    );
+                    ty_lbl.set_markup(&format!(
+                        "<span size='{ty_pt}'>{inner}</span>"
+                    ));
+                } else {
+                    let ty_esc = escape_markup_glib(&item.tag_type);
+                    ty_lbl.set_markup(&format!(
+                        "<span size='{ty_pt}' \
+                         foreground='{COLOR_TYPE_NORMAL}'>{ty_esc}</span>"
+                    ));
+                }
+                sh.set_type_child(Some(&ty_lbl));
+
+                let lbl_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+                lbl_box.set_valign(gtk::Align::Center);
+                if item.tag_type == "file_id" {
+                    lbl_box.append(&label_identicon_widget(&item.label));
+                } else {
+                    let lbl = gtk::Label::new(None);
+                    lbl.add_css_class("tag-shape-label");
+                    if let Some((_, lbl_m)) = &masks {
+                        let lbl_in = format_highlighted_markup(
+                            &item.display_label,
+                            lbl_m,
+                            COLOR_TAG_MATCH,
+                            COLOR_TAG_UNMATCH,
+                        );
+                        lbl.set_markup(&format!(
+                            "<span size='{lbl_pt}' \
+                             weight='{weight}'>{lbl_in}</span>"
+                        ));
+                    } else {
+                        let lbl_esc = escape_markup_glib(&item.display_label);
+                        lbl.set_markup(&format!(
+                            "<span size='{lbl_pt}' \
+                             foreground='{COLOR_TAG_NORMAL}' \
+                             weight='{weight}'>{lbl_esc}</span>"
+                        ));
+                    }
+                    disable_label_hyphens(&lbl);
+                    lbl.set_wrap(true);
+                    lbl.set_wrap_mode(pango::WrapMode::WordChar);
+                    lbl.set_xalign(0.0);
+                    lbl_box.append(&lbl);
+                }
+                if let Some(suf) = &item.suffix {
+                    let sl = gtk::Label::new(Some(suf));
+                    sl.add_css_class("fc-row-suffix");
+                    sl.add_css_class("tag-shape-suffix");
+                    lbl_box.append(&sl);
+                }
+                sh.set_label_child(Some(&lbl_box));
+                sh
             }
-        }
-        if let Some(suf) = &item.suffix {
-            let sl = gtk::Label::new(Some(suf));
-            sl.add_css_class("fc-row-suffix");
-            sl.set_valign(gtk::Align::Center);
-            content.append(&sl);
-        }
+        };
+        set_class(&shape, "tag-shape-underline", selected || flashed);
+        set_class(&shape, "tag-shape-bold", exact);
+
         if view_mode == FocusTagViewMode::LabelList {
             let ov = gtk::Overlay::new();
             ov.set_hexpand(true);
-            ov.set_child(Some(&content));
+            ov.set_child(Some(&shape));
             let hint = gtk::Label::new(Some(&item.tag_type));
             hint.add_css_class("fc-row-type-hint");
             hint.set_halign(gtk::Align::End);
@@ -2105,7 +2373,7 @@ impl FocusTagAreaInner {
             ov.set_measure_overlay(&hint, false);
             row.append(&ov);
         } else {
-            row.append(&content);
+            row.append(&shape);
         }
         if let Some(refs) = self.refs.borrow().as_ref() {
             refs.tag_widgets.borrow_mut().push(TagWidgetEntry {
@@ -2114,7 +2382,9 @@ impl FocusTagAreaInner {
                 in_stowed,
                 group_idx,
                 view_mode,
+                in_multi: false,
                 widget: row.downgrade(),
+                shape: shape.downgrade(),
             });
         }
         self.attach_tag_click(&row, item, label_only);
@@ -2314,6 +2584,11 @@ impl FocusTagAreaInner {
                 FocusTagViewMode::LabelList | FocusTagViewMode::TagList => {
                     set_class(&w, "fc-list-row-selected", is_sel);
                     set_class(&w, "fc-row-flash", is_fl);
+                }
+            }
+            if !entry.in_multi {
+                if let Some(sh) = entry.shape.upgrade() {
+                    set_class(&sh, "tag-shape-underline", is_sel || is_fl);
                 }
             }
         }

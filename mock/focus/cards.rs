@@ -213,7 +213,7 @@ impl FocusOverlay {
         preview: bool,
     ) -> (gtk::Box, Option<gtk::Label>) {
         let tx = &self.shell.tx;
-        let top = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let top = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         top.set_widget_name("focus-viewer-bar");
         top.add_css_class("focus-viewer-bar");
         if let Some(badge) = viewer_id_badge {
@@ -401,7 +401,8 @@ impl FocusOverlay {
         let tx = &self.shell.tx;
         self.apply_card_layout(CardLayout::Compact);
 
-        let top = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let top = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        top.add_css_class("focus-compact-top-bar");
         top.set_halign(gtk::Align::End);
         if let Some(state) = spec.edit_state {
             top.append(&state);

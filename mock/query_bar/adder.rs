@@ -7,13 +7,14 @@ use relm4::gtk::prelude::*;
 use super::partial_type;
 use crate::app::Msg;
 use crate::domain::QueryCompleter;
-use crate::kit::{clear, scrolled, UiShell};
+use crate::kit::tag_shape::{TagShape, TagShapeKind};
+use crate::kit::{clear, scrolled, style, UiShell};
 
 const JOINS: [&str; 3] = ["&", "|", "-"];
 
 const COMPARISONS: [(&str, &str); 6] = [
     ("一致", ""),
-    ("^", "^"),
+    ("!=", "^"),
     (">", ">"),
     (">=", ">="),
     ("<", "<"),
@@ -61,7 +62,8 @@ impl Parts {
     fn set_type(&self, name: &str) {
         self.tag_type.replace(name.to_string());
         self.comparison.set("");
-        self.type_part.set_label(name);
+        let label = if name.is_empty() { "type" } else { name };
+        self.type_part.set_label(label);
     }
 
     fn finish(&self, text: String) {
@@ -239,26 +241,29 @@ impl Adder {
         let root = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         root.set_halign(gtk::Align::Start);
         root.set_tooltip_text(Some(mode.tip));
-        let pill = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        pill.add_css_class("query-block");
+        let shape = TagShape::new(TagShapeKind::Tag, 26.0);
+        shape.add_css_class("tag-shape-md");
+        shape.set_style(style::tag_palette().adder());
         let type_part = gtk::Button::new();
         let label_part = gtk::Button::new();
         let join_part = gtk::Button::new();
         root.add_css_class("adder-faint");
         join_part.set_widget_name("query-adder-join");
         join_part.add_css_class("flat");
+        join_part.add_css_class("query-op-text");
         join_part.add_css_class("adder-join");
         join_part.set_tooltip_text(Some("結合方法を選択"));
         root.append(&join_part);
-        pill.add_css_class("adder-block");
-        type_part.add_css_class("adder-slot");
-        label_part.add_css_class("adder-slot");
         type_part.add_css_class("flat");
+        type_part.add_css_class("tag-shape-part-btn");
+        type_part.add_css_class("tag-shape-type");
         label_part.add_css_class("flat");
-        pill.append(&type_part);
-        pill.append(&gtk::Label::new(Some(":")));
-        pill.append(&label_part);
-        root.append(&pill);
+        label_part.add_css_class("tag-shape-part-btn");
+        label_part.add_css_class("tag-shape-label");
+        label_part.set_label("label");
+        shape.set_type_child(Some(&type_part));
+        shape.set_label_child(Some(&label_part));
+        root.append(&shape);
         let parts = Rc::new(Parts {
             shell: shell.clone(),
             completer,

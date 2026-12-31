@@ -1,18 +1,14 @@
 .ttql-input-box {
     background-color: @surface_input;
-    border: 1px solid alpha(currentColor, 0.28);
+    border: 1px solid alpha(currentColor, 0.24);
     border-radius: 8px;
     padding: 2px 6px;
     min-height: 38px;
 }
-.ttql-input-box:focus-within {
-    border-color: @accent_color;
-}
 .ttql-input-box.ttql-bar-error,
 .ttql-input-box.ttql-bar-error:focus-within {
-    border: 2px solid @danger_color;
-    padding: 1px 5px;
-    background-color: alpha(@danger_color, 0.12);
+    border: 1px solid @danger_color;
+    background-color: alpha(@danger_color, 0.10);
     border-radius: 8px;
 }
 .op-chip {
@@ -23,31 +19,28 @@
     padding: 2px 8px;
     border-radius: 6px;
     font-weight: bold;
-    background-color: rgba(145, 65, 172, 0.22);
-    border: 1px solid rgba(145, 65, 172, 0.5);
+    background-color: transparent;
+    border: 1px solid rgba(168, 120, 224, 0.65);
     font-size: 13px;
 }
 .paren-chip:hover {
-    background-color: rgba(145, 65, 172, 0.32);
+    background-color: rgba(168, 120, 224, 0.12);
 }
 .block-selected {
-    outline: 2px solid @accent_color;
+    outline: 1px solid @accent_color;
     outline-offset: 1px;
 }
+.tag-shape-host.block-selected {
+    outline: none;
+}
 .query-block {
-    padding: 0 4px;
+    padding: 0;
 }
 .query-block > button {
     min-height: 0;
     min-width: 0;
     padding: 2px 0;
     border-width: 0;
-}
-.query-block > button.adder-slot {
-    min-width: 26px;
-    padding: 2px 3px;
-    border: 1px solid alpha(currentColor, 0.45);
-    border-radius: 4px;
 }
 .query-blank {
     padding: 0 4px;
@@ -56,25 +49,15 @@
 }
 .adder-join {
     min-height: 0;
-    min-width: 22px;
-    padding: 2px 4px;
-    border: 1px solid alpha(currentColor, 0.45);
-    border-radius: 4px;
-}
-.adder-block {
-    padding: 2px 8px;
-    border-radius: 999px;
-    background-color: rgba(120, 120, 120, 0.20);
-    border: 1px solid rgba(160, 160, 160, 0.6);
-    font-size: 13px;
+    min-width: 18px;
+    padding: 0 3px;
 }
 .adder-faint {
-    opacity: 0.55;
+    opacity: 0.62;
 }
 .adder-faint:hover {
-    opacity: 0.9;
+    opacity: 0.96;
 }
-/* Chip paint lives on part buttons: box border/padding ignore clicks */
 .query-block.query-chip,
 .query-block.query-chip:hover {
     padding: 0;
@@ -82,51 +65,8 @@
     background-color: transparent;
     background-image: none;
 }
-.query-chip.tag-chip > button {
-    background-color: alpha(@theme_selected_bg_color, 0.10);
-    border: 1px solid alpha(@theme_selected_bg_color, 0.45);
-    border-radius: 999px;
-}
-.query-chip.tag-chip:hover > button {
-    background-color: alpha(@theme_selected_bg_color, 0.18);
-}
-.query-chip.op-chip > button {
-    background-color: rgba(245, 194, 17, 0.22);
-    border: 1px solid rgba(245, 194, 17, 0.45);
-    border-radius: 6px;
-}
-.query-chip.op-chip:hover > button {
-    background-color: rgba(245, 194, 17, 0.32);
-}
-.query-chip > button:first-child {
-    padding-left: 4px;
-}
-.query-chip > button:last-child {
-    padding-right: 4px;
-}
-.query-chip > button:not(:first-child) {
-    border-left-width: 0;
-    border-top-left-radius: 0;
-    border-bottom-left-radius: 0;
-}
-.query-chip > button:not(:last-child) {
-    border-right-width: 0;
-    border-top-right-radius: 0;
-    border-bottom-right-radius: 0;
-}
-.query-chip.paren-chip > button {
-    background-color: rgba(145, 65, 172, 0.22);
-    border: 1px solid rgba(145, 65, 172, 0.5);
-    border-radius: 6px;
-    padding: 5px 17px;
-}
-.query-chip.paren-chip:hover > button {
-    background-color: rgba(145, 65, 172, 0.32);
-}
-.query-chip.tag-chip-error > button,
-.query-chip.tag-chip.tag-chip-error:hover > button,
-.query-chip.op-chip.tag-chip-error:hover > button {
-    background-color: alpha(@danger_color, 0.20);
-    border: 2px solid @danger_color;
-    padding: 4px 10px;
+.query-chip.tag-chip-error > button {
+    background-color: alpha(@danger_color, 0.12);
+    border: 1px solid @danger_color;
+    padding: 2px 8px;
 }

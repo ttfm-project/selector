@@ -452,6 +452,20 @@ pub fn resolve_drop(
             }
         }
         Zone::Query => resolve_query_drop(payload)?,
+        Zone::QueryInsert(index) => match resolve_query_drop(payload)? {
+            DropAction::AppendQueryOperands {
+                operands,
+                consume_func,
+            } => DropAction::InsertQueryOperands {
+                index: *index,
+                operands,
+                consume_func,
+            },
+            DropAction::AppendQueryIds(ids) => {
+                DropAction::InsertQueryIds { index: *index, ids }
+            }
+            other => other,
+        },
         Zone::QueryBlock(index) => match payload {
             Payload::Func(func) => DropAction::ApplyFuncToBlock {
                 index: *index,

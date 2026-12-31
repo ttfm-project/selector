@@ -1,14 +1,22 @@
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
 use relm4::gtk;
 use relm4::gtk::gdk;
 use relm4::gtk::glib;
 use relm4::gtk::prelude::*;
 
+use super::style;
+use super::tag_shape::{
+    wrap_in_func_bracket, TagShape, TagShapeKind, TagShapeStyle,
+};
 use crate::domain::identicon::{
     is_always_icon_label, origin_icon_name, parse_always_icon_tag_text,
     parse_origin_id_label, should_compact_single, CompactSlot, Identicon,
     LabelIdenticon, GRID, LABEL_ICON_COLS, LABEL_ICON_ROWS,
 };
 use crate::navigation::favorites::FavoriteIcon;
+use crate::query_bar::QueryFunc;
 
 pub const IDENTICON_SIZE: i32 = 20;
 pub const LABEL_ICON_CELL: i32 = 4;
@@ -269,6 +277,10 @@ impl FullChipView {
 #[derive(Clone)]
 pub struct CompactTagChip {
     pub root: gtk::Box,
+    inner_slot: gtk::Box,
+    pub shape: TagShape,
+    func_state: Rc<Cell<QueryFunc>>,
+    active_frame: Rc<RefCell<Option<super::tag_shape::BracketFrame>>>,
     full_view: FullChipView,
     #[cfg(test)]
     pub(super) compact_box: gtk::Box,
@@ -280,32 +292,25 @@ pub struct CompactTagChip {
 #[derive(Clone)]
 pub struct WeakCompactTagChip {
     root: glib::WeakRef<gtk::Box>,
-    full_widget: glib::WeakRef<gtk::Widget>,
-    compact_box: glib::WeakRef<gtk::Box>,
-    always_compact: bool,
+    inner_slot: glib::WeakRef<gtk::Box>,
 }
 
 impl WeakCompactTagChip {
     pub fn clear_inline_editor(&self) {
-        let (Some(root), Some(full_w), Some(compact_box)) = (
-            self.root.upgrade(),
-            self.full_widget.upgrade(),
-            self.compact_box.upgrade(),
-        ) else {
+        let (Some(root), Some(inner_slot)) =
+            (self.root.upgrade(), self.inner_slot.upgrade())
+        else {
             return;
         };
         let mut child = root.first_child();
         while let Some(w) = child {
             child = w.next_sibling();
-            let is_base =
-                w == full_w || w == *compact_box.upcast_ref::<gtk::Widget>();
-            if !is_base {
+            if w != *inner_slot.upcast_ref::<gtk::Widget>() {
                 root.remove(&w);
             }
         }
         root.remove_css_class("tag-chip-editing");
-        full_w.set_visible(!self.always_compact);
-        compact_box.set_visible(self.always_compact);
+        inner_slot.set_visible(true);
     }
 }
 
@@ -313,10 +318,43 @@ impl CompactTagChip {
     pub fn downgrade(&self) -> WeakCompactTagChip {
         WeakCompactTagChip {
             root: self.root.downgrade(),
-            full_widget: self.full_view.widget().downgrade(),
-            compact_box: self.compact_box.downgrade(),
-            always_compact: self.slot.always_compact,
+            inner_slot: self.inner_slot.downgrade(),
         }
+    }
+
+    pub fn set_shape_style(&self, st: TagShapeStyle) {
+        self.shape.set_style(st);
+    }
+
+    pub fn set_bold(&self, bold: bool) {
+        super::set_class(&self.shape, "tag-shape-bold", bold);
+    }
+
+    pub fn set_func_wrapper(&self, func: QueryFunc) {
+        if self.func_state.get() == func {
+            return;
+        }
+        if let Some(parent) = self.shape.parent() {
+            if let Ok(bx) = parent.downcast::<gtk::Box>() {
+                bx.remove(&self.shape);
+            }
+        }
+        super::clear(&self.inner_slot);
+        self.active_frame.replace(None);
+        if func == QueryFunc::Id {
+            self.inner_slot.append(&self.shape);
+        } else {
+            let pal = style::tag_palette();
+            let frame = wrap_in_func_bracket(
+                func.button_label(),
+                func.menu_label(),
+                pal.calm_teal,
+                &self.shape,
+            );
+            self.inner_slot.append(&frame);
+            self.active_frame.replace(Some(frame));
+        }
+        self.func_state.set(func);
     }
 
     #[cfg(test)]
@@ -382,14 +420,38 @@ impl CompactTagChip {
     ) -> Self {
         let root = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         root.add_css_class(base_class);
+        root.add_css_class("tag-shape-host");
         if wrapping {
             root.add_css_class("tag-chip-wrap");
         }
         root.set_tooltip_text(Some(tooltip));
 
+        let inner_slot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        inner_slot.set_valign(gtk::Align::Center);
+        let pal = style::tag_palette();
+        let is_tag = prefix.is_some();
+        let shape = TagShape::new(
+            if is_tag {
+                TagShapeKind::Tag
+            } else {
+                TagShapeKind::Label
+            },
+            26.0,
+        );
+        shape.add_css_class("tag-shape-md");
+        shape.set_style(if base_class == "tag-chip-forbidden" {
+            pal.forbidden()
+        } else {
+            pal.outline_default()
+        });
+
         let origin_id = parse_origin_id_label(tag_type, label_text);
         let full_view = if let Some((origin, offset)) = origin_id {
-            let base_prefix = prefix.unwrap_or_default().to_string();
+            let base_prefix = if is_tag {
+                String::new()
+            } else {
+                prefix.unwrap_or_default().to_string()
+            };
             let base_suffix = suffix.unwrap_or_default().to_string();
             let container = gtk::Box::new(gtk::Orientation::Horizontal, 0);
             container.set_valign(gtk::Align::Center);
@@ -397,6 +459,7 @@ impl CompactTagChip {
             head.set_ellipsize(gtk::pango::EllipsizeMode::None);
             head.set_visible(!base_prefix.is_empty());
             let tail = gtk::Label::new(Some(&base_suffix));
+            tail.add_css_class("tag-shape-suffix");
             tail.set_ellipsize(gtk::pango::EllipsizeMode::None);
             tail.set_visible(!base_suffix.is_empty());
             container.append(&head);
@@ -411,7 +474,16 @@ impl CompactTagChip {
                 base_suffix,
             }
         } else {
-            let full_label = gtk::Label::new(Some(full_display));
+            let shown_lbl = if is_tag {
+                match suffix {
+                    Some(s) => format!("{label_text}{s}"),
+                    None => label_text.to_string(),
+                }
+            } else {
+                full_display.to_string()
+            };
+            let full_label = gtk::Label::new(Some(&shown_lbl));
+            full_label.add_css_class("tag-shape-label");
             full_label.set_ellipsize(gtk::pango::EllipsizeMode::None);
             if wrapping {
                 full_label.set_wrap(true);
@@ -423,16 +495,30 @@ impl CompactTagChip {
 
         let compact_box = gtk::Box::new(gtk::Orientation::Horizontal, 3);
         compact_box.set_valign(gtk::Align::Center);
-        if let Some(prefix) = prefix {
-            compact_box.append(&gtk::Label::new(Some(prefix)));
-        }
         compact_box.append(&label_identicon_widget(label_text));
         if let Some(suffix) = suffix {
-            compact_box.append(&gtk::Label::new(Some(suffix)));
+            let sfx = gtk::Label::new(Some(suffix));
+            sfx.add_css_class("tag-shape-suffix");
+            compact_box.append(&sfx);
         }
+
+        let label_holder = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        label_holder.set_valign(gtk::Align::Center);
         let full_w = full_view.widget();
-        root.append(full_w);
-        root.append(&compact_box);
+        label_holder.append(full_w);
+        label_holder.append(&compact_box);
+
+        if is_tag {
+            let ty_name = prefix.unwrap_or(tag_type).trim_end_matches(':');
+            let ty_lbl = gtk::Label::new(Some(ty_name));
+            ty_lbl.add_css_class("tag-shape-type");
+            shape.set_type_child(Some(&ty_lbl));
+            shape.set_label_child(Some(&label_holder));
+        } else {
+            shape.set_single_child(Some(&label_holder));
+        }
+        inner_slot.append(&shape);
+        root.append(&inner_slot);
 
         full_w.set_visible(true);
         compact_box.set_visible(false);
@@ -455,6 +541,10 @@ impl CompactTagChip {
         };
         Self {
             root,
+            inner_slot,
+            shape,
+            func_state: Rc::new(Cell::new(QueryFunc::Id)),
+            active_frame: Rc::new(RefCell::new(None)),
             full_view,
             compact_box,
             slot,
@@ -480,19 +570,17 @@ impl CompactTagChip {
         let mut child = self.root.first_child();
         while let Some(w) = child {
             child = w.next_sibling();
-            let is_base = w == *self.full_view.widget()
-                || w == *self.compact_box.upcast_ref::<gtk::Widget>();
-            if !is_base {
+            if w != *self.inner_slot.upcast_ref::<gtk::Widget>() {
                 self.root.remove(&w);
             }
         }
         if let Some(editor) = editor {
             self.root.add_css_class("tag-chip-editing");
-            self.full_view.widget().set_visible(false);
-            self.compact_box.set_visible(false);
+            self.inner_slot.set_visible(false);
             self.root.append(editor);
         } else {
             self.root.remove_css_class("tag-chip-editing");
+            self.inner_slot.set_visible(true);
             self.set_compacted(self.slot.always_compact);
         }
     }
@@ -505,7 +593,11 @@ impl CompactTagChip {
     /// Update displayed text and tooltip when a function wrapper is toggled.
     pub fn set_display(&self, display: &str, tooltip: &str) {
         match &self.full_view {
-            FullChipView::Text(label) => label.set_label(display),
+            FullChipView::Text(label) => {
+                if self.shape.kind() == TagShapeKind::Label {
+                    label.set_label(display);
+                }
+            }
             FullChipView::OriginId {
                 head,
                 tail,
@@ -514,19 +606,21 @@ impl CompactTagChip {
                 base_suffix,
                 ..
             } => {
-                if let Some(start) = display.find(base_display.as_str()) {
-                    let end = start + base_display.len();
-                    let pre = format!("{}{base_prefix}", &display[..start]);
-                    let post = format!("{base_suffix}{}", &display[end..]);
-                    head.set_label(&pre);
-                    head.set_visible(!pre.is_empty());
-                    tail.set_label(&post);
-                    tail.set_visible(!post.is_empty());
-                } else {
-                    head.set_label(display);
-                    head.set_visible(!display.is_empty());
-                    tail.set_label("");
-                    tail.set_visible(false);
+                if self.shape.kind() == TagShapeKind::Label {
+                    if let Some(start) = display.find(base_display.as_str()) {
+                        let end = start + base_display.len();
+                        let pre = format!("{}{base_prefix}", &display[..start]);
+                        let post = format!("{base_suffix}{}", &display[end..]);
+                        head.set_label(&pre);
+                        head.set_visible(!pre.is_empty());
+                        tail.set_label(&post);
+                        tail.set_visible(!post.is_empty());
+                    } else {
+                        head.set_label(display);
+                        head.set_visible(!display.is_empty());
+                        tail.set_label("");
+                        tail.set_visible(false);
+                    }
                 }
             }
         }

@@ -74,7 +74,10 @@ pub(super) fn drain(seen: &RefCell<Vec<Msg>>) -> Vec<Msg> {
     seen.take()
 }
 
-pub(super) struct ScopedCss(gtk::CssProvider);
+pub(super) struct ScopedCss {
+    theme: Option<gtk::CssProvider>,
+    app: gtk::CssProvider,
+}
 
 impl ScopedCss {
     pub(super) fn load_str(css: &str) -> Self {
@@ -87,18 +90,48 @@ impl ScopedCss {
                 gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
             );
         }
-        Self(provider)
+        Self {
+            theme: None,
+            app: provider,
+        }
     }
 
     pub(super) fn load() -> Self {
-        Self::load_str(MOCK_CSS)
+        let theme = gtk::CssProvider::new();
+        let css_file = if crate::kit::style::is_dark_theme() {
+            "gtk-dark.css"
+        } else {
+            "gtk.css"
+        };
+        theme.load_from_path(&crate::kit::style::theme_dir().join(css_file));
+        let app = gtk::CssProvider::new();
+        app.load_from_string(MOCK_CSS);
+        if let Some(display) = gdk::Display::default() {
+            gtk::style_context_add_provider_for_display(
+                &display,
+                &theme,
+                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION - 1,
+            );
+            gtk::style_context_add_provider_for_display(
+                &display,
+                &app,
+                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
+        }
+        Self {
+            theme: Some(theme),
+            app,
+        }
     }
 }
 
 impl Drop for ScopedCss {
     fn drop(&mut self) {
         if let Some(display) = gdk::Display::default() {
-            gtk::style_context_remove_provider_for_display(&display, &self.0);
+            if let Some(theme) = &self.theme {
+                gtk::style_context_remove_provider_for_display(&display, theme);
+            }
+            gtk::style_context_remove_provider_for_display(&display, &self.app);
         }
     }
 }

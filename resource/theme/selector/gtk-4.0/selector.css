@@ -1,0 +1,307 @@
+window {
+    font-family: 'Adwaita Sans', 'Cantarell', 'Liberation Sans', sans-serif;
+}
+
+*:focus-visible {
+    outline: 1px solid alpha(@accent_color, 0.78);
+    outline-offset: -1px;
+}
+
+entry:focus-within {
+    outline-style: none;
+    border-color: @accent_color;
+    box-shadow: none;
+}
+
+gridview > child:selected {
+    background-color: transparent;
+}
+
+columnview > listview > row:selected {
+    background-color: alpha(@accent_color, 0.11);
+    color: @theme_fg_color;
+    box-shadow: inset 0 0 0 1px alpha(@accent_color, 0.80);
+}
+
+columnview > listview > row:not(:selected):hover {
+    background-color: transparent;
+    background-image: none;
+}
+
+*:drop(active) {
+    outline: 1px dashed alpha(@accent_color, 0.78);
+    outline-offset: -1px;
+}
+
+.tag-shape {
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+    padding: 0;
+}
+
+.tag-shape-type {
+    font-weight: 400;
+    color: inherit;
+    opacity: 1.0;
+}
+
+.tag-shape-label {
+    font-weight: 400;
+    color: inherit;
+}
+
+.tag-shape-suffix {
+    font-size: 0.88em;
+    opacity: 0.72;
+}
+
+.tag-shape-head-symbol {
+    font-size: 11px;
+    font-weight: 700;
+    opacity: 0.85;
+}
+
+.tag-shape-split-op {
+    font-size: 11px;
+    font-weight: 700;
+    opacity: 0.52;
+}
+
+.tag-shape-bold .tag-shape-label,
+.tag-shape-bold .tag-shape-type {
+    font-weight: 700;
+}
+
+.tag-shape-underline .tag-shape-type,
+.tag-shape-underline .tag-shape-label {
+    text-decoration-line: underline;
+}
+
+.tag-shape-sm .tag-shape-type,
+.tag-shape-sm .tag-shape-label {
+    font-size: 11px;
+}
+
+.tag-shape-md .tag-shape-type,
+.tag-shape-md .tag-shape-label {
+    font-size: 12.5px;
+}
+
+.tag-shape-lg .tag-shape-type,
+.tag-shape-lg .tag-shape-label {
+    font-size: 14px;
+}
+
+.tag-shape-placeholder .tag-shape-type,
+.tag-shape-placeholder .tag-shape-label {
+    opacity: 0.45;
+}
+
+entry.tag-shape-entry,
+entry.tag-shape-entry:focus-within,
+entry.tag-shape-entry:focus-visible,
+entry.tag-shape-entry text,
+entry.tag-shape-entry text:focus-within {
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+    outline: none;
+    min-width: 0;
+    min-height: 0;
+    padding: 0;
+    color: inherit;
+}
+
+button.tag-shape-part-btn,
+button.flat.tag-shape-part-btn,
+button.tag-shape-part-btn.text-button,
+button.flat.tag-shape-part-btn.text-button,
+headerbar button.tag-shape-part-btn,
+headerbar button.flat.tag-shape-part-btn,
+headerbar button.tag-shape-part-btn.text-button,
+headerbar button.flat.tag-shape-part-btn.text-button,
+button.tag-shape-hit,
+button.flat.tag-shape-hit,
+headerbar button.tag-shape-hit,
+headerbar button.flat.tag-shape-hit {
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+    margin: 0;
+    min-width: 0;
+    min-height: 0;
+    padding: 0;
+    color: inherit;
+}
+
+button.tag-shape-part-btn:hover,
+button.flat.tag-shape-part-btn:hover,
+button.tag-shape-part-btn.text-button:hover,
+button.flat.tag-shape-part-btn.text-button:hover,
+headerbar button.tag-shape-part-btn:hover,
+headerbar button.flat.tag-shape-part-btn:hover,
+headerbar button.tag-shape-part-btn.text-button:hover,
+headerbar button.flat.tag-shape-part-btn.text-button:hover,
+button.tag-shape-part-btn:active,
+button.flat.tag-shape-part-btn:active,
+button.tag-shape-part-btn.text-button:active,
+button.flat.tag-shape-part-btn.text-button:active,
+headerbar button.tag-shape-part-btn:active,
+headerbar button.flat.tag-shape-part-btn:active,
+headerbar button.tag-shape-part-btn.text-button:active,
+headerbar button.flat.tag-shape-part-btn.text-button:active,
+button.tag-shape-part-btn:checked,
+button.flat.tag-shape-part-btn:checked,
+button.tag-shape-part-btn.text-button:checked,
+button.flat.tag-shape-part-btn.text-button:checked,
+headerbar button.tag-shape-part-btn:checked,
+headerbar button.flat.tag-shape-part-btn:checked,
+headerbar button.tag-shape-part-btn.text-button:checked,
+headerbar button.flat.tag-shape-part-btn.text-button:checked,
+button.tag-shape-hit:hover,
+button.tag-shape-hit:active,
+button.tag-shape-hit:checked,
+headerbar button.tag-shape-hit:hover,
+headerbar button.tag-shape-hit:active,
+headerbar button.tag-shape-hit:checked {
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+}
+
+.tag-nest-rail,
+button.tag-nest-rail,
+button.flat.tag-nest-rail,
+button.tag-nest-rail.text-button,
+button.flat.tag-nest-rail.text-button,
+headerbar button.tag-nest-rail,
+headerbar button.flat.tag-nest-rail,
+headerbar button.tag-nest-rail.text-button,
+headerbar button.flat.tag-nest-rail.text-button {
+    padding: 0 2px 1px 2px;
+    margin: 0 6px 0 4px;
+    min-width: 0;
+    min-height: 0;
+    font-weight: 700;
+    font-size: 12px;
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+    border-bottom: 1.5px solid @calm_teal;
+    border-radius: 0;
+    color: inherit;
+}
+
+button.tag-nest-rail:hover,
+button.flat.tag-nest-rail:hover,
+button.tag-nest-rail.text-button:hover,
+button.flat.tag-nest-rail.text-button:hover,
+headerbar button.tag-nest-rail:hover,
+headerbar button.flat.tag-nest-rail:hover,
+headerbar button.tag-nest-rail.text-button:hover,
+headerbar button.flat.tag-nest-rail.text-button:hover {
+    background-color: alpha(@calm_teal, 0.14);
+    background-image: none;
+    box-shadow: none;
+}
+
+button.tag-nest-rail:active,
+button.flat.tag-nest-rail:active,
+button.tag-nest-rail.text-button:active,
+button.flat.tag-nest-rail.text-button:active,
+headerbar button.tag-nest-rail:active,
+headerbar button.flat.tag-nest-rail:active,
+headerbar button.tag-nest-rail.text-button:active,
+headerbar button.flat.tag-nest-rail.text-button:active,
+button.tag-nest-rail:checked,
+button.flat.tag-nest-rail:checked,
+button.tag-nest-rail.text-button:checked,
+button.flat.tag-nest-rail.text-button:checked,
+headerbar button.tag-nest-rail:checked,
+headerbar button.flat.tag-nest-rail:checked,
+headerbar button.tag-nest-rail.text-button:checked,
+headerbar button.flat.tag-nest-rail.text-button:checked {
+    background-color: alpha(@calm_teal, 0.22);
+    background-image: none;
+    box-shadow: none;
+}
+
+.query-op-text,
+button.query-op-text,
+button.flat.query-op-text,
+button.query-op-text.text-button,
+button.flat.query-op-text.text-button,
+headerbar button.query-op-text,
+headerbar button.flat.query-op-text,
+headerbar button.query-op-text.text-button,
+headerbar button.flat.query-op-text.text-button {
+    padding: 0 3px;
+    margin: 0;
+    min-width: 0;
+    min-height: 0;
+    font-weight: 700;
+    font-size: 13px;
+    opacity: 0.58;
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+    color: inherit;
+}
+
+button.query-op-text:hover,
+button.flat.query-op-text:hover,
+button.query-op-text.text-button:hover,
+button.flat.query-op-text.text-button:hover,
+headerbar button.query-op-text:hover,
+headerbar button.flat.query-op-text:hover,
+headerbar button.query-op-text.text-button:hover,
+headerbar button.flat.query-op-text.text-button:hover {
+    opacity: 0.95;
+    background-color: alpha(currentColor, 0.08);
+    background-image: none;
+    box-shadow: none;
+    border-radius: 4px;
+}
+
+button.query-op-text:active,
+button.flat.query-op-text:active,
+button.query-op-text.text-button:active,
+button.flat.query-op-text.text-button:active,
+headerbar button.query-op-text:active,
+headerbar button.flat.query-op-text:active,
+headerbar button.query-op-text.text-button:active,
+headerbar button.flat.query-op-text.text-button:active,
+button.query-op-text:checked,
+button.flat.query-op-text:checked,
+button.query-op-text.text-button:checked,
+button.flat.query-op-text.text-button:checked,
+headerbar button.query-op-text:checked,
+headerbar button.flat.query-op-text:checked,
+headerbar button.query-op-text.text-button:checked,
+headerbar button.flat.query-op-text.text-button:checked {
+    opacity: 1.0;
+    background-color: alpha(currentColor, 0.14);
+    background-image: none;
+    box-shadow: none;
+    border-radius: 4px;
+}
+
+.query-drop-gap {
+    min-width: 16px;
+    min-height: 28px;
+    border-radius: 4px;
+    border: 1px dashed alpha(@accent_color, 0.45);
+    background-color: alpha(@accent_color, 0.04);
+}
+
+.query-drop-gap:drop(active) {
+    border-color: @accent_color;
+    background-color: alpha(@accent_color, 0.16);
+}
